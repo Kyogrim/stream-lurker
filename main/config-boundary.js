@@ -47,11 +47,15 @@ const IMPORT_KEYS = [
 ];
 
 // Left out of an exported backup. The pairing code is what lets a local
-// process write cookies into the app; the other two are markers about this
+// process write cookies into the app, and the TV code what lets a device on
+// the network read the live list; the other two are markers about this
 // machine's cookie jar. twitchClientSecret stays in on purpose: it is the
 // user's own Twitch developer credential, restoring a setup elsewhere needs
-// it, and the file goes where the user chose to save it.
-const EXPORT_OMIT_KEYS = ['extensionPairingCode', 'youtubeExpiredFingerprint', 'signedOutPlatforms'];
+// it, and the file goes where the user chose to save it. tvLinkTrusted lists
+// this network's paired TV addresses. (tvLinkEnabled is exported but, like
+// every key outside IMPORT_KEYS, never imported: a backup must not open a
+// network port on another machine.)
+const EXPORT_OMIT_KEYS = ['extensionPairingCode', 'tvLinkCode', 'tvLinkTrusted', 'youtubeExpiredFingerprint', 'signedOutPlatforms'];
 
 const WATCH_MAPS = ['streamers', 'platforms', 'streamerSessions', 'daily', 'streamerLongestMs', 'streamerLastSeen'];
 const WATCH_TOTALS = ['sessions', 'longestSessionMs'];
@@ -490,6 +494,7 @@ module.exports = {
   rendererConfigPatch,
   importedConfig,
   importedStreamer,
+  CHANNEL_NAME_RULES,
   channelNameProblem,
   importedWatchTime,
   repairWatchTime,

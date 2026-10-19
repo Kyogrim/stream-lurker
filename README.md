@@ -77,6 +77,7 @@ Weekly schedules pulled straight from the platforms, plus your own manual lurk p
 | **Live-now glance** | A top-bar pill showing who's live right now, one click to open any of them. |
 | **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy auto-suspends so nothing is decoded twice. |
 | **1-click login** | A companion browser extension imports your existing sessions — no copy-pasting cookies. |
+| **TV link** | Off by default. Turn it on in **System Settings → TV Link** and a TV app on your home network (such as the Kyogrim TV launcher for Android TV / Fire TV) can show who's live and open them in the TV's own apps. |
 | **Browser extensions** | Load unpacked Chromium extensions (7TV, …) into the stream containers. Ad blockers load but cannot block ads here: the app's own request handling on the stream session takes precedence. |
 | **Clips** | Browse trending clips from the Twitch streamers you monitor. |
 | **Backup & transfer** | Export your streamers, history and settings to a file — or import them on another PC. |
@@ -187,6 +188,24 @@ First launch walks you through it, and you can reopen the guide any time from
   - **Stopping it.** Click **Stop** next to a platform in the popup's Auto-sync list, clear
     the pairing code to pause all syncing, or remove the extension. **New code** in Platform
     Logins makes the app reject the code the extension has saved.
+- The TV link (**System Settings → TV Link**, off until you turn it on) is the only thing that
+  listens on your home network rather than on `127.0.0.1`.
+  - **What it shares.** Who is live right now among the streamers you monitor: name, platform,
+    title, category, viewers, and how long they have been live. Nothing else, and it changes
+    nothing in the app. It is read-only.
+  - **Who can read it.** A device that sends the 8-character TV code shown in Settings. The code
+    travels in plain HTTP on your network, which is why it is separate from the extension's
+    pairing code and unlocks nothing but this list. Wrong codes lock that device out after five
+    in a row, and after twenty a minute in total only TVs that already paired get in. Requests
+    from web pages are refused. **New Code** makes every paired TV ask for the new one.
+  - **Windows Firewall** asks once whether Stream Lurker may accept connections on private
+    networks. Allow it, or the TV cannot connect. A VPN client that blocks local network access
+    (Mullvad's "Local network sharing" off, for example) stops it too.
+  - **The API** (for other clients): `GET /tv/v1/ping` (no code) answers
+    `{ "app": "stream-lurker", "api": 1 }`; `GET /tv/v1/live` with the code in `X-Pairing-Code`
+    answers `{ app, api, scannedAt, live: [{ platform, username, title, category, viewers,
+    liveSince, url, thumbnailUrl, videoId }] }`, in your watch-priority order. Ports: the first
+    free of 47110, 43110, 39110. See `main/tv-link.js`.
 - Rumble support is scaffolded but disabled — it's not usable yet.
 - Not affiliated with Twitch, Kick, YouTube, or Rumble. Use it in line with each platform's
   terms of service.

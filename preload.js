@@ -20,6 +20,10 @@ contextBridge.exposeInMainWorld('api', {
   getExtensionInfo: () => ipcRenderer.invoke('get-extension-info'),
   // Replaces the extension pairing code; resolves { pairingCode }.
   rotatePairingCode: () => ipcRenderer.invoke('rotate-pairing-code'),
+  // TV link; each resolves { enabled, listening, port, addresses, code, error }.
+  getTvLinkInfo: () => ipcRenderer.invoke('get-tv-link-info'),
+  setTvLinkEnabled: (enabled) => ipcRenderer.invoke('set-tv-link-enabled', enabled === true),
+  rotateTvLinkCode: () => ipcRenderer.invoke('rotate-tv-link-code'),
   openExtensionFolder: () => ipcRenderer.invoke('open-extension-folder'),
   logoutPlatform: (platform) => ipcRenderer.invoke('logout-platform', { platform }),
   onLoginSuccess: (callback) => safeOn('login-success', (event, data) => callback(data)),
@@ -66,6 +70,10 @@ contextBridge.exposeInMainWorld('api', {
   },
   onStatusUpdate: (callback) => {
     safeOn('status-update', (event, results) => callback(results));
+  },
+  // TV link state, whenever it changes (started, failed, retried, stopped).
+  onTvLinkState: (callback) => {
+    safeOn('tv-link-state', (event, info) => callback(info));
   },
   onCountdownUpdate: (callback) => {
     safeOn('countdown-update', (event, seconds) => callback(seconds));

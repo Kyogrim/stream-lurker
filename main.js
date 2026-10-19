@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, M
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const os = require('os');
 const { autoUpdater } = require('electron-updater');
 const { extractZipBuffer } = require('./main/safe-unzip');
 const { migrateProfileCookies } = require('./main/cookie-migration');
@@ -50,6 +51,10 @@ const {
 const {
   createReceiverHandler, createReceiverServer, createPairingGuard, listenOnFirstPort, autoSyncRefusalFor,
 } = require('./main/cookie-receiver');
+const {
+  TV_LINK_HOST, TV_LINK_PORTS, newTvLinkCode, normalizeTvLinkCode, formatTvLinkCode,
+  createTvLinkGuard, createTvLinkHandler, createTvLinkServer, createTvLinkController, lanAddresses,
+} = require('./main/tv-link');
 const {
   extensionPathKey, planExtensionSync, isInsideDir, checkReleaseAsset,
   findManifestRoot, readStagedManifest, promoteStaged, createInstallLocks,
@@ -201,6 +206,8 @@ const notifiedSessions = new Map(); // key -> last seen timestamp; alert dedupe,
 const streamLiveness = createStreamLiveness();
 // The last scan's statuses, for a dashboard that (re)loads between scans.
 let lastScanResults = [];
+// When lastScanResults was taken, so a TV can tell a fresh list from a stale one.
+let lastScanAt = 0;
 
 let pollIntervalId = null;
 let countdownTimerId = null;
@@ -384,6 +391,9 @@ function promptConfigUnreadable() {
 function retryConfigLoad() {
   config = JSON.parse(CONFIG_DEFAULTS_JSON);
   loadConfig();
+  // On every path: a file still unreadable leaves defaults in force (link
+  // off), and the user may have switched it on while running on them.
+  syncTvLink();
   if (configWriteLocked) {
     promptConfigUnreadable();
     return;
@@ -1706,6 +1716,7 @@ async function doScan() {
   // Kept for get-statuses: a dashboard that reloads between scans would
   // otherwise show every card as 'Checking...' until the next one.
   lastScanResults = results;
+  lastScanAt = Date.now();
 
   // Send status update to UI
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1981,6 +1992,9 @@ function startRuntime() {
 
   // Start the localhost receiver for the 1-click login browser extension.
   step('cookie receiver', () => { startCookieReceiver(); });
+
+  // The TV link opens a port on the home network, so only when turned on.
+  step('tv link', () => { syncTvLink(); });
 
   // Start background poller
   step('poller', () => { resetPoller(); });
@@ -3687,6 +3701,9 @@ ipcMain.handle('import-config', async () => {
     sanitizeIncomingConfig(config, source, imported.dropped);
     capLongestSessions(config.watchTime);
     saveConfig();
+    // An import never sets the TV link (IMPORT_KEYS), but re-sync anyway so
+    // the socket always matches the config that is now in force.
+    syncTvLink();
 
     for (const r of imported.refused) addLog(`[Config] Kept this computer's ${r.key}: the value in ${source} is ${r.reason}.`);
     if (imported.ignored.length) {
@@ -4597,6 +4614,116 @@ ipcMain.handle('rotate-pairing-code', () => {
   pairingGuard.reset();
   addLog('[Ext] Generated a new pairing code. Paste it into the browser extension to reconnect it.');
   return { pairingCode: config.extensionPairingCode };
+});
+
+// ── TV link ────────────────────────────────────────────────────────────────
+// A read-only live list for Kyogrim TV on the home network. Every check on a
+// request is in tv-link.js; this is the wiring and the on/off switch.
+
+// The TV's code: separate from the extension's, because it crosses the LAN in
+// plain HTTP. Minted the first time the link is turned on, never just because
+// Settings was opened; a stored value that is not a code is replaced then.
+function ensureTvLinkCode() {
+  const stored = normalizeTvLinkCode(config.tvLinkCode);
+  if (!stored || stored !== config.tvLinkCode) {
+    config.tvLinkCode = stored || newTvLinkCode(crypto.randomBytes);
+    saveConfig();
+  }
+  return config.tvLinkCode;
+}
+
+let tvLinkPort = 0;
+// Paired TVs stay paired across restarts (see tv-link.js TRUSTED_MAX_AGE_MS).
+// A new pairing is written at once: they are rare, since a pairing in use is
+// never pushed out, and one lost to a quick quit would leave that TV outside
+// the guessing cap after a restart. A daily refresh of a known TV's time
+// rides on watchTimeDirty, the flag the minute flush and the save on exit
+// (persistOnExit) already write for, so it reaches disk the same way.
+const tvLinkGuard = createTvLinkGuard({
+  onTrustedChange: (list, { added } = {}) => {
+    config.tvLinkTrusted = list;
+    if (added) saveConfig();
+    else watchTimeDirty = true;
+  },
+});
+
+const handleTvLinkRequest = createTvLinkHandler({
+  getPort: () => tvLinkPort,
+  // '' until a code exists, which nothing matches.
+  getCode: () => normalizeTvLinkCode(config.tvLinkCode) || '',
+  getLive: () => ({
+    results: lastScanResults,
+    order: (config.streamers || []).map(s => `${streamerPlatform(s)}:${String(streamerName(s) || '').toLowerCase()}`),
+    scannedAt: lastScanAt,
+  }),
+  guard: tvLinkGuard,
+  log: addLog,
+});
+
+const tvLink = createTvLinkController({
+  listen: () => listenOnFirstPort({
+    ports: TV_LINK_PORTS,
+    host: TV_LINK_HOST,
+    // A paired TV's socket is never the one closed to make room.
+    createServer: () => createTvLinkServer(handleTvLinkRequest, { isProtected: (a) => tvLinkGuard.isTrusted(a) }),
+    onRuntimeError: (err) => addLog(`[TV] TV link error: ${err && err.message}`),
+  }).then((bound) => {
+    if (bound.server) tvLinkPort = bound.port;
+    return bound;
+  }),
+  log: addLog,
+  // Settings follows the link without polling: a retry can succeed long after.
+  onChange: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('tv-link-state', tvLinkInfo());
+  },
+});
+
+// The one place the link follows config.tvLinkEnabled: startup, the toggle,
+// a config reload and an import all come through here, so the socket on the
+// home network never disagrees with what Settings shows.
+function syncTvLink() {
+  const on = config.tvLinkEnabled === true;
+  if (on) {
+    ensureTvLinkCode();
+    tvLinkGuard.restoreTrusted(config.tvLinkTrusted);
+  }
+  tvLink.sync(on);
+}
+
+function tvLinkInfo() {
+  const state = tvLink.state();
+  const code = normalizeTvLinkCode(config.tvLinkCode);
+  // Never let the address list (cosmetic) hide whether the port is open.
+  let addresses = [];
+  try { addresses = lanAddresses(os.networkInterfaces()); } catch (e) { /* shown as none */ }
+  return {
+    enabled: config.tvLinkEnabled === true,
+    listening: state.listening,
+    port: state.listening ? state.port : TV_LINK_PORTS[0],
+    addresses,
+    code: code ? formatTvLinkCode(code) : '',
+    error: state.error,
+  };
+}
+
+ipcMain.handle('get-tv-link-info', () => tvLinkInfo());
+
+ipcMain.handle('set-tv-link-enabled', (event, enabled) => {
+  config.tvLinkEnabled = enabled === true;
+  saveConfig();
+  syncTvLink();
+  return tvLinkInfo();
+});
+
+// For a code that was shared or leaked: every paired TV needs the new one.
+ipcMain.handle('rotate-tv-link-code', () => {
+  config.tvLinkCode = newTvLinkCode(crypto.randomBytes);
+  // Every TV pairs again, so none keeps its pass through the guessing cap.
+  config.tvLinkTrusted = [];
+  saveConfig();
+  tvLinkGuard.reset();
+  addLog('[TV] Generated a new TV code. Enter it on your TV to reconnect.');
+  return tvLinkInfo();
 });
 
 // shell.openPath never rejects for a folder it cannot open: it resolves with

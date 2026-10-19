@@ -249,4 +249,81 @@ export function setupSettingsHandlers() {
       showTransferMsg(res?.error || 'Import failed.', true);
     }
   });
+
+  setupTvLink();
+}
+
+// TV link (System Settings): not part of the saved-config round trip, because
+// turning it on opens a network port, which main does at once. Everything
+// shown comes from main and is set as text.
+const TV_ADDRESS_KINDS = { lan: 'home network', tailscale: 'Tailscale' };
+
+function renderTvLink(info) {
+  const toggle = document.getElementById('tv-link-toggle');
+  const details = document.getElementById('tv-link-details');
+  if (!toggle || !details || !info) return;
+  toggle.checked = !!info.enabled;
+  details.classList.toggle('hidden', !info.enabled);
+
+  const code = document.getElementById('tv-link-code');
+  if (code) code.textContent = info.code || '';
+
+  const addresses = document.getElementById('tv-link-addresses');
+  if (addresses) {
+    const list = Array.isArray(info.addresses) ? info.addresses : [];
+    addresses.textContent = list.length
+      ? list.map(a => `${a.address}:${info.port}${TV_ADDRESS_KINDS[a.kind] ? ` (${TV_ADDRESS_KINDS[a.kind]})` : ''}`).join(', ')
+      : 'No network connection found.';
+  }
+
+  const status = document.getElementById('tv-link-status');
+  if (status) {
+    status.style.color = info.error ? 'var(--danger-color)' : 'var(--text-muted)';
+    status.textContent = info.error
+      ? `Not sharing: ${info.error}`
+      : info.listening
+        ? 'Sharing. On the TV, open Kyogrim TV: it finds this PC by itself and asks for the code once.'
+        : 'Starting…';
+  }
+}
+
+function setupTvLink() {
+  const toggle = document.getElementById('tv-link-toggle');
+  if (!toggle || !window.api?.getTvLinkInfo) return;
+
+  // Re-reads main's state: after a failed call the toggle shows what is real,
+  // not what was clicked.
+  const resync = () => window.api.getTvLinkInfo().then(renderTvLink).catch(() => {});
+
+  // Main pushes every change (the port opening a moment after the toggle, a
+  // retry that succeeds ten minutes later), so the card never goes stale.
+  window.api.onTvLinkState?.(renderTvLink);
+  resync();
+  // The PC's address can change without the link changing (a new network,
+  // a new DHCP lease); read it again whenever Settings is opened, since that
+  // is when someone is about to type it into a TV. Delegated, so the setup
+  // guide's "Open System Settings" button counts as well as the nav button.
+  document.addEventListener('click', (e) => {
+    if (e.target.closest?.('[data-tab="settings"]')) resync();
+  });
+
+  toggle.addEventListener('change', async () => {
+    const wanted = toggle.checked;
+    try {
+      renderTvLink(await window.api.setTvLinkEnabled(wanted));
+      appendLogMessage(`[TV] Sharing live streams with TVs ${wanted ? 'ENABLED' : 'DISABLED'}.`);
+    } catch (e) {
+      // Nothing changed in main; show that until a fresh read says otherwise.
+      toggle.checked = !wanted;
+      resync();
+    }
+  });
+
+  document.getElementById('tv-link-rotate-btn')?.addEventListener('click', async () => {
+    try {
+      renderTvLink(await window.api.rotateTvLinkCode());
+    } catch (e) {
+      resync();
+    }
+  });
 }

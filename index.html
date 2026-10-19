@@ -895,6 +895,30 @@
             </div>
 
             <div class="settings-group">
+              <label>TV Link</label>
+              <div style="display: grid; grid-template-columns: 1fr; gap: 12px; background-color: hsla(240, 5.9%, 15%, 0.15); padding: 16px; border-radius: var(--radius-md); border: 1px solid var(--panel-border);">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                  <div>
+                    <span class="toggle-label" style="font-size: 0.85rem; display: block;">Share Live Streams with TVs</span>
+                    <span style="font-size: 0.75rem; color: var(--text-muted);">Lets Kyogrim TV on your home network show who is live and open them. Read-only, and only for a TV that has the code below. Windows may ask to allow Stream Lurker on private networks: allow it, or the TV cannot connect.</span>
+                  </div>
+                  <label class="switch" style="flex-shrink: 0;">
+                    <input type="checkbox" id="tv-link-toggle">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div id="tv-link-details" class="hidden" style="display: grid; gap: 6px; font-size: 0.8rem;">
+                  <div><span style="color: var(--text-muted);">TV code:</span> <code id="tv-link-code" style="font-size: 1rem; letter-spacing: 0.12em;"></code></div>
+                  <div><span style="color: var(--text-muted);">This PC:</span> <span id="tv-link-addresses"></span></div>
+                  <div id="tv-link-status" style="color: var(--text-muted);"></div>
+                  <div>
+                    <button id="tv-link-rotate-btn" class="btn btn-sm">New Code</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
               <label>Backup &amp; Transfer</label>
               <div style="display: flex; gap: 10px; flex-wrap: wrap;">
                 <button id="export-config-btn" class="btn btn-sm">
