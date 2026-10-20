@@ -20,6 +20,7 @@ const {
   checkTwitchGql, checkTwitchHelix, mergeFallbackResults, twitchCredentialKey, createTwitchTokenCache,
 } = require('./main/twitch-scan');
 const { parseYoutubeLivePage } = require('./main/youtube-live');
+const { startFields } = require('./main/live-since');
 const { createStreamLiveness } = require('./main/stream-liveness');
 const { applyScanResults } = require('./main/scan-planner');
 const { createSingleFlight } = require('./main/scan-runner');
@@ -1461,8 +1462,10 @@ async function checkKickStreamer(username) {
         title: ls.session_title || 'Live Stream',
         viewerCount: ls.viewer_count || 0,
         category: ls.categories && ls.categories[0] ? ls.categories[0].name : 'Gaming',
-        // Never the scan time: go-live dedupe is keyed on this.
-        liveSince: ls.created_at || ''
+        // Never the scan time: go-live dedupe is keyed on this. Kick sends
+        // "2026-10-19 09:00:17", UTC with no zone, which the dashboard read
+        // as local time (see live-since.js).
+        ...startFields(ls.created_at)
       };
     } else {
       return {

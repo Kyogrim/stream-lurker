@@ -9,6 +9,7 @@ const {
 } = require('../main/scan-planner');
 const { createStreamLiveness } = require('../main/stream-liveness');
 const { parseYoutubeLivePage } = require('../main/youtube-live');
+const { startFields } = require('../main/live-since');
 
 const MIN = 60 * 1000;
 const INTERVAL = 3 * MIN;
@@ -105,6 +106,41 @@ test('F12: a YouTube cell the user closes stays closed for the rest of that broa
   w.scan([youtubeLiveResult('@lofi', 'NEWvideo_01', '2026-09-28T06:00:00+00:00')], T0 + 21 * INTERVAL);
   assert.deepEqual(w.notified, ['youtube:@lofi', 'youtube:@lofi']);
   assert.deepEqual(w.spawned, ['youtube:@lofi', 'youtube:@lofi']);
+});
+
+// What checkKickStreamer returns for a live channel: Kick's created_at
+// through live-since.js startFields.
+const kickLiveResult = (username, createdAt) => live('kick', username, startFields(createdAt));
+
+test('Kick: one broadcast alerts once and a closed cell stays closed, with its start in UTC ISO', () => {
+  const w = makeWorld([{ platform: 'kick', username: 'someone' }]);
+  w.scan([kickLiveResult('someone', '2026-09-27 06:00:00')], T0);
+  assert.equal(w.notifiedSessions.keys().next().value, 'kick:someone:2026-09-27T06:00:00');
+  w.userClose('kick:someone');
+  for (let i = 1; i <= 20; i++) w.scan([kickLiveResult('someone', '2026-09-27 06:00:00')], T0 + i * INTERVAL);
+  assert.deepEqual(w.notified, ['kick:someone']);
+  assert.deepEqual(w.spawned, ['kick:someone']);
+  assert.equal(w.notifiedSessions.size, 1);
+  // The next broadcast is a new go-live.
+  w.scan([kickLiveResult('someone', '2026-09-28 06:00:00')], T0 + 21 * INTERVAL);
+  assert.deepEqual(w.notified, ['kick:someone', 'kick:someone']);
+  assert.deepEqual(w.spawned, ['kick:someone', 'kick:someone']);
+});
+
+test('Kick: a start that is not a readable time still holds one broadcast past midnight', () => {
+  // With liveSince '' and no sessionId the key would be the day, and a new
+  // day would alert again and reopen the closed cell. 25 hours cross a local
+  // midnight in every zone.
+  for (const createdAt of ['2026-09-27 06:00:00 UTC', '0000-00-00 00:00:00', 'soon']) {
+    const w = makeWorld([{ platform: 'kick', username: 'someone' }]);
+    w.scan([kickLiveResult('someone', createdAt)], T0);
+    w.userClose('kick:someone');
+    for (let t = T0 + INTERVAL; t <= T0 + 25 * 60 * MIN; t += INTERVAL) w.scan([kickLiveResult('someone', createdAt)], t);
+    assert.deepEqual(w.notified, ['kick:someone'], createdAt);
+    assert.deepEqual(w.spawned, ['kick:someone'], createdAt);
+    // The same key the raw text gave before liveSince was normalized.
+    assert.deepEqual([...w.notifiedSessions.keys()], [sessionKeyFor(live('kick', 'someone', { liveSince: createdAt }), T0)], createdAt);
+  }
 });
 
 test('F12/F23: two open live YouTube channels at maxYoutubeTabs=2 never churn', () => {
