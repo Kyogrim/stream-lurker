@@ -50,8 +50,9 @@ function deferred() {
 
 function createFakeWindow() {
   const contents = new EventEmitter();
-  const state = { destroyed: false, loads: [], scripts: [] };
+  const state = { destroyed: false, loading: true, loads: [], scripts: [] };
   contents.isDestroyed = () => state.destroyed;
+  contents.isLoadingMainFrame = () => state.loading;
   contents.loadURL = undefined;
   contents.executeJavaScript = (script) => {
     const d = deferred();
