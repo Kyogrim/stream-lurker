@@ -492,9 +492,13 @@ body {
    still shows its caret; a list, a time or a tab shows nothing. */
 select:focus-visible,
 input[type="time"]:focus-visible,
+.slider-input:focus-visible,
 .follows-tab-btn:focus-visible {
   outline: 2px solid var(--cyan-color) !important;
 }
+
+/* Clear of the thumb, which is three times as high as the bar. */
+.slider-input:focus-visible { outline-offset: 7px; }
 
 input:checked + .slider {
   background-color: var(--cyan-color);
@@ -1775,8 +1779,11 @@ input:checked + .slider:before {
   width: 100%;
   height: 100%;
   min-height: 0;
-  /* Tab goes through the cells as they are shown, not as they were opened. */
-  reading-flow: grid-order;
+  /* Tab goes through the cells as they are shown, not as they were opened: by
+     the reading-order updateGridLayout gives each. grid-order went back to the
+     order they were opened in once the big cell of Theater or PiP, placed by
+     its own rule, had been shown. */
+  reading-flow: source-order;
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
@@ -1852,7 +1859,10 @@ input:checked + .slider:before {
   display: flex;
   flex-direction: column;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+  /* Never left or top: the big cell of PiP would fly in from where it was
+     parked. */
   transition: var(--transition);
+  transition-property: border-color, box-shadow, opacity;
   position: relative;
 }
 
@@ -2047,17 +2057,24 @@ input:checked + .slider:before {
   background-color: #000;
 }
 
+/* Every page gets the same desktop-sized view, whatever its cell measures, and
+   the ResizeObserver in multi-lurk.js scales it to fit. The size is set here
+   because the observer is too late for a stream that opens while the window is
+   in the tray, or in a cell that is not shown: it first runs when the cell is
+   seen, and by then the page has loaded. At the cell's own width Kick serves
+   its phone layout, whose menu the quality picker cannot use. */
 .stream-cell-webview-container webview {
-  width: 100%;
-  height: 100%;
+  position: absolute;
+  width: 1280px;
+  height: 720px;
+  transform-origin: top left;
   border: none;
 }
 
-/* Player fullscreen stays inside the app window. The grid's ResizeObserver
-   pins each webview to 1280x720 and scales it with an inline transform; those
-   inline styles outrank the browser's fullscreen UA styles, so they have to be
-   cancelled explicitly or the "fullscreen" player would keep rendering at its
-   little scaled-down grid size. */
+/* Player fullscreen stays inside the app window. Each webview is 1280x720 and
+   scaled with an inline transform; both outrank the browser's fullscreen UA
+   styles, so they have to be cancelled explicitly or the "fullscreen" player
+   would keep rendering at its little scaled-down grid size. */
 webview:fullscreen,
 webview:-webkit-full-screen {
   position: fixed !important;
@@ -2074,19 +2091,26 @@ webview:-webkit-full-screen {
   display: flex !important;
 }
 
-.multi-lurk-grid.single-view .stream-grid-cell {
-  display: none !important;
-}
-
 .multi-lurk-grid.single-view .stream-grid-cell.maximized {
-  display: flex !important;
   width: 100% !important;
   height: 100% !important;
   flex-grow: 1 !important;
 }
 
-.stream-grid-cell.excluded-from-grid {
-  display: none !important;
+.multi-lurk-grid.single-view .grid-empty-placeholder {
+  display: none;
+}
+
+/* A cell that is not shown is parked off screen, like an inactive tab, never
+   display: none: a page that opens or reloads in there would load at 0x0 and
+   get the phone layout too (see the webview's size above). It costs what
+   display: none did, because Chromium draws neither. Nothing in it takes the
+   focus or is read out, as in an inert tab. */
+.multi-lurk-grid.single-view .stream-grid-cell:not(.maximized),
+.multi-lurk-grid:not(.single-view) .stream-grid-cell.excluded-from-grid {
+  position: absolute !important;
+  left: -99999px !important;
+  interactivity: inert;
 }
 
 /* Sidebar Grid Toggle Button styling */
@@ -2633,6 +2657,7 @@ webview:-webkit-full-screen {
 .stream-cell-needs-click {
   display: none;
   flex: 0 0 auto;
+  margin-right: 5px;
   padding: 2px 8px;
   border: 1px solid hsla(38, 92%, 50%, 0.45);
   border-radius: 10px;
@@ -2650,6 +2675,37 @@ webview:-webkit-full-screen {
 /* The badge needs the room; whose prompt it is matters more than the totals. */
 .stream-grid-cell[data-needs-click="true"] .stream-cell-meta {
   display: none;
+}
+
+/* The frame says it at any size, also where the header has no room for more
+   than the close button. Over the hover, PiP and ghost colours, and not dimmed
+   by Ghost Mode, whose own cover still says it is on. */
+.stream-grid-cell[data-needs-click="true"] {
+  border-color: hsl(38, 92%, 50%) !important;
+  box-shadow: 0 0 0 1px hsl(38, 92%, 50%) !important;
+  opacity: 1;
+}
+
+/* In a narrow cell the buttons that are not about this page make room for the
+   badge and the name. They are back once it is answered, and a stream opened
+   from the sidebar keeps them. */
+@container (max-width: 380px) {
+  .stream-grid-cell[data-needs-click="true"] :is(.chat-popout-btn, .popout-btn, .quality-toggle-btn, .move-left-btn, .move-right-btn) { display: none; }
+}
+@container (max-width: 300px) {
+  .stream-grid-cell[data-needs-click="true"] .platform-badge { display: none; }
+}
+/* Narrower still, the badge is just a mark. The tooltip says the rest, and a
+   screen reader still reads the words. */
+@container (max-width: 215px) {
+  .stream-cell-needs-click { padding: 1px 7px; font-size: 0; }
+  .stream-cell-needs-click::before { content: '!' / ''; font-size: 0.72rem; }
+}
+@container (max-width: 150px) {
+  .stream-grid-cell[data-needs-click="true"] .reload-btn { display: none; }
+}
+@container (max-width: 72px) {
+  .stream-grid-cell[data-needs-click="true"] :is(.mute-btn, .stream-cell-name) { display: none; }
 }
 
 .stream-tab-btn[data-needs-click="true"] .platform-badge {

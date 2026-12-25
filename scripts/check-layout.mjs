@@ -1,7 +1,9 @@
 // Measures the dashboard's layout, which node:test cannot see: it opens the
 // real index.html, style.css and renderer modules in a hidden Electron window
 // with a stubbed window.api, and fails on anything that overlaps, is cut off or
-// cannot be scrolled to. 10 to 30 seconds:
+// cannot be scrolled to, on a cell whose page would load at the wrong size, on
+// one that needs the user and does not show it, and on a Tab order that is not
+// the one on screen. 10 to 30 seconds:
 //   npm run check:layout
 //   node scripts/check-layout.mjs [app dir] [--shots=<dir>]
 //
@@ -22,7 +24,8 @@ const args = process.argv.slice(process.argv.indexOf(SELF) + 1).filter(a => !a.s
 const shots = (args.find(a => a.startsWith('--shots=')) || '').slice('--shots='.length);
 const root = path.resolve(args.find(a => !a.startsWith('--')) || path.join(path.dirname(SELF), '..'));
 
-const TIMEOUT_MS = 60000;
+const TIMEOUT_MS = 120000;
+const MAX_PRINTED = 60;
 
 // Page sizes in CSS px. 1184x761 is the page of the default 1200x800 window,
 // 1280x672 a whole 1080p screen at 150% scaling, 960x492 one at 200%, and
@@ -31,8 +34,18 @@ const SIZES = [[1184, 761], [1000, 700], [1280, 672], [960, 492], [944, 453]];
 const COUNTS = [1, 2, 3, 5, 6, 12, 20];
 const LAYOUTS = ['auto', 'grid-2x2', 'focus-1-3', 'pip'];
 
+// The electron binary, from node_modules. A checkout without one finds an older
+// engine in the folder above it, which does not know all of this CSS.
+function installedElectron() {
+  const wanted = require('../package.json').devDependencies.electron;
+  const { version } = require('electron/package.json');
+  if (version === wanted) return require('electron');
+  console.error(`node_modules has Electron ${version}, package.json wants ${wanted}: run npm ci, or set ELECTRON_EXE`);
+  process.exit(1);
+}
+
 if (!process.versions.electron) {
-  const electron = process.env.ELECTRON_EXE || require('electron');
+  const electron = process.env.ELECTRON_EXE || installedElectron();
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'stream-lurker-layout-'));
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -99,6 +112,7 @@ function installChecks() {
   const page = () => ({ left: 0, top: 0, right: innerWidth, bottom: innerHeight });
   const $ = s => document.querySelector(s);
   const all = s => [...document.querySelectorAll(s)];
+  const streamName = i => `stream_name_${i}`;
 
   // The first ancestor that hides part of a control sideways, unless
   // something between them scrolls to it.
@@ -115,10 +129,24 @@ function installChecks() {
   }
   const nameOf = el => el.id || el.getAttribute('aria-label') || el.textContent.trim().slice(0, 30) || el.className;
 
+  // The cells on screen, in their order. The others are parked to the left of
+  // the window. Every one of them, parked or not, holds a page that takes its
+  // size from the webview when it loads.
+  function cellsOnScreen() {
+    return all('.stream-grid-cell').filter(c => {
+      const { offsetWidth: w, offsetHeight: h } = c.querySelector('webview');
+      if (w !== 1280 || h !== 720) say(`the page of ${c.dataset.username} loads at ${w}x${h}`);
+      const parked = box(c).right < 0;
+      if (parked !== (getComputedStyle(c).interactivity === 'inert')) say(`${c.dataset.username} is ${parked ? 'parked and takes' : 'shown and does not take'} the focus`);
+      return !parked;
+    }).sort((a, b) => a.style.order - b.style.order);
+  }
+  const places = cells => cells.map(c => px(box(c))).join(' ');
+
   function checkGrid(n, layout) {
     const grid = $('#multi-lurk-grid');
     const g = box(grid);
-    const cells = all('.stream-grid-cell').filter(shown).sort((a, b) => a.style.order - b.style.order);
+    const cells = cellsOnScreen();
     const boxes = cells.map(box);
     if (cells.length !== n) say(`${cells.length} cells shown`);
     if (!inside(g, page())) say(`the grid ${px(g)} leaves the window`);
@@ -139,7 +167,44 @@ function installChecks() {
     });
     const area = r => r.width * r.height;
     if (layout === 'pip' && cells.length && area(boxes[0]) < area(g) * 0.99) say('the first cell does not fill the PiP grid');
-    if (layout === 'focus-1-3' && boxes.some(r => area(r) > area(boxes[0]))) say('the first cell is not the big one');
+    if (layout === 'focus-1-3' && cells.length) {
+      if (boxes.some(r => area(r) > area(boxes[0]))) say('the first cell is not the big one');
+      if (boxes[0].height < g.height - 1 || boxes.slice(1).some(r => r.left < boxes[0].right)) say('the big cell does not have its column to itself');
+    }
+    return places(cells);
+  }
+
+  // Every cell waiting for the user: which one it is can be seen at any size.
+  function checkNeedsClick() {
+    const cells = cellsOnScreen();
+    const border = cell => getComputedStyle(cell).borderTopColor;
+    const before = cells.map(border);
+    cells.forEach(c => { c.dataset.needsClick = 'true'; });
+    cells.forEach((cell, i) => {
+      const who = cell.dataset.username;
+      if (border(cell) === before[i]) say(`${who} needs a click and its frame does not say so`);
+      const header = cell.querySelector('.stream-cell-header');
+      const room = header.clientWidth - 24; // without its padding
+      const seen = box(cell.querySelector('.stream-cell-identity'));
+      const badge = box(cell.querySelector('.stream-cell-needs-click'));
+      const name = cell.querySelector('.stream-cell-name');
+      // Up to 40 px there is the close button and nothing else.
+      if (room > 40 && (badge.width < 10 || !inside(badge, seen))) say(`the badge of ${who} is cut off, ${px(badge)} in ${px(seen)}`);
+      if (room > 100 && name.clientWidth < 24) say(`only ${name.clientWidth} px of the name of ${who} are left beside its badge`);
+      for (const b of cell.querySelectorAll('.cell-action-btn')) {
+        if (shown(b) && !inside(box(b), box(cell))) say(`${who} needs a click and cuts off its ${b.className.split(' ')[1]}`);
+      }
+    });
+    cells.forEach(c => { delete c.dataset.needsClick; });
+  }
+
+  // One stream watched alone has the whole grid.
+  function checkAlone(n) {
+    all('#active-lurk-tabs .stream-tab-btn:not(#multi-lurk-tab-btn)')[n - 1].click();
+    const cells = cellsOnScreen();
+    const grid = px(box($('#multi-lurk-grid')));
+    if (cells.length !== 1 || cells[0].dataset.username !== streamName(n) || places(cells) !== grid) say(`${cells.map(c => c.dataset.username)} at ${places(cells)} in a grid of ${grid}`);
+    $('#multi-lurk-tab-btn').click();
   }
 
   function checkSidebar() {
@@ -163,30 +228,47 @@ function installChecks() {
 
   const checks = {
     grid(size, counts, layouts) {
+      const { onOpenStreamTab, onCloseStreamTab } = window.checkLayout.on;
       const open = () => all('.stream-grid-cell').length;
+      const openOne = () => onOpenStreamTab({ platform: 'twitch', username: streamName(open() + 1) });
       const toggle = i => all('#active-lurk-tabs .grid-toggle-btn')[i].click();
+      const setLayout = layout => $(`.switcher-btn[data-layout="${layout}"]`).click();
       for (const n of counts) {
-        while (open() < n) window.checkLayout.on.onOpenStreamTab({ platform: 'twitch', username: `s${open() + 1}` });
+        while (open() < n) openOne();
         where = `${size}, ${n} open`;
         checkSidebar();
+        $('#multi-lurk-tab-btn').click();
+        const placed = {};
         for (const layout of layouts) {
-          $(`.switcher-btn[data-layout="${layout}"]`).click();
-          $('#multi-lurk-tab-btn').click();
+          setLayout(layout);
           where = `${size}, ${layout}, ${n} streams`;
-          checkGrid(n, layout);
-          if (n > 1) {
-            // The first one hidden: the layout goes by what is shown.
-            toggle(0);
-            where += ' and a hidden first one';
-            checkGrid(n - 1, layout);
-            toggle(0);
-          }
-          // Watching one of them alone.
-          all('#active-lurk-tabs .stream-tab-btn:not(#multi-lurk-tab-btn)')[n - 1].click();
+          placed[layout] = checkGrid(n, layout);
+          checkNeedsClick();
           where = `${size}, ${layout}, one of ${n} alone`;
-          const cell = all('.stream-grid-cell').filter(shown);
-          if (cell.length !== 1 || px(box(cell[0])) !== px(box($('#multi-lurk-grid')))) say(`${cell.map(c => px(box(c)))} in a grid of ${px(box($('#multi-lurk-grid')))}`);
+          checkAlone(n);
         }
+        // One more, and the first of them hidden: the layout goes by what is
+        // shown, so everything is where it was without the hidden one.
+        openOne();
+        toggle(0);
+        for (const layout of layouts) {
+          setLayout(layout);
+          where = `${size}, ${layout}, ${n} streams and a hidden first one`;
+          const now = checkGrid(n, layout);
+          if (now !== placed[layout]) say(`the cells are at ${now}, without the hidden one at ${placed[layout]}`);
+        }
+        toggle(0);
+        onCloseStreamTab({ platform: 'twitch', username: streamName(n + 1) });
+        // None left in the grid, and one watched alone all the same.
+        for (let i = 0; i < n; i++) toggle(i);
+        for (const layout of layouts) {
+          setLayout(layout);
+          where = `${size}, ${layout}, ${n} streams, all hidden`;
+          if (cellsOnScreen().length || !inside(box($('.grid-empty-placeholder')), box($('#multi-lurk-grid')))) say('the grid does not say that it is empty');
+          where += ', one of them alone';
+          checkAlone(n);
+        }
+        for (let i = 0; i < n; i++) toggle(i);
         $('.nav-btn[data-tab="dashboard"]').click();
       }
       all('.stream-grid-cell').forEach(c => window.checkLayout.on.onCloseStreamTab({ platform: c.dataset.platform, username: c.dataset.username }));
@@ -262,6 +344,30 @@ function installChecks() {
   Object.assign(window.checkLayout, checks);
 }
 
+// Real presses of Tab through a grid whose first two streams were swapped. The
+// Tab order has to be the one on screen in every layout, and back in the first.
+async function checkTabOrder(win, inPage, cdp) {
+  await cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
+  win.webContents.focus();
+  await inPage(`for (const username of ['a', 'b', 'c', 'd']) checkLayout.on.onOpenStreamTab({ platform: 'twitch', username });
+    document.getElementById('multi-lurk-tab-btn').click();
+    document.querySelector('.stream-grid-cell .move-right-btn').click()`);
+  const problems = [];
+  for (const layout of [...LAYOUTS, LAYOUTS[0]]) {
+    await inPage(`document.querySelector('.switcher-btn[data-layout="${layout}"]').click(); document.getElementById('global-ghost-btn').focus()`);
+    let seen = '';
+    for (let presses = 0; presses < 60 && seen.length < 4; presses++) {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
+      const at = await inPage(`document.activeElement.closest('.stream-grid-cell')?.dataset.username ?? ''`);
+      if (at && !seen.endsWith(at)) seen += at;
+    }
+    if (seen !== 'bacd') problems.push(`${layout}: Tab goes through the cells as ${seen || 'nothing'}, the screen shows bacd`);
+  }
+  await inPage(`document.querySelectorAll('.stream-grid-cell').forEach(c => checkLayout.on.onCloseStreamTab({ platform: c.dataset.platform, username: c.dataset.username }))`);
+  return problems;
+}
+
 async function main() {
   await app.whenReady();
   protocol.handle(DASHBOARD_SCHEME, createDashboardHandler(root));
@@ -291,13 +397,18 @@ async function main() {
     problems.push(...await inPage(`checkLayout.dialogs('${size}')`));
     problems.push(...await inPage(`checkLayout.grid('${size}', ${JSON.stringify(COUNTS)}, ${JSON.stringify(LAYOUTS)})`));
   }
-  if (shots) await takeShots(inPage, cdp);
+  problems.push(...await checkTabOrder(win, inPage, cdp));
+  if (shots) await takeShots(win, inPage, cdp);
   return [...problems, ...pageErrors];
 }
 
-async function takeShots(inPage, cdp) {
+async function takeShots(win, inPage, cdp) {
   fs.mkdirSync(shots, { recursive: true });
   const shot = async (name) => {
+    // A capture right after a change can still show the frame before it.
+    const painted = new Promise(resolve => win.webContents.once('paint', resolve));
+    win.webContents.invalidate();
+    await painted;
     const { data } = await cdp('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(path.join(shots, `${name}.png`), Buffer.from(data, 'base64'));
   };
@@ -308,18 +419,30 @@ async function takeShots(inPage, cdp) {
       await shot(`${width}x${height}-tab-${tab}`);
     }
     for (const n of COUNTS) {
-      await inPage(`while (document.querySelectorAll('.stream-grid-cell').length < ${n}) checkLayout.on.onOpenStreamTab({ platform: 'twitch', username: 's' + (document.querySelectorAll('.stream-grid-cell').length + 1) }); document.getElementById('multi-lurk-tab-btn').click()`);
+      await inPage(`while (document.querySelectorAll('.stream-grid-cell').length < ${n}) checkLayout.on.onOpenStreamTab({ platform: 'twitch', username: 'stream_name_' + (document.querySelectorAll('.stream-grid-cell').length + 1) }); document.getElementById('multi-lurk-tab-btn').click()`);
       for (const layout of LAYOUTS) {
         await inPage(`document.querySelector('.switcher-btn[data-layout="${layout}"]').click()`);
-        await shot(`${width}x${height}-${layout}-${String(n).padStart(2, '0')}`);
+        const name = `${width}x${height}-${layout}-${String(n).padStart(2, '0')}`;
+        await shot(name);
+        await inPage(`document.querySelectorAll('.stream-grid-cell').forEach(c => { c.dataset.needsClick = 'true'; })`);
+        await shot(`${name}-needs-click`);
+        await inPage(`document.querySelectorAll('.stream-grid-cell').forEach(c => { delete c.dataset.needsClick; })`);
       }
+    }
+    // The last one alone, with the others in the grid and with the grid empty.
+    for (const name of ['alone', 'alone-empty-grid']) {
+      await inPage(`[...document.querySelectorAll('.stream-tab-btn')].at(-1).click()`);
+      await shot(`${width}x${height}-${name}`);
+      await inPage(`document.querySelectorAll('.grid-toggle-btn').forEach(b => b.click())`);
     }
     await inPage(`document.querySelectorAll('.stream-grid-cell').forEach(c => checkLayout.on.onCloseStreamTab({ platform: c.dataset.platform, username: c.dataset.username }))`);
   }
 }
 
 main().then((problems) => {
-  if (problems.length) console.error(`Layout: ${problems.length} problem(s)\n- ${problems.join('\n- ')}`);
+  // One broken rule shows up in every size, layout and count.
+  const more = problems.length - MAX_PRINTED;
+  if (problems.length) console.error(`Layout: ${problems.length} problem(s)\n- ${problems.slice(0, MAX_PRINTED).join('\n- ')}${more > 0 ? `\n(and ${more} more)` : ''}`);
   else console.log(`Layout OK: ${SIZES.length} window sizes, ${COUNTS.join('/')} streams in ${LAYOUTS.length} layouts, every tab and dialog.`);
   app.exit(problems.length ? 1 : 0);
 }).catch((err) => {

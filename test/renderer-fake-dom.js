@@ -42,9 +42,12 @@ class FakeClassList {
 class FakeElement {
   constructor(tag, doc) {
     this.tagName = String(tag).toUpperCase();
-    this.ownerDocument = doc;
+    // Not enumerable: a failing assert on an element prints everything that can
+    // be reached from it, and up through these that is the whole document over
+    // and over. It ran for minutes and looked like a hang.
+    Object.defineProperty(this, 'ownerDocument', { value: doc });
+    Object.defineProperty(this, 'parentNode', { value: null, writable: true });
     this.children = [];
-    this.parentNode = null;
     this.attributes = {};
     this.dataset = {};
     this.style = Object.defineProperties({}, {

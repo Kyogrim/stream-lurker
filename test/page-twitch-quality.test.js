@@ -218,6 +218,20 @@ test('a quality row that only works after a long ad is still used (backoff, not 
   assert.equal(p.menuOpen, false);
 });
 
+test('the menu waits for a pre-roll to end: a pick during it left the player standing at 0', async () => {
+  for (const hook of ['video-ad-label', 'video-ad-countdown']) {
+    const p = twitchPage();
+    const label = p.player.appendChild(p.doc.el('span', { 'data-a-target': hook }, 'Ad', { left: 20, top: 20, width: 60, height: 20 }));
+    p.start('160p');
+    await p.clock.advance(3 * 60_000);
+    assert.equal(p.stats.cogClicks, 0, `${hook}: the menu was opened during the ad`);
+    label.remove();
+    await p.clock.advance(4000);
+    assert.equal(p.selected, '160p', `${hook}: nothing was picked after the ad`);
+    assert.equal(p.menuOpen, false);
+  }
+});
+
 test('a menu the page already closed is not toggled back open (F44)', async () => {
   const p = twitchPage({ closeOnSelect: true });
   p.start('160p');

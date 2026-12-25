@@ -3,6 +3,7 @@
 //   71  the setup guide takes the focus, keeps it, and gives it back
 //   72  every control has a name, and shows when it has the focus
 //   73  muted text is readable on the panels
+// and that a broken focus fails these tests at once.
 // Run: node --test test/renderer-a11y.test.js
 
 'use strict';
@@ -10,6 +11,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { inspect } = require('util');
 const { pathToFileURL } = require('url');
 const { createDocument } = require('./renderer-fake-dom.js');
 
@@ -72,7 +74,7 @@ test('71: the setup guide takes the focus, and Next and Back keep it there', asy
   const next = () => overlay.querySelector('.ob-next');
   assert.equal(app.inert, true, 'Tab cannot walk the app behind the guide');
   assert.equal(app.contains(overlay), false, 'which must not hold the guide itself');
-  assert.equal(doc.activeElement, next());
+  assert.equal(doc.activeElement, next(), 'Next has the focus');
 
   const dialog = overlay.querySelector('.ob-modal');
   const titled = () => doc.getElementById(dialog.getAttribute('aria-labelledby')).textContent;
@@ -82,10 +84,21 @@ test('71: the setup guide takes the focus, and Next and Back keep it there', asy
   const first = next();
   await overlay.dispatch('click', { target: first });
   assert.notEqual(next(), first);
-  assert.equal(doc.activeElement, next());
+  assert.equal(doc.activeElement, next(), 'the new Next has the focus');
   assert.equal(titled(), 'Sign in to your platforms');
   await overlay.dispatch('click', { target: overlay.querySelector('.ob-back') });
-  assert.equal(doc.activeElement, next());
+  assert.equal(doc.activeElement, next(), 'Next has the focus after Back');
+});
+
+test('71: a failing assert on an element prints the element, not the document around it', () => {
+  // Through its parent it printed the whole document again and again: with the
+  // focus lost, the test above ran for six minutes before it said so.
+  const { app, add } = setup();
+  const button = add('button', 'rerun');
+  assert.ok(button.parentNode === app && button.ownerDocument, 'it still knows both');
+  const printed = inspect(button, { depth: 2, customInspect: false });
+  assert.match(printed, /rerun/);
+  assert.doesNotMatch(printed, /parentNode|ownerDocument/);
 });
 
 test('71: every way out of the guide gives the app back', async () => {
@@ -130,15 +143,17 @@ test('72: every toggle, list and time field in index.html has a name', () => {
   for (const [, id] of html.matchAll(/<label for="([^"]+)"/g)) assert.ok(html.includes(`id="${id}"`), `label for a missing ${id}`);
 });
 
-test('72: a switch, a platform choice, a list and a time field show the keyboard focus', () => {
+test('72: a switch, a platform choice, a list, a time field and a slider show the keyboard focus', () => {
   // The inputs themselves are 0x0 and transparent.
   const flat = css.replace(/\s+/g, ' ');
   const at = flat.indexOf('.switch input:focus-visible + .slider, .platform-option input:focus-visible + .platform-card {');
   assert.ok(at >= 0);
   assert.match(flat.slice(at, flat.indexOf('}', at)), /outline: 2px solid var\(--cyan-color\)/);
-  // The lists and the time field turn their own outline off inline.
-  const fields = flat.indexOf('select:focus-visible, input[type="time"]:focus-visible, ');
+  // The lists and the time field turn their own outline off inline, the sliders
+  // in style.css.
+  const fields = flat.indexOf('select:focus-visible, input[type="time"]:focus-visible, .slider-input:focus-visible, ');
   assert.ok(fields >= 0);
+  for (const [tag] of html.matchAll(/<input type="range"[^>]*>/g)) assert.match(tag, /class="slider-input"/, tag);
   assert.match(flat.slice(fields, flat.indexOf('}', fields)), /outline: 2px solid var\(--cyan-color\) !important/);
 });
 
