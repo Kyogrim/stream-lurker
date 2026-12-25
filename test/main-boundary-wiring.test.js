@@ -39,7 +39,7 @@ test('F16/F54/C1: the receiver is the checked handler, with no CORS and no pairi
   assert.doesNotMatch(receiverArea, /Access-Control-Allow|setHeader\(/);
   assert.doesNotMatch(mainJs, /http\.createServer\(/, 'only createReceiverServer builds it');
   const wiring = mainJs.slice(mainJs.indexOf('const handleReceiverRequest = createReceiverHandler('), mainJs.indexOf('function startCookieReceiver('));
-  assert.match(wiring, /importers: \{ twitch: importTwitchSession, youtube: importGoogleSession, kick: importKickSession \}/);
+  assert.match(wiring, /importers: \{ twitch: importTwitchSession, youtube: holdingOnClick\('youtube', importGoogleSession\), kick: holdingOnClick\('kick', importKickSession\) \}/);
   assert.match(wiring, /isSignedOut: \(platform\) => autoSyncRefusalFor\(signedOutReasonIn\(config\.signedOutPlatforms, platform\)\)/);
   assert.match(wiring, /onManualImport: \(platform\) => setSignedOut\(platform, false\)/);
   assert.match(wiring, /onAutoAttempt: recordAutoSync,/);
@@ -119,19 +119,27 @@ test('F53 item 4: an automatic import checks its ticket before writing, and agai
   assert.match(ticket, /return reason\s*\? \{ success: false, code: 'SIGNED_OUT', error: autoSyncRefusalFor\(reason\) \}\s*: \{ success: false, error:/);
 });
 
-test('r2-7: a YouTube paste holds re-sync off while it runs, and ends one already running before it writes', () => {
-  const paste = block("ipcMain.handle('set-google-cookies'");
-  assert.ok(before(paste, 'youtubePastesRunning++;', 'await importGoogleSession('), 'held off before the import starts');
-  assert.match(paste, /\} finally \{\s*youtubePastesRunning--;\s*\}/, 'released on every path, a throw included');
+test('r2-7: a paste or a Connect click holds re-sync off while it runs, and ends one already running before it writes', () => {
+  const hold = block('async function holdingResyncs(');
+  assert.ok(before(hold, 'manualImportsRunning[platform]++;', 'await run()'), 'held off before the import starts');
+  assert.match(hold, /\} finally \{\s*manualImportsRunning\[platform\]--;\s*\}/, 'released on every path, a throw included');
   // A successful paste turns re-sync off for good before the hold is released.
-  assert.ok(before(paste, "setSignedOut('youtube', true, 'app-login');", 'youtubePastesRunning--;'));
+  const paste = block("ipcMain.handle('set-google-cookies'");
+  assert.match(paste, /^ipcMain\.handle\('set-google-cookies', \(event, blob\) => holdingResyncs\('youtube', async \(\) => \{/);
+  assert.ok(before(paste, 'await importGoogleSession(', "setSignedOut('youtube', true, 'app-login');"), 'inside the hold');
+  // In the extension: a click holds them, a re-sync never holds itself off.
+  assert.match(block('function holdingOnClick('), /opts\.auto\s*\? importer\(cookies, opts\)\s*: holdingResyncs\(platform, \(\) => importer\(cookies, opts\)\)/);
   const google = block('async function importGoogleSession(');
-  const bump = google.indexOf("if (opts.paste) syncTickets.bump('youtube');");
+  const bump = google.indexOf("if (!opts.auto) syncTickets.bump('youtube');");
   assert.ok(bump > google.indexOf('if (!ticket.valid()) return ticket.refuse();'), 'once the paste has proved usable');
   assert.ok(bump < google.indexOf('jarBefore = await readYouTubeJar()'), 'before the jar is copied');
   assert.ok(bump < google.indexOf('await writeCookieList('), 'before the paste writes');
+  const kick = block('async function importKickSession(');
+  const kickBump = kick.indexOf("syncTickets.bump('kick');");
+  assert.ok(kickBump > kick.indexOf('if (!ticket.valid()) return ticket.refuse();'));
+  assert.ok(kickBump < kick.indexOf('jarBefore = await readKickJar()') && kickBump < kick.indexOf('await writeCookieList('), 'Kick too');
   // Checked on every valid(), so a re-sync already past its first check stops too.
-  assert.match(block('function autoImportTicket('), /isBlocked: \(p\) => isSignedOutIn\(config\.signedOutPlatforms, p\) \|\| \(p === 'youtube' && youtubePastesRunning > 0\),/);
+  assert.match(block('function autoImportTicket('), /isBlocked: \(p\) => isSignedOutIn\(config\.signedOutPlatforms, p\) \|\| manualImportsRunning\[p\] > 0,/);
 });
 
 test('r2-17: an automatic import answers within its budget and applies a late probe under the same checks', () => {
@@ -149,7 +157,7 @@ test('r2-17: an automatic import answers within its budget and applies a late pr
   assert.match(google, /if \(answer\.settled\) probe = answer\.value;\s*else lateProbe = pending;/);
   // No account and no verdict yet: connected only once the verdict says so.
   assert.match(google, /const awaitingVerdict = !!lateProbe && !config\.accounts\.youtube;\s*if \(!config\.accounts\.youtube && !awaitingVerdict\) config\.accounts\.youtube = placeholderName\('youtube'\);/);
-  const handOff = google.indexOf('if (lateProbe) applyLateYouTubeProbe(lateProbe, ticket, setCount);');
+  const handOff = google.indexOf('if (lateProbe) applyLateYouTubeProbe(lateProbe, ticket, setCount, wasExpired);');
   assert.ok(handOff > google.lastIndexOf('saveConfig();'), 'handed off after the import saved its own state');
   const kick = block('async function importKickSession(');
   assert.match(kick, /\} else \{\s*lateLookup = lookup;\s*\}/);
@@ -163,14 +171,18 @@ test('r2-17: an automatic import answers within its budget and applies a late pr
     assert.match(late, /!ticket\.valid\(\) \|\| !accountEpochs\.isCurrent\(snap, config\.accounts\)/, fn);
     assert.match(late, /\.catch\(\(err\) => addLog\(/, `${fn} leaves no unhandled rejection`);
   }
+  // A late verdict goes through the same function as one in time. Signed out
+  // keeps it disconnected, with the marker, re-checked after its own await.
+  const verdict = block('async function applyYouTubeVerdict(');
+  assert.ok(before(verdict, 'await readYouTubeAuthCookies()', "if (stale()) return '';"));
+  assert.ok(before(verdict, "if (stale()) return '';", 'config.youtubeExpiredFingerprint = fingerprint;'));
+  assert.match(google, /const error = await applyYouTubeVerdict\(probe\.state, setCount, \{ expired: wasExpired, stale: \(\) => !ticket\.valid\(\) \}\);\s*if \(!ticket\.valid\(\)\) return ticket\.undo\(\);\s*if \(error\) return \{ success: false, error \};/);
   const lateYt = block('function applyLateYouTubeProbe(');
-  // The in-time verdicts: signed out keeps it disconnected, with the marker,
-  // re-checked after its own await.
-  const signedOut = lateYt.slice(lateYt.indexOf("if (state === 'signed-out') {"));
-  assert.ok(before(signedOut, 'await readYouTubeAuthCookies()', 'if (stale()) return;'));
-  assert.ok(before(signedOut, 'if (stale()) return;', 'config.youtubeExpiredFingerprint = fingerprint;'));
-  assert.ok(signedOut.indexOf('return;') < signedOut.indexOf("config.accounts.youtube = name || placeholderName('youtube');"), 'never connected after a signed-out verdict');
-  assert.match(block('function applyLateKickName('), /const resolved = kickNameToStore\(snap\.name, found\);/);
+  const refused = lateYt.slice(lateYt.indexOf('const error = await applyYouTubeVerdict('));
+  assert.match(refused, /^const error = await applyYouTubeVerdict\(state, setCount, \{ expired: wasExpired, stale \}\);\s*if \(error\) \{[^}]*\}\);\s*return;\s*\}\s*if \(stale\(\)\) return;/);
+  assert.ok(refused.indexOf('return;') < refused.indexOf("config.accounts.youtube = name || placeholderName('youtube');"), 'never connected after a signed-out verdict');
+  const lateKick = block('function applyLateKickName(');
+  assert.ok(before(lateKick, 'const error = applyKickVerdict(state);', 'const resolved = kickNameToStore(snap.name, found)'), 'never connected after Kick refused it');
 });
 
 test('F96: automatic re-sync results reach Platform Logins and the log, rate-limited', () => {

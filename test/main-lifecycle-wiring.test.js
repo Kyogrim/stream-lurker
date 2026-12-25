@@ -95,8 +95,13 @@ test('G2.1/G2.3: a startup failure cannot leave a process with no window or tray
     assert.match(runtime, new RegExp(`step\\('[^']+', \\(\\) => \\{ ${step.replace(/[()]/g, '\\$&')} \\}\\);`), step);
   }
   // Fire-and-forget background work cannot surface as an unhandled rejection.
-  for (const fn of ['validateSavedSessions', 'checkYouTubeSessionHealth', 'refreshPlaceholderAccountNames', 'retryUnavailableExtensions']) {
+  for (const fn of ['validateSavedSessions', 'checkYouTubeSessionHealth', 'checkTwitchSessionHealth', 'checkKickSessionHealth', 'refreshPlaceholderAccountNames', 'retryUnavailableExtensions']) {
     assert.match(runtime, new RegExp(`runSafely\\('${fn}', ${fn}\\)`), fn);
+  }
+  // Every platform's session is checked soon after launch, then repeatedly.
+  for (const fn of ['checkYouTubeSessionHealth', 'checkTwitchSessionHealth', 'checkKickSessionHealth']) {
+    assert.ok(runtime.includes(`setTimeout(runSafely('${fn}', ${fn}), 45000);`), `${fn} at launch`);
+    assert.ok(runtime.includes(`setInterval(runSafely('${fn}', ${fn}), 45 * 60 * 1000);`), `${fn} every 45 minutes`);
   }
   assert.match(block("ipcMain.handle('save-config'"), /loadExtensions\(\)\.then\([\s\S]*?\}\)\.catch\(/);
   assert.match(block('function flushCookies('), /flushStore\(\)\)\.catch\(failed\)/);

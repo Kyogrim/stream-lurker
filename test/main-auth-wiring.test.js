@@ -60,7 +60,12 @@ test('F33: Kick counts as signed in only with session_token, everywhere', () => 
 
 test('F34: an expiry leaves a fingerprint that validateSavedSessions honours', () => {
   const health = section(/async function runYouTubeSessionHealthCheck\(/);
-  assert.match(health, /config\.youtubeExpiredFingerprint = expiredFingerprint/);
+  assert.match(health, /await expireYouTubeAccount\(snap\);/);
+  const expire = section(/async function expireYouTubeAccount\(/);
+  assert.match(expire, /config\.youtubeExpiredFingerprint = expiredFingerprint/);
+  // Reading the cookies takes a moment: a sign-in meanwhile is not expired.
+  assert.ok(expire.indexOf('await readYouTubeAuthCookies()') < expire.indexOf('accountEpochs.isCurrent(snap, config.accounts)'));
+  assert.ok(expire.indexOf('accountEpochs.isCurrent(snap, config.accounts)') < expire.indexOf('config.youtubeExpiredFingerprint = '));
   const validate = section(/async function validateSavedSessions\(/);
   // Issue 17: signed in means a fingerprint exists, so an expiry always has
   // a marker to leave (rotating cookies alone used to count and never match).
@@ -100,15 +105,18 @@ test('issue-19: a paste YouTube rejects puts the previous cookies back, or disco
   const importGoogle = section(/async function importGoogleSession\(/);
   assert.ok(importGoogle.indexOf('jarBefore = await readYouTubeJar()') < importGoogle.indexOf('writeCookieList(relevant'), 'copied before anything is written');
   assert.ok(importGoogle.indexOf('const markerBefore = config.youtubeExpiredFingerprint;') < importGoogle.indexOf('delete config.youtubeExpiredFingerprint'));
-  assert.match(importGoogle, /probe\.state === 'signed-out' && opts\.paste\) \{[\s\S]*?await restorePastedOver\(jarBefore, markerBefore\);[\s\S]*?\$\{restored\.userMessage\}/);
-  assert.match(importGoogle, /const restored = opts\.paste \? await restorePastedOver\(jarBefore, markerBefore\) : null;/, 'a paste nothing of which could be written also restores');
-  const restore = section(/async function restorePastedOver\(/);
+  // Finding 25: a Connect click too, not only a paste.
+  assert.match(importGoogle, /if \(!opts\.auto && probe && probe\.state === 'signed-out'\) \{[\s\S]*?const restored = await restoreJar\('youtube', jarBefore, markerBefore\);[\s\S]*?\$\{restored\}/);
+  assert.match(importGoogle, /const restored = opts\.auto \? '' : ` \$\{await restoreJar\('youtube', jarBefore, markerBefore\)\}`;/, 'an import nothing of which could be written also restores');
+  const restore = section(/async function restoreJar\(/);
   assert.ok(restore.indexOf('ses.cookies.remove(removalUrl(c), c.name)') < restore.indexOf('writeCookieList(jarBefore'), 'the pasted and probe cookies go first');
   assert.match(restore, /if \(back === jarBefore\.length\) \{/);
   // The fallback: the card must match the jar.
   const fallback = restore.slice(restore.lastIndexOf('youtubeAuthFingerprint('));
-  for (const step of ['delete config.accounts.youtube', "accountEpochs.bump('youtube')", 'saveConfig()', "send('session-expired', { platform: 'youtube' })"]) {
-    assert.ok(fallback.includes(step), step);
+  assert.match(fallback, /if \(hasAccount\(\)\) \{[^}]*expireAccount\(platform, \{ notify: false \}\);/);
+  const expire = section(/function expireAccount\(/);
+  for (const step of ['delete config.accounts[platform]', 'accountEpochs.bump(platform)', 'saveConfig()', "send('session-expired', { platform })"]) {
+    assert.ok(expire.includes(step), step);
   }
   assert.match(section(/async function readYouTubeJar\(/), /youtubeJarCookies\(\[/);
 });
@@ -148,21 +156,23 @@ test('F73 (Twitch writers): the startup check and the follows sync never write o
   // After the name lookup: a stale snapshot writes nothing, else it recovers.
   const lookupAt = validate.indexOf('await fetchTwitchUsername(tokenCookie.value)');
   const afterLookup = validate.slice(lookupAt);
-  assert.match(afterLookup, /^[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*if \(!accountEpochs\.isCurrent\(snap, config\.accounts\)\) \{\s*(?:\/\/[^\n]*\s*)*\} else if \(username\) \{/,
+  assert.match(afterLookup, /^[^\n]*\n\s*const username = found\.login;\n(?:\s*\/\/[^\n]*\n)*\s*if \(!accountEpochs\.isCurrent\(snap, config\.accounts\)\) \{\s*(?:\/\/[^\n]*\s*)*\} else if \(username\) \{/,
     'the first statement after the lookup skips every write when stale');
 
   // Each of the check's own writes re-bases the snapshot inside its branch.
-  const recover = afterLookup.slice(afterLookup.indexOf('config.accounts[platform] = username;'), afterLookup.indexOf("} else if (config.accounts[platform] !== 'Twitch User')"));
+  const recover = afterLookup.slice(afterLookup.indexOf('config.accounts[platform] = username;'), afterLookup.indexOf('} else if (found.status === 401) {'));
   assert.match(recover, /snap = accountEpochs\.snapshot\(platform, config\.accounts\);/, 're-based after the recovered name');
-  const placeholderAt = afterLookup.indexOf("config.accounts[platform] = 'Twitch User';");
-  const placeholder = afterLookup.slice(placeholderAt, afterLookup.indexOf('\n              }', placeholderAt));
-  assert.match(placeholder, /snap = accountEpochs\.snapshot\(platform, config\.accounts\);/, "re-based after the 'Twitch User' write");
+  // accounts#1: no placeholder for a token Twitch rejected, or could not be
+  // asked about; the check that later gets an answer uses this same snapshot.
+  assert.doesNotMatch(afterLookup, /config\.accounts\[platform\] = 'Twitch User'/);
+  assert.match(afterLookup, /\} else if \(found\.status === 401\) \{(?:\s*\/\/[^\n]*)*\s*isValid = false;\s*\} else if \(!config\.accounts\[platform\]\) \{(?:\s*\/\/[^\n]*)*\s*unconfirmed = true;\s*\}/);
 
   // The tail: a stale snapshot logs and moves on before any write.
   const tail = validate.slice(validate.indexOf('if (checkErrored) continue;'));
   const tailGuard = tail.match(/if \(!accountEpochs\.isCurrent\(snap, config\.accounts\)\) \{\s*addLog\(`[^`]*`\);\s*continue;\s*\}/);
   assert.ok(tailGuard, 'the tail guard skips the platform');
-  assert.ok(tailGuard.index < tail.indexOf('delete config.accounts[platform];'), 'before the expiry delete');
+  assert.ok(tailGuard.index < tail.indexOf('expireAccount(platform,'), 'before the expiry delete');
+  assert.ok(tailGuard.index < tail.indexOf('twitchUnchecked = snap;'), 'before an unanswered token is kept for later');
   assert.ok(tailGuard.index < tail.indexOf('config.accounts[platform] = placeholderName(platform);'), 'before the placeholder write');
 
   // get-twitch-follows: bounded, snapshot first, stale answers are not success.
@@ -191,7 +201,12 @@ test('F38/F39/F40: pastes and imports go through the shared parser and shaped wr
   const importGoogle = section(/async function importGoogleSession\(/);
   assert.match(importGoogle, /isYouTubeCookieDomain\(c\.domain\)/);
   assert.match(importGoogle, /hasGoogleSessionCookies\(relevant\)/);
-  assert.match(importGoogle, /youtubeSignedOutStreak = 0/);
+  // Finding 23: a re-sync used to clear the signed-out verdict here, so a dead
+  // session the extension kept writing never expired. Only a page that shows
+  // the session signed in, or a sign-in by hand, may clear it (simulated in
+  // main-session-wiring).
+  assert.doesNotMatch(importGoogle, /sessionJudges\.youtube\.(reset|signedIn)\(/);
+  assert.match(section(/function setSignedOut\(/), /sessionJudges\[p\]\.reset\(\)/);
 });
 
 test('G4.9: both Twitch paths use the one bounded resolver and tell network from rejection', () => {

@@ -99,7 +99,9 @@ async function connect(platform) {
     if (!cookies.length) { setResult(`No ${name} cookies found. Open ${name} and log in there first.`, 'err'); return; }
     const r = await SL.postImport({ ...deps, port: app.port, code: pairingCode, platform, cookies });
     if (r.success) {
-      setResult(`✓ ${name} connected${r.username ? ' as ' + r.username : ''}${r.cookiesSet != null ? ` (${r.cookiesSet} cookies)` : ''}.`, 'ok');
+      const who = `${r.username ? ' as ' + r.username : ''}${r.cookiesSet != null ? ` (${r.cookiesSet} cookies)` : ''}`;
+      if (r.verified === false) setResult(`${name} connected${who}, but not confirmed yet: Stream Lurker could not see it signed in. Check Platform Logins in the app in a while.`, null);
+      else setResult(`✓ ${name} connected${who}.`, 'ok');
       // Keep this one refreshed from now on: a one-off snapshot goes stale as
       // the platform rotates its tokens. A manual connect also lifts an in-app
       // sign-out, so the worker may push it again.
