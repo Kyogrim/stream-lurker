@@ -208,6 +208,21 @@ test('failed checks with nothing to carry are listed as unchecked, so "all faile
   assert.deepEqual([names(carried), carried.unchecked], [['twitch:a'], []]);
 });
 
+test('a platform switched off is unchecked, not offline, and its last entry is not carried', () => {
+  // What the scan gives for every channel of a platform that is off.
+  const skipped = (platform, username) => ({
+    platform, username, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true,
+  });
+  const streamers = monitored('kick:b', 'twitch:a', 'kick:c');
+  const prev = buildLiveStatus({ results: [live('twitch', 'a'), live('kick', 'b')], streamers, scannedAt: 0, intervalMs: 180000 });
+  const previous = new Map(prev.live.map(e => [channelKey(e.platform, e.username), e]));
+  const s = buildLiveStatus({
+    results: [live('twitch', 'a'), skipped('kick', 'b'), skipped('kick', 'c')], streamers, scannedAt: 60000, intervalMs: 180000, previous,
+  });
+  assert.deepEqual(names(s), ['twitch:a'], 'b was live a minute ago, but nobody is asking any more');
+  assert.deepEqual(s.unchecked, [{ platform: 'kick', username: 'b' }, { platform: 'kick', username: 'c' }]);
+});
+
 test('without a valid interval nothing is carried; a clock gone back expires the carry', () => {
   const streamers = monitored('twitch:a');
   const t0 = Date.UTC(2026, 9, 19, 14, 0, 0);
