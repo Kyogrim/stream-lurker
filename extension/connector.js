@@ -216,6 +216,9 @@
       error: typeof j.error === 'string' ? j.error : '',
       cookiesSet: Number.isFinite(j.cookiesSet) ? j.cookiesSet : null,
       username: typeof j.username === 'string' ? j.username : '',
+      // false: saved, but the app never saw the platform accept the session.
+      // null: it did not say (a Twitch import, or Kick with an older app).
+      verified: typeof j.verified === 'boolean' ? j.verified : null,
     };
   }
 

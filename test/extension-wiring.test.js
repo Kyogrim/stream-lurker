@@ -38,8 +38,8 @@ function hostAllowed(host) {
   });
 }
 
-test('manifest: version 1.3.0, worker is background.js', () => {
-  assert.equal(manifest.version, '1.3.0');
+test('manifest: version 1.3.1, worker is background.js', () => {
+  assert.equal(manifest.version, '1.3.1');
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.background.service_worker, 'background.js');
 });
@@ -291,6 +291,28 @@ test('popup end to end: pair, connect, auto-sync, signed-out in app, reconnect, 
   assert.equal(p.byId.dot.className, 'dot');
   assert.ok(p.platformButtons.every(b => b.disabled));
   assert.equal(net.imports.length, before);
+});
+
+test('popup: a session the app could not confirm is not reported as confirmed; an app that does not say reads as before', async () => {
+  const net = makeLoopback({ 47100: { kind: 'app', code: CODE } });
+  let verified = false;
+  const fetch = async (url, init) => {
+    const res = await net.fetch(url, init);
+    if (init.method !== 'POST') return res;
+    const body = await res.json();
+    return { ...res, json: async () => (verified === undefined ? body : { ...body, verified }) };
+  };
+  const p = loadPopup({ storage: makeStorage({ pairingCode: CODE }), net: { ...net, fetch }, cookies: makeCookieJar(YT_COOKIES) });
+  await waitFor(() => /port 47100/.test(p.byId.conn.textContent), 'verified status');
+  p.btn('youtube').click();
+  await waitFor(() => /not confirmed yet/.test(p.byId.result.textContent), 'unconfirmed result');
+  assert.equal(p.byId.result.className, 'result', 'neither green nor an error');
+  for (verified of [true, undefined]) {
+    await waitFor(() => !p.btn('youtube').disabled, 'buttons back');
+    p.btn('youtube').click();
+    await waitFor(() => p.byId.result.className === 'result ok', `verified: ${verified}`);
+    assert.match(p.byId.result.textContent, /^✓ YouTube connected as someone/);
+  }
 });
 
 test('popup: a YouTube connected inside the app reads as such, not as signed out (F53)', async () => {

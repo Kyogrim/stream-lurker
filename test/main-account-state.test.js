@@ -163,7 +163,7 @@ test('r2-7 regression: a re-sync already running when a paste writes is ended, e
 
 test('r2-7 regression: a re-sync that arrives while a paste runs writes nothing', async () => {
   const tickets = createSyncTickets();
-  const blocked = new Set(['youtube']); // youtubePastesRunning > 0
+  const blocked = new Set(['youtube']); // manualImportsRunning.youtube > 0
   const r = await simulatedImport({ tickets, blocked, auto: true, platform: 'youtube' });
   assert.equal(r.refused, true);
   assert.deepEqual(r.cookies, []);
@@ -187,7 +187,7 @@ test('r4-2: a ticket that has said no never says yes again, even once the block 
   const isBlocked = (p) => blocked.has(p);
   const ticket = tickets.take('youtube', { auto: true, isBlocked });
   assert.equal(ticket.valid(), true);
-  blocked.add('youtube'); // a paste starts (youtubePastesRunning > 0)
+  blocked.add('youtube'); // a paste starts (manualImportsRunning.youtube > 0)
   assert.equal(ticket.valid(), false, 'the re-sync stops at its next cookie');
   blocked.delete('youtube'); // and fails before it ends anything for good
   assert.equal(ticket.valid(), false, 'so the stopped re-sync undoes instead of saving');
