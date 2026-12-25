@@ -165,6 +165,8 @@ First launch walks you through it, and you can reopen the guide any time from
   of this repository.
 - Your config — including all watch history — is written atomically and kept alongside a
   rolling backup, so an unexpected shutdown can't leave it corrupt.
+  When a save fails (another program is holding the file, or the disk is full), the app keeps
+  trying, and it asks before it quits with changes that are not saved.
 - The connector extension reads a platform's cookies in your browser when you click
   **Connect** for it. After that it re-reads and re-sends them by itself about every 30
   minutes, for the platforms you connected and only while its pairing code is filled in,

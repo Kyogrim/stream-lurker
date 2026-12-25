@@ -38,6 +38,16 @@ for (const doc of ['CLAUDE.md', 'AGENTS.md']) {
     assert.deepEqual(at, [...at].sort((a, b) => a - b), 'in this order');
     assert.doesNotMatch(steps, /git tag|git push origin v/);
   });
+
+  test(`${doc} says what a live release still takes, and only what is true of the uploads and the updater`, () => {
+    const text = read(doc);
+    // electron-publish skips a live release with a warning (the publisher test
+    // below), and takes a draft on the tag with or without the v.
+    assert.match(text, /\*\*A live release takes no more uploads\.\*\*/);
+    assert.doesNotMatch(text, /the `v` counts/);
+    // describeUpdateError has its own words for it.
+    assert.doesNotMatch(text, /Cannot find latest\.yml/);
+  });
 }
 
 // electron-builder's publisher. A dev dependency, so a runtime-only install has
@@ -55,7 +65,7 @@ async function uploadBuild({ releaseType, existing }) {
   const load = createRequire(path.join(PUBLISHER, 'package.json'));
   const { httpExecutor, log } = load('builder-util');
   const { GitHubPublisher } = load(PUBLISHER);
-  const saved = { request: httpExecutor.request, doApiRequest: httpExecutor.doApiRequest, info: log.info };
+  const saved = { request: httpExecutor.request, doApiRequest: httpExecutor.doApiRequest, info: log.info, warn: log.warn };
   const releases = [];
   const create = (r) => {
     const id = releases.length + 1;
@@ -65,6 +75,7 @@ async function uploadBuild({ releaseType, existing }) {
   existing.forEach(create);
   const answer = () => new Promise(resolve => setImmediate(resolve));
   log.info = () => {};
+  log.warn = () => {};
   httpExecutor.request = async (_options, _cancel, data) => { await answer(); return JSON.stringify(data ? create(data) : releases); };
   httpExecutor.doApiRequest = async ({ path: p }) => {
     await answer();
@@ -79,7 +90,7 @@ async function uploadBuild({ releaseType, existing }) {
     return releases.map(r => ({ draft: r.draft, assets: r.assets.sort() }));
   } finally {
     Object.assign(httpExecutor, { request: saved.request, doApiRequest: saved.doApiRequest });
-    log.info = saved.info;
+    Object.assign(log, { info: saved.info, warn: saved.warn });
   }
 }
 
@@ -92,4 +103,11 @@ test('audit 52: with the draft made first, the installed publisher puts all thre
   const split = await uploadBuild({ releaseType, existing: [] });
   assert.deepEqual(split.flatMap(r => r.assets).sort(), all);
   assert.ok(split.every(r => r.draft), JSON.stringify(split));
+});
+
+test('what Releasing says about uploads: none to a live release, and a draft on the tag without the v takes them too', { skip: !installed && 'electron-builder is not installed' }, async () => {
+  const { releaseType } = pkg.build.publish[0];
+  assert.deepEqual(await uploadBuild({ releaseType, existing: [{ tag_name: 'v9.9.9-beta', draft: false }] }), [{ draft: false, assets: [] }]);
+  const [bare, ...more] = await uploadBuild({ releaseType, existing: [{ tag_name: '9.9.9-beta', draft: true }] });
+  assert.deepEqual([bare.assets.length, more], [3, []]);
 });

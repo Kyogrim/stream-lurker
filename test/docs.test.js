@@ -18,6 +18,16 @@ test('CLAUDE.md and AGENTS.md carry the same project section', () => {
   assert.equal(section('AGENTS.md'), section('CLAUDE.md'));
 });
 
+test('every test file belongs to a group the layout table names', () => {
+  for (const f of ['CLAUDE.md', 'AGENTS.md']) {
+    const row = read(f).split('\n').find(l => l.startsWith('| `test/` |'));
+    const groups = [...row.matchAll(/`([\w-]+?)(-\*)?`/g)].map(([, name, any]) => (any ? `${name}-` : name));
+    const named = t => groups.some(g => (g.endsWith('-') ? t.startsWith(g) : t === g));
+    const files = fs.readdirSync(__dirname).filter(t => t.endsWith('.test.js')).map(t => t.slice(0, -'.test.js'.length));
+    assert.deepEqual(files.filter(t => !named(t)), [], f);
+  }
+});
+
 test('audit 5: README says what Ghost Mode does, not that it stops the stream', () => {
   const readme = read('README.md');
   assert.doesNotMatch(readme, /suspends?\s+(video\s+)?decoding|auto-suspends/i);
