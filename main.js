@@ -46,10 +46,10 @@ const {
 } = require('./main/cookie-import');
 const {
   placeholderName, isPlaceholderName, sameAccountName, hasKickSessionToken, youtubeAuthFingerprint,
-  isNewYouTubeSignIn, youtubeRenameDecision, createAccountEpochs, createSyncTickets,
+  isNewYouTubeSignIn, youtubeRenameDecision, createAccountEpochs, createSyncTickets, createManualImports,
 } = require('./main/account-state');
 const {
-  createExpiryJudge, resyncOutcome, kickSessionState, readSettled, lookAtTwitchSession,
+  createExpiryJudge, resyncOutcome, kickSessionState, readSettled, lookAtTwitchSession, mayAnnounceAtLaunch,
 } = require('./main/session-health');
 const { resolveTwitchUser: resolveTwitchUserVia, twitchUserFailureMessage, describeTwitchUserResult } = require('./main/twitch-user');
 const { createLoginFlow } = require('./main/login-flow');
@@ -2448,6 +2448,7 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // notification is for the app's normal state, sitting in the tray. The cookies
 // stay: a verdict can be wrong, and deleting a live session cannot be undone.
 // A re-sync the platform does accept connects the account again by itself.
+// Returns whether the user was notified.
 function expireAccount(platform, { notify = true } = {}) {
   delete config.accounts[platform];
   accountEpochs.bump(platform);
@@ -2455,16 +2456,16 @@ function expireAccount(platform, { notify = true } = {}) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('session-expired', { platform });
   }
-  if (!notify || config[`${platform}Enabled`] === false) return;
-  if (config.notificationsEnabled !== false && Notification.isSupported()) {
-    try {
-      new Notification({
-        title: `${PLATFORM_LABEL[platform]} session expired`,
-        body: `Stream Lurker is signed out of ${PLATFORM_LABEL[platform]}. Reconnect from Platform Logins.`,
-        silent: true,
-      }).show();
-    } catch (e) { /* non-fatal */ }
-  }
+  if (!notify || config[`${platform}Enabled`] === false) return false;
+  if (config.notificationsEnabled === false || !Notification.isSupported()) return false;
+  try {
+    new Notification({
+      title: `${PLATFORM_LABEL[platform]} session expired`,
+      body: `Stream Lurker is signed out of ${PLATFORM_LABEL[platform]}. Reconnect from Platform Logins.`,
+      silent: true,
+    }).show();
+    return true;
+  } catch (e) { return false; /* non-fatal */ }
 }
 
 // The cookies' fingerprint is kept, so the next launch does not rebuild the
@@ -2495,7 +2496,7 @@ async function runYouTubeSessionHealthCheck() {
   if (config.youtubeEnabled === false) return;
   // A paste or a Connect click is trying other cookies, and may yet put the
   // saved ones back: what a page says now is not about this account.
-  if (manualImportsRunning.youtube > 0) return;
+  if (manualImports.onTrial('youtube')) return;
 
   const snap = accountEpochs.snapshot('youtube', config.accounts);
   const { state, name, nameSource } = await youtubeProbe.run();
@@ -2605,11 +2606,32 @@ async function runTwitchSessionHealthCheck(reason) {
   return 'expired';
 }
 
+// The account snapshot of a launch that found a Kick session_token without an
+// account (validateSavedSessions), as twitchUnchecked is for Twitch. A re-sync
+// whose page did not load leaves a dead one there, so Kick is asked first.
+let kickUnchecked = null;
+
+async function checkFoundKickSession() {
+  const snap = kickUnchecked;
+  if (!snap || !accountEpochs.isCurrent(snap, config.accounts)) return;
+  const found = await kickNameProbe.run();
+  const state = await readKickState(found);
+  if (state === 'unknown' || !accountEpochs.isCurrent(snap, config.accounts)) return;
+  kickUnchecked = null;
+  if (state !== 'live') return;
+  config.accounts.kick = kickNameToStore(undefined, found) || placeholderName('kick');
+  accountEpochs.bump('kick');
+  saveConfig();
+  addLog(`[Auth] Kick accepted the session found in the app; connected as ${config.accounts.kick}.`);
+  notifyLoginSuccess('kick', config.accounts.kick);
+}
+
 // Kick's page deletes the session_token of a session Kick ended, so its
 // absence is the verdict, and no page has to be loaded for it.
 async function checkKickSessionHealth() {
-  if (!config.accounts || !config.accounts.kick || config.kickEnabled === false) return;
-  if (manualImportsRunning.kick > 0) return; // as for YouTube
+  if (!config.accounts || config.kickEnabled === false) return;
+  if (manualImports.onTrial('kick')) return; // as for YouTube
+  if (!config.accounts.kick) return checkFoundKickSession();
   const snap = accountEpochs.snapshot('kick', config.accounts);
   const held = await readSettled(async () => hasKickSessionToken(await readKickSessionCookies()), pause);
   if (!accountEpochs.isCurrent(snap, config.accounts)) return;
@@ -2654,15 +2676,19 @@ async function validateSavedSessions() {
     let checkErrored = false;
     // YouTube already confirmed these exact cookies signed out.
     let knownExpired = false;
-    // Twitch could not be asked about a token no account is stored for.
+    // A sign-in no account is stored for, which the platform has not confirmed.
     let unconfirmed = false;
     // Taken before the first await: a Sign Out or a login while this platform
     // is being checked (Twitch's name lookup can take 15 s) must not be undone
     // by the writes below (F73).
     let snap = accountEpochs.snapshot(platform, config.accounts);
+    // One look ends a stored account here, so a cookie that a re-sync is
+    // replacing at this moment gets time to turn up. read: '' or null for none.
+    const look = (read) => (config.accounts[platform] ? readSettled(read, pause) : read());
 
     try {
       if (platform === 'twitch') {
+        await look(() => readTwitchToken(ses));
         const cookies = await ses.cookies.get({ name: 'auth-token' });
         isValid = cookies.some(c => c.domain && c.domain.includes('twitch.tv'));
         if (isValid) {
@@ -2698,7 +2724,10 @@ async function validateSavedSessions() {
       } else if (platform === 'kick') {
         // session_token only. kick_session is a visitor cookie every Kick
         // stream cell gets (see hasKickSessionToken).
-        isValid = hasKickSessionToken(await readKickSessionCookies(ses));
+        isValid = await look(async () => hasKickSessionToken(await readKickSessionCookies(ses)));
+        // A re-sync Kick did not confirm leaves its cookie here without an
+        // account; connecting it unasked would undo that.
+        unconfirmed = isValid && !config.accounts.kick;
       } else if (platform === 'youtube') {
         // Google no longer guarantees the legacy SID/SSID pair is present — modern
         // sessions can live entirely on the __Secure-*PSID family. Checking only
@@ -2708,8 +2737,7 @@ async function validateSavedSessions() {
         // __Secure-*PSIDTS/*PSIDCC alone: they are no session, they have no
         // fingerprint, so an expiry could leave no marker and every launch
         // re-added the account only for it to expire, and notify, again.
-        const cookies = await readYouTubeAuthCookies(ses);
-        const fingerprint = youtubeAuthFingerprint(cookies);
+        const fingerprint = await look(async () => youtubeAuthFingerprint(await readYouTubeAuthCookies(ses)));
         isValid = fingerprint !== null;
         if (isValid && !config.accounts.youtube && config.youtubeExpiredFingerprint) {
           if (fingerprint === config.youtubeExpiredFingerprint) {
@@ -2731,7 +2759,7 @@ async function validateSavedSessions() {
     }
 
     if (checkErrored) continue;
-    if (!accountEpochs.isCurrent(snap, config.accounts)) {
+    if (!accountEpochs.isCurrent(snap, config.accounts) || manualImports.onTrial(platform)) {
       addLog(`[Auth] ${platform.toUpperCase()} was signed in or out while its session was being checked; leaving it as it is.`);
       continue;
     }
@@ -2741,8 +2769,10 @@ async function validateSavedSessions() {
       continue;
     }
     if (unconfirmed) {
-      addLog('[Auth] Found a Twitch sign-in no account is saved for, but Twitch could not be asked about it yet. It connects once Twitch confirms it.');
-      twitchUnchecked = snap;
+      const label = PLATFORM_LABEL[platform];
+      addLog(`[Auth] Found a ${label} sign-in no account is saved for. It connects once ${label} confirms it.`);
+      if (platform === 'twitch') twitchUnchecked = snap;
+      else kickUnchecked = snap;
       continue;
     }
 
@@ -2755,9 +2785,11 @@ async function validateSavedSessions() {
         } else {
           addLog(`[Auth] Session expired for ${platform.toUpperCase()}. Marking as disconnected.`);
         }
-        // No notification for one look at launch: the extension's first re-sync
-        // often signs it in again within minutes.
-        expireAccount(platform, { notify: false });
+        // Nothing is left to ask a second time, so one look ends it.
+        if (expireAccount(platform, { notify: mayAnnounceAtLaunch(config.launchExpiryToldAt, platform) })) {
+          config.launchExpiryToldAt = { ...config.launchExpiryToldAt, [platform]: Date.now() };
+          saveConfig();
+        }
       }
     } else {
       if (!config.accounts[platform]) {
@@ -2785,6 +2817,9 @@ ipcMain.handle('get-config', () => {
   noteDashboardExtensions(config.extensions);
   return config;
 });
+
+// The in-app sign-in windows on screen: platform -> BrowserWindow.
+const loginWindows = new Map();
 
 ipcMain.handle('open-login-modal', async (event, { platform }) => {
   return new Promise((resolve, reject) => {
@@ -2839,6 +2874,7 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
       }
     });
     setContentsRole(loginWin.webContents, 'login');
+    loginWindows.set(p, loginWin);
 
     loginWin.setMenuBarVisibility(false);
     // Use the spoofed clean Chrome UA for every platform. It stays consistent with
@@ -2870,6 +2906,9 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
     // One poll: truthy (with the name when the proof carries one) once signed in.
     async function detectLogin() {
       if (loginWin.isDestroyed()) return null;
+      // The cookies in the jar are those of a Connect click or a paste, which
+      // may yet be refused and taken out again.
+      if (manualImports.onTrial(p)) return null;
       const url = loginWin.webContents.getURL();
       if (!url || url === 'about:blank') return null;
 
@@ -2886,6 +2925,7 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
         lastKickProof = { token, at: Date.now() };
         const res = await run(KICK_USER_SCRIPT, 15000);
         const name = kickNameFrom(res, { requireApi: true });
+        if (manualImports.onTrial(p)) return null; // one started while Kick was asked
         if (name) return { name };
         const note = ((res && res.tried) || []).join(' | ') || 'no answer';
         if (note !== lastKickNote) {
@@ -3133,7 +3173,10 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
       log: (text) => addLog(`[Auth] Login modal for ${label}: ${text}`),
       deadlineMs: LOGIN_TIMEOUT_MS,
     });
-    loginWin.on('closed', () => flow.windowClosed());
+    loginWin.on('closed', () => {
+      if (loginWindows.get(p) === loginWin) loginWindows.delete(p);
+      flow.windowClosed();
+    });
     flow.start();
   });
 });
@@ -3167,10 +3210,19 @@ ipcMain.handle('logout-platform', async (event, { platform }) => {
   }
 });
 
+// Every cookie of a site, those of its subdomains included. Not the `domain`
+// filter of cookies.get: it returns what a request to that very host would
+// carry (Electron 44.13.3), so cookies of www.youtube.com or accounts.google.com
+// alone survived a Sign Out, and a refused Connect left its own there.
+async function readSiteCookies(site, ses = session.fromPartition('persist:default')) {
+  return (await ses.cookies.get({})).filter(c => isCookieDomainOf(c.domain, site));
+}
+
 // Deletes every cookie a platform's sign-in lives on. Used by Sign Out, and
 // again when an extension re-sync that was already writing when the user
 // signed out finishes after the first purge.
-async function purgePlatformCookies(p, { quiet = false } = {}) {
+// stop(): asked before every cookie, true once these are somebody else's.
+async function purgePlatformCookies(p, { quiet = false, stop = () => false } = {}) {
   const ses = session.fromPartition('persist:default');
 
   // Find all cookies for the platform's domain and delete them programmatically
@@ -3182,13 +3234,12 @@ async function purgePlatformCookies(p, { quiet = false } = {}) {
   if (!domainFilter) return;
 
   // Clear cookies from all Google-related domains for thorough logout
-  const domains = p === 'youtube'
-    ? [domainFilter, 'youtube.com', 'accounts.google.com', 'myaccount.google.com']
-    : [domainFilter];
+  const domains = p === 'youtube' ? [domainFilter, 'youtube.com'] : [domainFilter];
   for (const d of domains) {
-    const cookies = await ses.cookies.get({ domain: d });
+    const cookies = await readSiteCookies(d, ses);
     if (!quiet) addLog(`[Auth] Found ${cookies.length} session cookies for ${d}. Deleting...`);
     for (const cookie of cookies) {
+      if (stop()) return;
       const scheme = cookie.secure ? 'https' : 'http';
       const domain = cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain;
       const url = `${scheme}://${domain}${cookie.path}`;
@@ -4149,7 +4200,7 @@ ipcMain.handle('open-external', async (event, url) => {
 // browser and pastes their cookies. A token-ONLY import gets logged out on load
 // because the session is bound to the browser's device cookies (unique_id, etc.),
 // so we accept the FULL `document.cookie` string and replicate the whole session.
-ipcMain.handle('set-twitch-token', async (event, rawInput) => {
+ipcMain.handle('set-twitch-token', (event, rawInput) => importingByHand('twitch', async (hold) => {
   try {
     const raw = String(rawInput || '').trim();
 
@@ -4183,16 +4234,19 @@ ipcMain.handle('set-twitch-token', async (event, rawInput) => {
     // 1) Verify the token resolves a user BEFORE touching cookies (non-destructive).
     // A network failure is not a rejection: nothing is changed and the user is
     // told to retry, not to sign in again.
+    const ticket = importTicket('twitch', { hold });
     const check = await resolveTwitchUser(token);
     addLog(`[Auth] Token validation ${describeTwitchUserResult(check)}.`);
     const username = check.login;
     if (!username) {
       return { success: false, error: twitchUserFailureMessage(check, 'token') };
     }
+    if (!ticket.valid()) return ticket.refuse();
     // Kept from the extension's re-sync, which would put the browser's
     // Twitch session back over this one (F53). Before the writes below, so a
     // re-sync already running stops instead of finishing on top of them.
     setSignedOut('twitch', true, 'app-login');
+    ticket.claim();
 
     // Ensure a `login` cookie is present so the web client knows the username.
     if (!pairs.some(p => p.name.toLowerCase() === 'login')) {
@@ -4226,6 +4280,7 @@ ipcMain.handle('set-twitch-token', async (event, rawInput) => {
       }
     }
     const verify = await ses.cookies.get({ name: 'auth-token' });
+    if (!ticket.valid()) return ticket.undo();
     addLog(`[Auth] Imported Twitch session for ${username}: set ${setCount}/${pairs.length} cookies (auth-token present: ${verify.length > 0}).`);
 
     config.accounts = config.accounts || {};
@@ -4240,7 +4295,7 @@ ipcMain.handle('set-twitch-token', async (event, rawInput) => {
     addLog(`[Auth] Twitch token import failed: ${err.message}`);
     return { success: false, error: err.message };
   }
-});
+}));
 
 // Browser-assisted YouTube/Google login. Google blocks embedded sign-in
 // ("this browser may not be secure"), so the user exports their google.com +
@@ -4255,35 +4310,44 @@ ipcMain.handle('set-twitch-token', async (event, rawInput) => {
 // arriving meanwhile would write the browser's Google session over the pasted
 // one, and the card would then name the paste's account over the browser's
 // cookies. So while a paste runs, automatic YouTube imports are refused
-// (autoImportTicket), and one already running loses its ticket before the
-// paste copies or writes the jar (importGoogleSession). writeCookieList asks
+// (importTicket), and one already running loses its ticket before the
+// paste copies or writes the jar (ticket.claim). writeCookieList asks
 // that ticket before every cookie it removes or sets, so the re-sync stops at
 // its next cookie instead of interleaving the rest of its writes with the
 // paste's. Nothing is persisted: a paste that fails leaves re-sync as it was.
 //
 // Connect YouTube and Connect Kick in the extension wait for a page's verdict
 // and put the previous session back on a "no", exactly like a paste, so they
-// hold re-syncs off the same way (holdingOnClick).
-const manualImportsRunning = { youtube: 0, kick: 0 };
-async function holdingResyncs(platform, run) {
-  manualImportsRunning[platform]++;
+// hold re-syncs off the same way (holdingOnClick). For the same reason only one
+// of them runs at a time per platform (createManualImports). Twitch too: two of
+// them would write their cookies into each other's.
+const manualImports = createManualImports({
+  onAbandoned: (platform) => {
+    syncTickets.bump(platform);
+    addLog(`[Auth] Checking a ${PLATFORM_LABEL[platform]} sign-in never finished; another one can be tried now.`);
+  },
+});
+
+async function importingByHand(platform, run) {
+  const hold = manualImports.begin(platform);
+  if (!hold) return { success: false, error: `Stream Lurker is still checking the ${PLATFORM_LABEL[platform]} sign-in you sent a moment ago. Wait a minute, then try again.` };
   try {
-    return await run();
+    return await run(hold);
   } finally {
-    manualImportsRunning[platform]--;
+    hold.end();
   }
 }
 
 function holdingOnClick(platform, importer) {
   return (cookies, opts) => (opts.auto
     ? importer(cookies, opts)
-    : holdingResyncs(platform, () => importer(cookies, opts)));
+    : importingByHand(platform, (hold) => importer(cookies, { ...opts, hold })));
 }
 
-ipcMain.handle('set-google-cookies', (event, blob) => holdingResyncs('youtube', async () => {
+ipcMain.handle('set-google-cookies', (event, blob) => importingByHand('youtube', async (hold) => {
   try {
     const parsed = assignPastedYouTubeDomains(parseCookieBlob(blob));
-    const result = await importGoogleSession(parsed, { paste: true });
+    const result = await importGoogleSession(parsed, { paste: true, hold });
     // Connected by hand in the app: the extension's re-sync would replace
     // these cookies with the browser's (F53).
     if (result && result.success) setSignedOut('youtube', true, 'app-login');
@@ -4306,14 +4370,14 @@ ipcMain.handle('set-google-cookies', (event, blob) => holdingResyncs('youtube', 
 // which existing same-named cookies go first (Chromium blocks a JS-readable
 // cookie from overwriting an httpOnly one). All clearing happens before the
 // first write, so one import never deletes a cookie it just wrote.
-// stillValid: an automatic import's ticket.valid. It is asked before every
-// cookie is removed or set (applyCookiePlan), so a re-sync ended mid-write
-// stops there instead of finishing on top of a paste or a login made in the
-// app; the importer's check right after then undoes it. Returns how many
-// cookies were set.
-async function writeCookieList(cookieList, defaultDomain, { stillValid } = {}) {
+// stillValid: the import's ticket.valid. It is asked before every
+// cookie is removed or set (applyCookiePlan), so an import ended mid-write
+// stops there instead of finishing on top of a Sign Out, a paste or a login made
+// in the app; the importer's check right after then undoes it. keepSession: see
+// cookieSetDetails. Returns how many cookies were set.
+async function writeCookieList(cookieList, defaultDomain, { stillValid, keepSession } = {}) {
   const ses = session.fromPartition('persist:default');
-  const plan = planCookieWrites(cookieList, { defaultDomain });
+  const plan = planCookieWrites(cookieList, { defaultDomain, keepSession });
   const { set } = await applyCookiePlan(plan, ses.cookies, {
     stillValid,
     onSetError: (details, e) => addLog(`[Ext] Could not set cookie ${details.name}: ${e.message}`),
@@ -4324,14 +4388,14 @@ async function writeCookieList(cookieList, defaultDomain, { stillValid } = {}) {
 // Every cookie on the hosts a YouTube import writes to (see youtubeJarCookies).
 async function readYouTubeJar(ses = session.fromPartition('persist:default')) {
   return youtubeJarCookies([
-    ...await ses.cookies.get({ domain: 'youtube.com' }),
-    ...await ses.cookies.get({ domain: 'google.com' }),
+    ...await readSiteCookies('youtube.com', ses),
+    ...await readSiteCookies('google.com', ses),
   ]);
 }
 
 // Every Kick cookie the jar holds.
 async function readKickJar(ses = session.fromPartition('persist:default')) {
-  return (await ses.cookies.get({ domain: 'kick.com' })).filter(c => isCookieDomainOf(c.domain, 'kick.com'));
+  return readSiteCookies('kick.com', ses);
 }
 
 // Undoes a paste, or a Connect click in the extension, that the platform
@@ -4340,7 +4404,10 @@ async function readKickJar(ses = session.fromPartition('persist:default')) {
 // YouTube's expiry marker to what it was. When that cannot be done completely,
 // the platform is disconnected instead, so the card never shows it connected
 // over a jar that is signed out. Returns the sentence that says which happened.
-async function restoreJar(platform, jarBefore, markerBefore) {
+// stillValid: the import's ticket.valid. A Sign Out while this runs ends it, or
+// the session the user just signed out of would be written back; the caller
+// then undoes the import (ticket.undo).
+async function restoreJar(platform, jarBefore, stillValid, markerBefore) {
   const label = PLATFORM_LABEL[platform];
   const readJar = platform === 'youtube' ? readYouTubeJar : readKickJar;
   const hasAccount = () => !!(config.accounts && config.accounts[platform]);
@@ -4348,9 +4415,11 @@ async function restoreJar(platform, jarBefore, markerBefore) {
     try {
       const ses = session.fromPartition('persist:default');
       for (const c of await readJar(ses)) {
+        if (!stillValid()) return '';
         await ses.cookies.remove(removalUrl(c), c.name);
       }
-      const back = jarBefore.length ? await writeCookieList(jarBefore, `.${platform}.com`) : 0;
+      const back = jarBefore.length ? await writeCookieList(jarBefore, `.${platform}.com`, { stillValid, keepSession: true }) : 0;
+      if (!stillValid()) return '';
       if (back === jarBefore.length) {
         if (platform === 'youtube') {
           if (markerBefore) config.youtubeExpiredFingerprint = markerBefore;
@@ -4371,9 +4440,10 @@ async function restoreJar(platform, jarBefore, markerBefore) {
   if (platform === 'youtube') {
     try {
       const fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies());
-      if (fingerprint) config.youtubeExpiredFingerprint = fingerprint;
+      if (fingerprint && stillValid()) config.youtubeExpiredFingerprint = fingerprint;
     } catch (e) { /* no marker */ }
   }
+  if (!stillValid()) return '';
   if (hasAccount()) {
     // No notification: the user is looking at the answer this returns.
     expireAccount(platform, { notify: false });
@@ -4409,7 +4479,7 @@ const AUTO_IMPORT_PROBE_BUDGET_MS = 15000;
 // Import functions used by the extension receiver. Each takes an array of cookie
 // objects (as returned by chrome.cookies.getAll) for that platform.
 async function importTwitchSession(cookieList, opts = {}) {
-  const ticket = autoImportTicket('twitch', opts);
+  const ticket = importTicket('twitch', opts);
   const list = (cookieList || [])
     // A real hostname within twitch.tv; a suffix match alone let
     // 'evil.com?.twitch.tv' through (see isCookieDomainOf).
@@ -4427,6 +4497,9 @@ async function importTwitchSession(cookieList, opts = {}) {
     return { success: false, error: twitchUserFailureMessage(check, 'session') };
   }
   if (!ticket.valid()) return ticket.refuse();
+  // Not before Twitch accepted the token: a re-sync ended halfway through its
+  // writes needs these to follow.
+  ticket.claim();
   accountEpochs.bump('twitch');
   if (!list.some(c => c.name.toLowerCase() === 'login')) {
     list.push({ name: 'login', value: username, domain: '.twitch.tv', path: '/', secure: true, httpOnly: false, sameSite: 'no_restriction' });
@@ -4478,7 +4551,7 @@ async function applyYouTubeVerdict(state, setCount, { expired, stale }) {
 // Verify modal. Neither that nor a click in the extension (no opts) may report
 // success for cookies YouTube rejects.
 async function importGoogleSession(cookieList, opts = {}) {
-  const ticket = autoImportTicket('youtube', opts);
+  const ticket = importTicket('youtube', opts);
   // C1: youtube.com (any subdomain), and exactly google.com / accounts.google.com.
   const relevant = (cookieList || []).filter(c => c && c.name && isYouTubeCookieDomain(c.domain));
   if (!relevant.length) {
@@ -4497,9 +4570,8 @@ async function importGoogleSession(cookieList, opts = {}) {
   // Ends an automatic re-sync already running, before this paste or click
   // copies the jar or writes to it: it stops at its next cookie remove or set
   // (writeCookieList) and returns through ticket.undo() without touching the
-  // account (see set-google-cookies). A manual import's own ticket is never
-  // automatic, so it stays valid.
-  if (!opts.auto) syncTickets.bump('youtube');
+  // account (see set-google-cookies). Nothing for a re-sync itself.
+  ticket.claim();
   // Cookies YouTube then rejects must not leave the user worse off: the jar
   // about to change is kept here and put back (restoreJar). null when it
   // could not be read.
@@ -4513,7 +4585,8 @@ async function importGoogleSession(cookieList, opts = {}) {
   if (!ticket.valid()) return ticket.undo();
   if (!setCount) {
     // The same-named cookies were cleared before the writes failed.
-    const restored = opts.auto ? '' : ` ${await restoreJar('youtube', jarBefore, markerBefore)}`;
+    const restored = opts.auto ? '' : ` ${await restoreJar('youtube', jarBefore, ticket.valid, markerBefore)}`;
+    if (!ticket.valid()) return ticket.undo();
     return { success: false, error: `None of those cookies could be saved (see the activity log).${restored}${opts.paste ? ' Export them again and paste the whole export.' : ''}` };
   }
 
@@ -4546,13 +4619,16 @@ async function importGoogleSession(cookieList, opts = {}) {
   // load does not refuse it: YouTube is asked a second time, about the cookies
   // written again, because a page that refuses a session deletes them.
   if (!opts.auto && probe && probe.state === 'signed-out') {
-    await writeCookieList(relevant, '.youtube.com');
+    await writeCookieList(relevant, '.youtube.com', { stillValid: ticket.valid });
+    if (!ticket.valid()) return ticket.undo();
     probe = await youtubeProbe.fresh();
+    if (!ticket.valid()) return ticket.undo();
   }
   if (!opts.auto && probe && probe.state === 'signed-out') {
     // The dead cookies came from this import, so the user's previous session
     // (possibly a working one) goes back in their place, and the error says so.
-    const restored = await restoreJar('youtube', jarBefore, markerBefore);
+    const restored = await restoreJar('youtube', jarBefore, ticket.valid, markerBefore);
+    if (!ticket.valid()) return ticket.undo();
     addLog(`[${opts.paste ? 'Auth' : 'Ext'}] Wrote ${setCount} ${opts.paste ? 'pasted ' : ''}Google/YouTube cookies, but YouTube shows them signed out. ${restored}`);
     return { success: false, error: opts.paste
       ? `YouTube still shows you as signed out with those cookies. ${restored} Sign in on youtube.com in your browser, export the cookies again, and paste the whole export.`
@@ -4638,6 +4714,7 @@ const KICK_NAME_RECHECK_MS = 12 * 60 * 60 * 1000;
 let kickNameCheckedAt = 0;
 
 const KICK_REFUSED_ERROR = 'Kick did not accept this browser\'s session, so Kick stays disconnected. Sign in again on kick.com, then click Connect Kick.';
+const KICK_UNCONFIRMED_ERROR = 'Kick did not confirm this session just now, so Kick stays disconnected. The next automatic sync tries again.';
 
 // kickSessionState for the page load that gave `found`. A jar that cannot be
 // read says nothing about the session.
@@ -4649,19 +4726,21 @@ async function readKickState(found) {
 
 // Applies Kick's verdict on a background re-sync, as applyYouTubeVerdict does
 // for YouTube. Without it a dead session in the browser would be connected
-// again, and expire and notify again, on every re-sync.
+// again, and expire and notify again, on every re-sync. expired is always true:
+// no marker says that Kick ended this account, and with none stored one page
+// that did not load is no reason to connect one. The next re-sync asks again.
 function applyKickVerdict(state) {
-  const outcome = resyncOutcome({ state, stored: !!config.accounts.kick, judge: sessionJudges.kick });
+  const outcome = resyncOutcome({ state, stored: !!config.accounts.kick, expired: true, judge: sessionJudges.kick });
   if (outcome === 'keep') return '';
   if (outcome === 'expire') {
     addLog('[Auth] Kick session has expired. Reconnect from Platform Logins.');
     expireAccount('kick');
   }
-  return KICK_REFUSED_ERROR;
+  return state === 'signed-out' ? KICK_REFUSED_ERROR : KICK_UNCONFIRMED_ERROR;
 }
 
 async function importKickSession(cookieList, opts = {}) {
-  const ticket = autoImportTicket('kick', opts);
+  const ticket = importTicket('kick', opts);
   // A real hostname within kick.com (see isCookieDomainOf).
   const relevant = (cookieList || []).filter(c => c && isCookieDomainOf(c.domain, 'kick.com'));
   if (!relevant.length) return { success: false, error: 'No kick.com cookies found. Open kick.com (logged in) first.' };
@@ -4678,9 +4757,9 @@ async function importKickSession(cookieList, opts = {}) {
   if (!ticket.valid()) return ticket.refuse();
   // Kept, and re-syncs ended, for a Connect click that Kick then refuses, as
   // importGoogleSession does.
+  ticket.claim();
   let jarBefore = null;
   if (!opts.auto) {
-    syncTickets.bump('kick');
     try { jarBefore = await readKickJar(); } catch (e) { addLog(`[Auth] Could not keep a copy of the current Kick cookies: ${e.message}`); }
   }
   accountEpochs.bump('kick');
@@ -4709,7 +4788,8 @@ async function importKickSession(cookieList, opts = {}) {
     if (!ticket.valid()) return ticket.undo();
     if (answer.settled) {
       if (!opts.auto && state === 'signed-out') {
-        const restored = await restoreJar('kick', jarBefore);
+        const restored = await restoreJar('kick', jarBefore, ticket.valid);
+        if (!ticket.valid()) return ticket.undo();
         addLog(`[Ext] Wrote ${setCount} Kick cookies, but Kick did not accept the session. ${restored}`);
         return { success: false, error: `Kick did not accept this session. ${restored} Sign in again on kick.com, then click Connect Kick.` };
       }
@@ -4736,7 +4816,7 @@ async function importKickSession(cookieList, opts = {}) {
   if (opts.auto && previous && !isPlaceholderName(previous) && !sameAccountName(previous, config.accounts.kick)) {
     addLog(`[Ext] The Kick account changed from ${previous} to ${config.accounts.kick} with a background re-sync from the browser extension.`);
   }
-  if (awaitingVerdict) addLog(`[Ext] Re-synced ${setCount} Kick cookies; Kick is still checking them, and the account connects unless it refuses them.`);
+  if (awaitingVerdict) addLog(`[Ext] Re-synced ${setCount} Kick cookies; Kick is still checking them, and the account connects once it accepts them.`);
   else addLog(`[Ext] ${opts.auto ? 'Re-synced' : 'Imported'} Kick session as ${config.accounts.kick} (${setCount} cookies${lateLookup ? ', account name still being looked up' : ''}).`);
   if (lateLookup) applyLateKickName(lateLookup, ticket);
   const result = { success: true, username: config.accounts.kick, cookiesSet: setCount };
@@ -4804,14 +4884,25 @@ function setSignedOut(platform, signedOut, reason = 'signed-out') {
   // Every sign-in and sign-out by hand comes through here, and what was seen
   // of the session before it says nothing about the one after.
   if (sessionJudges[p]) sessionJudges[p].reset();
-  // Also ends any automatic import already running for it.
+  if (config.launchExpiryToldAt && config.launchExpiryToldAt[p]) {
+    delete config.launchExpiryToldAt[p];
+    saveConfig();
+  }
+  // Nor does a failed re-sync from before: Platform Logins would go on telling
+  // the user to do what they just did.
+  const resynced = !!extensionAutoSync[p];
+  if (resynced && !extensionAutoSync[p].ok) {
+    delete extensionAutoSync[p];
+    if (extensionLastAutoSync && extensionLastAutoSync.platform === p) extensionLastAutoSync = null;
+  }
+  // Also ends any import already running for it.
   if (signedOut) syncTickets.bump(p);
   const current = signedOutReasonIn(config.signedOutPlatforms, p);
   if (signedOut ? current === reason : current === null) return;
   config.signedOutPlatforms = withSignedOut(config.signedOutPlatforms, p, signedOut, Date.now(), reason);
   saveConfig();
   // Only worth saying to someone whose extension re-syncs this platform.
-  if (signedOut && reason === 'app-login' && extensionAutoSync[p]) {
+  if (signedOut && reason === 'app-login' && resynced) {
     addLog(`[Ext] The browser extension will no longer re-sync ${PLATFORM_LABEL[p]}, so it cannot replace the session you just connected here. Click Connect ${PLATFORM_LABEL[p]} in the extension to turn it back on.`);
   }
 }
@@ -4819,39 +4910,57 @@ function setSignedOut(platform, signedOut, reason = 'signed-out') {
 // See createSyncTickets (account-state.js).
 const syncTickets = createSyncTickets();
 
-// For one import: valid() while it may still write, refuse() before anything
-// was written, undo() after. A Sign Out's own purge may have run before this
-// import's writes landed, so undo() purges again; a login made in the app
-// meanwhile keeps its cookies.
-function autoImportTicket(platform, opts) {
+// For one import: valid() while it may still write, claim() right before a
+// sign-in by hand first does, refuse() before anything was written, undo()
+// after. A Sign Out's own purge may have run before this import's writes landed,
+// so undo() purges again; a login made in the app meanwhile keeps its cookies,
+// and so does another sign-in by hand that took the platform over. opts.hold: a
+// sign-in by hand's (importingByHand).
+function importTicket(platform, opts) {
+  const { auto = false, hold = null } = opts || {};
+  const label = PLATFORM_LABEL[platform];
   const ticket = syncTickets.take(platform, {
-    auto: !!(opts && opts.auto),
+    auto,
     // A paste or a Connect click in progress holds re-sync off until it has
     // its answer (see set-google-cookies); checked on every valid(), so it
     // also stops a re-sync that was already past its first check.
-    isBlocked: (p) => isSignedOutIn(config.signedOutPlatforms, p) || manualImportsRunning[p] > 0,
+    isBlocked: (p) => isSignedOutIn(config.signedOutPlatforms, p) || manualImports.onTrial(p),
   });
   // SIGNED_OUT only while re-sync is still off: had the user already clicked
   // Connect in the extension again, it would make the extension drop the
-  // platform they just reconnected.
+  // platform they just reconnected. SUPERSEDED: a sign-in by hand held this
+  // re-sync off or took over from it, which is no failure (recordAutoSync).
   const refuse = () => {
+    if (!auto) {
+      return { success: false, error: hold && !hold.current
+        ? `Checking this ${label} sign-in took too long, so Stream Lurker gave up on it. Try again.`
+        : `You signed out of ${label} in Stream Lurker while this sign-in was still being checked, so it was not used. Try again if you want ${label} connected.` };
+    }
     const reason = signedOutReasonIn(config.signedOutPlatforms, platform);
     return reason
       ? { success: false, code: 'SIGNED_OUT', error: autoSyncRefusalFor(reason) }
-      : { success: false, error: `Your ${PLATFORM_LABEL[platform]} sign-in in Stream Lurker changed while this re-sync ran, so it was not applied.` };
+      : { success: false, code: 'SUPERSEDED', error: `A ${label} sign-in made by hand came first, so this re-sync was skipped. The next one runs as usual.` };
   };
   return {
     valid: ticket.valid,
+    claim() {
+      if (auto) return;
+      ticket.claim();
+      hold.claim();
+    },
     refuse,
     async undo() {
-      if (signedOutReasonIn(config.signedOutPlatforms, platform) === 'signed-out') {
+      const taken = () => manualImports.takenFrom(platform, hold);
+      if (signedOutReasonIn(config.signedOutPlatforms, platform) === 'signed-out' && !taken()) {
         try {
-          await purgePlatformCookies(platform, { quiet: true });
+          await purgePlatformCookies(platform, { quiet: true, stop: taken });
         } catch (err) {
-          addLog(`[Ext] Could not remove the cookies of a ${PLATFORM_LABEL[platform]} re-sync that finished after Sign Out: ${err.message}`);
+          addLog(`[Ext] Could not remove the ${label} cookies of an import that finished after Sign Out: ${err.message}`);
         }
       }
-      addLog(`[Ext] Dropped a ${PLATFORM_LABEL[platform]} re-sync from the browser extension that was still running when its automatic re-sync was turned off.`);
+      addLog(auto
+        ? `[Ext] Dropped a ${label} re-sync from the browser extension that was still running when its automatic re-sync was turned off.`
+        : `[Auth] Dropped a ${label} sign-in that was still being checked when it was signed out or given up on.`);
       return refuse();
     },
   };
@@ -4872,8 +4981,8 @@ function recordAutoSync({ platform, ok, error, status }) {
   if (!ok && autoSyncLogThrottle.shouldLog(`${platform}|${entry.error}`)) {
     addLog(`[Ext] Auto re-sync of ${PLATFORM_LABEL[platform] || platform} rejected: ${entry.error}`);
   }
-  // A 409 is the user's own Sign Out (or in-app login) taking effect, and the
-  // extension stops re-syncing that platform: nothing to warn them about.
+  // A 409 is the user's own Sign Out, in-app login or Connect click taking
+  // effect: nothing to warn them about.
   if (status === 409) return;
   extensionAutoSync[platform] = entry;
   extensionLastAutoSync = { platform, ...entry };
@@ -4895,15 +5004,24 @@ let cookieReceiverStarting = false;
 let cookieReceiverError = '';
 const pairingGuard = createPairingGuard();
 
+// A Connect click in the extension went through. An in-app sign-in window still
+// open for that platform (the user tried it first) has nothing left to do, and
+// would take the session just connected for one made in it.
+function connectedByExtension(platform) {
+  setSignedOut(platform, false);
+  const loginWin = loginWindows.get(platform);
+  if (loginWin && !loginWin.isDestroyed()) loginWin.close();
+}
+
 // Every check on a request (Host, Origin, content type, pairing code, lockout,
 // SIGNED_OUT) is in cookie-receiver.js.
 const handleReceiverRequest = createReceiverHandler({
   getPort: () => cookieReceiverPort,
   getPairingCode,
   guard: pairingGuard,
-  importers: { twitch: importTwitchSession, youtube: holdingOnClick('youtube', importGoogleSession), kick: holdingOnClick('kick', importKickSession) },
+  importers: { twitch: holdingOnClick('twitch', importTwitchSession), youtube: holdingOnClick('youtube', importGoogleSession), kick: holdingOnClick('kick', importKickSession) },
   isSignedOut: (platform) => autoSyncRefusalFor(signedOutReasonIn(config.signedOutPlatforms, platform)),
-  onManualImport: (platform) => setSignedOut(platform, false),
+  onManualImport: connectedByExtension,
   onAutoAttempt: recordAutoSync,
   onCodeRejected: () => { extensionCodeRejectedAt = Date.now(); },
   log: addLog,

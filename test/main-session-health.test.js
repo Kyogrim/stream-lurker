@@ -4,7 +4,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  VERDICT_GAP_MS, JAR_SETTLE_MS, createExpiryJudge, resyncOutcome, kickSessionState, readSettled, lookAtTwitchSession,
+  VERDICT_GAP_MS, JAR_SETTLE_MS, LAUNCH_NOTICE_GAP_MS, createExpiryJudge, resyncOutcome, kickSessionState, readSettled,
+  lookAtTwitchSession, mayAnnounceAtLaunch,
 } = require('../main/session-health');
 
 const MIN = 60 * 1000;
@@ -103,6 +104,21 @@ test('readSettled looks once more, after the time an import needs to write', asy
   assert.equal(await readSettled(async () => values.shift(), async (ms) => { waits.push(ms); }), 'written meanwhile');
   assert.deepEqual(waits, [JAR_SETTLE_MS]);
   assert.equal(await readSettled(async () => 'there', async () => assert.fail('no wait when found')), 'there');
+});
+
+test('mayAnnounceAtLaunch: once a week per platform, and damage or a clock set back never silences it', () => {
+  const now = 1e12;
+  const week = 7 * 24 * 60 * MIN;
+  assert.equal(LAUNCH_NOTICE_GAP_MS, week);
+  assert.equal(mayAnnounceAtLaunch(undefined, 'kick', now), true, 'an older config');
+  assert.equal(mayAnnounceAtLaunch({ kick: now }, 'kick', now), false);
+  assert.equal(mayAnnounceAtLaunch({ kick: now - week + 1 }, 'kick', now), false);
+  assert.equal(mayAnnounceAtLaunch({ kick: now - week }, 'kick', now), true);
+  assert.equal(mayAnnounceAtLaunch({ kick: now }, 'twitch', now), true, 'each platform for itself');
+  assert.equal(mayAnnounceAtLaunch({ kick: now + 1 }, 'kick', now), true, 'told in the future');
+  for (const damaged of [null, 'x', 7, [], { kick: null }, { kick: '1' }, { kick: NaN }]) {
+    assert.equal(mayAnnounceAtLaunch(damaged, 'kick', now), true, JSON.stringify(damaged));
+  }
 });
 
 test('lookAtTwitchSession: only a 401 or a missing cookie is a no', async () => {

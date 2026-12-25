@@ -673,6 +673,23 @@ test('F53: the 409 carries why re-sync is off; an import that sees a sign-out mi
   assert.equal(autoSyncRefusalFor(null), null);
 });
 
+test('a re-sync that a sign-in by hand held off is a conflict, not a failure; a click held off is told in a 200', async (t) => {
+  const error = 'A YouTube sign-in made by hand came first, so this re-sync was skipped. The next one runs as usual.';
+  const wait = 'Stream Lurker is still checking the YouTube sign-in you sent a moment ago. Wait a minute, then try again.';
+  const r = await startReceiver({
+    importerResult: (platform, opts) => (opts.auto ? { success: false, code: 'SUPERSEDED', error } : { success: false, error: wait }),
+  });
+  t.after(r.close);
+  const viaClient = (extra) => connector.postImport({ fetch: globalThis.fetch, port: r.port, code: CODE, platform: 'youtube', cookies: [], ...extra });
+  const sync = await viaClient({ auto: true });
+  // Not SIGNED_OUT, or the extension would stop re-syncing the platform.
+  assert.deepEqual([sync.httpStatus, sync.success, sync.code, sync.error], [409, false, 'SUPERSEDED', error]);
+  assert.deepEqual(r.autoAttempts, [{ platform: 'youtube', ok: false, error, status: 409 }]);
+  const click = await viaClient({});
+  assert.deepEqual([click.httpStatus, click.success, click.code, click.error], [200, false, '', wait]);
+  assert.deepEqual(r.manual, []);
+});
+
 test('F96: every automatic re-sync is reported with its outcome; clicks and unknown platforms are not', async (t) => {
   const r = await startReceiver({
     signedOut: ['kick'],
