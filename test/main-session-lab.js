@@ -37,9 +37,12 @@ function stub() {
 
 const hostOf = (domain) => String(domain).replace(/^\./, '').toLowerCase();
 
-// Electron's ses.cookies, as far as main.js uses it.
+// Electron's ses.cookies, as far as main.js uses it. hang() stops answering
+// writes, as after a crash of Chromium's network service, until the function it
+// returns is called.
 function createJar(now) {
   let jar = [];
+  let hung = null;
   const matchesUrl = (c, url) => {
     const host = new URL(url).hostname;
     return hostOf(c.domain) === host || (c.domain.startsWith('.') && host.endsWith(c.domain));
@@ -47,19 +50,27 @@ function createJar(now) {
   const within = (c, domain) => hostOf(c.domain) === domain || hostOf(c.domain).endsWith(`.${domain}`);
   return {
     all: () => jar.map((c) => ({ ...c })),
+    hang() {
+      let release;
+      hung = new Promise((r) => { release = r; });
+      return () => { hung = null; release(); };
+    },
     drop(name, domain) { jar = jar.filter((c) => !(c.name === name && within(c, domain))); },
+    // domain: what a request to that host would carry, not its subdomains'
+    // own cookies (measured on Electron 44.13.3).
     async get(f = {}) {
-      return jar.filter((c) => (!f.name || c.name === f.name) && (!f.domain || within(c, f.domain)) && (!f.url || matchesUrl(c, f.url)));
+      return jar.filter((c) => (!f.name || c.name === f.name) && (!f.domain || matchesUrl(c, `https://${f.domain}`)) && (!f.url || matchesUrl(c, f.url)));
     },
     async remove(url, name) {
       jar = jar.filter((c) => !(c.name === name && hostOf(c.domain) === new URL(url).hostname));
     },
     async set(details) {
+      if (hung) await hung;
       if (details.expirationDate <= now() / 1000) return;
       const { url, ...cookie } = details;
       const domain = cookie.domain || new URL(url).hostname;
       jar = jar.filter((c) => !(c.name === cookie.name && c.domain === domain));
-      jar.push({ ...cookie, domain, hostOnly: !cookie.domain });
+      jar.push({ ...cookie, domain, hostOnly: !cookie.domain, session: details.expirationDate === undefined });
     },
     async flushStore() {},
   };
@@ -81,17 +92,26 @@ function createLab({
     static now() { return now(); }
   }
 
-  class FakeWindow {
+  class FakeWindow extends EventEmitter {
     constructor() {
+      super();
       this.webContents = Object.assign(new EventEmitter(), {
         setUserAgent() {}, setAudioMuted() {}, isLoadingMainFrame: () => false, isDestroyed: () => this.gone,
-        executeJavaScript: async () => this.answer,
+        getURL: () => this.url,
+        executeJavaScript: async () => (this.signIn ? kick(lab) : this.answer),
       });
       this.gone = false;
+      this.url = '';
     }
+    setMenuBarVisibility() {}
     isDestroyed() { return this.gone; }
     destroy() { this.gone = true; }
+    close() { this.gone = true; this.emit('closed'); }
     async loadURL(url) {
+      this.url = url;
+      // The in-app sign-in window stays open and asks its page again and again.
+      this.signIn = url === 'https://kick.com/login';
+      if (this.signIn) return;
       lab.pages++;
       await new Promise((r) => clock.setTimeout(r, lab.loadMs));
       this.answer = (/kick\.com/.test(url) ? kick : youtube)(lab);
@@ -191,10 +211,14 @@ function createLab({
   // What the extension posts, through its own code: a click, or a re-sync.
   lab.extension = (platform, cookies, { auto = false, connector = require(path.join(ROOT, 'extension', 'connector.js')) } = {}) => {
     if (auto) lab.lastSync = clock.now;
-    return lab.settle(connector.postImport({ fetch, port: 47100, code: CODE, platform, cookies, auto }));
+    // timeoutMs is real time here: a test that fails with a request still open
+    // must not keep the run waiting for the extension's own two minutes.
+    return lab.settle(connector.postImport({ fetch, port: 47100, code: CODE, platform, cookies, auto, timeoutMs: 20000 }));
   };
-  lab.invoke = (channel, ...args) => lab.settle(Promise.resolve(handlers.get(channel)(
-    { sender: contents, senderFrame: { parent: null, url: 'app://bundle/index.html' } }, ...args)));
+  // What the dashboard calls; call() leaves the clock where it is.
+  lab.call = (channel, ...args) => Promise.resolve(handlers.get(channel)(
+    { sender: contents, senderFrame: { parent: null, url: 'app://bundle/index.html' } }, ...args));
+  lab.invoke = (channel, ...args) => lab.settle(lab.call(channel, ...args));
   lab.expired = (platform) => lab.events.filter((e) => e.channel === 'session-expired' && e.platform === platform).length;
   lab.connects = (platform) => lab.events.filter((e) => e.channel === 'login-success' && e.platform === platform).length;
 

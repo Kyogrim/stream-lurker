@@ -53,9 +53,10 @@ function createExpiryJudge({ now = Date.now, gapMs = VERDICT_GAP_MS } = {}) {
 //   'keep'          save it (or connect it) as an accepted import does
 //   'expire'        the second signed-out verdict: end the account
 //   'disconnected'  none is stored, and these cookies do not bring one back
-// expired: YouTube ended this account before. 'unknown' then leaves it ended,
-// or a dead session would come back, and expire and notify again, every time
-// one page load failed.
+// expired: the platform ended this account before (YouTube), or may have (Kick,
+// which leaves no trace of it). 'unknown' then leaves it disconnected, or a
+// dead session would come back, and expire and notify again, every time one
+// page load failed.
 function resyncOutcome({ state, stored, expired = false, judge }) {
   if (state === 'live') {
     judge.signedIn();
@@ -87,6 +88,23 @@ async function readSettled(read, pause) {
   return read();
 }
 
+// How long an account ended at launch is not announced again for the same
+// platform, unless the user signed in or out by hand in between (setSignedOut
+// in main.js forgets the last time then).
+const LAUNCH_NOTICE_GAP_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Whether ending an account at launch, its sign-in cookie gone, is announced.
+// Once, like every other expiry. But where that cookie is lost every time the
+// app is closed (a cleanup tool, a browser that keeps renewing the session it
+// shares), the extension's re-sync brings the account back within minutes, and
+// every start would announce the same thing again. told: { platform: when it last
+// was } as the config holds it, damaged or missing for never. A clock set back
+// does not extend the wait.
+function mayAnnounceAtLaunch(told, platform, now = Date.now()) {
+  const at = told ? told[platform] : null;
+  return !(Number.isFinite(at) && at <= now && now - at < LAUNCH_NOTICE_GAP_MS);
+}
+
 // One look at the stored Twitch session:
 //   { state: 'live', login }
 //   { state: 'signed-out', key, why }
@@ -111,6 +129,8 @@ async function lookAtTwitchSession({ readToken, askTwitch, pause }) {
 module.exports = {
   VERDICT_GAP_MS,
   JAR_SETTLE_MS,
+  LAUNCH_NOTICE_GAP_MS,
+  mayAnnounceAtLaunch,
   createExpiryJudge,
   resyncOutcome,
   kickSessionState,

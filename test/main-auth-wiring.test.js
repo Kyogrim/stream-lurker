@@ -38,7 +38,7 @@ test('F14: hidden pages are run under a deadline, and background callers share a
 test('F35/F85/F36: the login modal runs through createLoginFlow with bounded scripts and Kick proof', () => {
   const modal = section(/ipcMain\.handle\('open-login-modal'/);
   assert.match(modal, /createLoginFlow\(/);
-  assert.match(modal, /loginWin\.on\('closed', \(\) => flow\.windowClosed\(\)\)/);
+  assert.match(modal, /loginWin\.on\('closed', \(\) => \{[\s\S]*?\n {6}flow\.windowClosed\(\);\n {4}\}\);/);
   assert.doesNotMatch(modal, /setInterval\(/, 'polls must not overlap');
   assert.doesNotMatch(modal, /\.executeJavaScript\(/, 'every script goes through runScriptWithin');
   assert.doesNotMatch(modal, /kickNoLoginStreak|loginButtons/, 'a missing Log in button proves nothing');
@@ -70,7 +70,7 @@ test('F34: an expiry leaves a fingerprint that validateSavedSessions honours', (
   // Issue 17: signed in means a fingerprint exists, so an expiry always has
   // a marker to leave (rotating cookies alone used to count and never match).
   const ytBranch = validate.slice(validate.indexOf("platform === 'youtube'"), validate.indexOf("platform === 'rumble'"));
-  assert.match(ytBranch, /const fingerprint = youtubeAuthFingerprint\(cookies\);\s*isValid = fingerprint !== null;/);
+  assert.match(ytBranch, /const fingerprint = await look\(async \(\) => youtubeAuthFingerprint\(await readYouTubeAuthCookies\(ses\)\)\);\s*isValid = fingerprint !== null;/);
   assert.match(ytBranch, /if \(fingerprint === config\.youtubeExpiredFingerprint\)/);
   assert.doesNotMatch(mainJs, /YOUTUBE_AUTH_COOKIE/);
   assert.match(validate, /placeholderName\(platform\)/);
@@ -106,10 +106,14 @@ test('issue-19: a paste YouTube rejects puts the previous cookies back, or disco
   assert.ok(importGoogle.indexOf('jarBefore = await readYouTubeJar()') < importGoogle.indexOf('writeCookieList(relevant'), 'copied before anything is written');
   assert.ok(importGoogle.indexOf('const markerBefore = config.youtubeExpiredFingerprint;') < importGoogle.indexOf('delete config.youtubeExpiredFingerprint'));
   // Finding 25: a Connect click too, not only a paste.
-  assert.match(importGoogle, /if \(!opts\.auto && probe && probe\.state === 'signed-out'\) \{[\s\S]*?const restored = await restoreJar\('youtube', jarBefore, markerBefore\);[\s\S]*?\$\{restored\}/);
-  assert.match(importGoogle, /const restored = opts\.auto \? '' : ` \$\{await restoreJar\('youtube', jarBefore, markerBefore\)\}`;/, 'an import nothing of which could be written also restores');
+  assert.match(importGoogle, /if \(!opts\.auto && probe && probe\.state === 'signed-out'\) \{[\s\S]*?const restored = await restoreJar\('youtube', jarBefore, ticket\.valid, markerBefore\);\s*if \(!ticket\.valid\(\)\) return ticket\.undo\(\);[\s\S]*?\$\{restored\}/);
+  assert.match(importGoogle, /const restored = opts\.auto \? '' : ` \$\{await restoreJar\('youtube', jarBefore, ticket\.valid, markerBefore\)\}`;\s*if \(!ticket\.valid\(\)\) return ticket\.undo\(\);/, 'an import nothing of which could be written also restores');
   const restore = section(/async function restoreJar\(/);
   assert.ok(restore.indexOf('ses.cookies.remove(removalUrl(c), c.name)') < restore.indexOf('writeCookieList(jarBefore'), 'the pasted and probe cookies go first');
+  // A Sign Out meanwhile stops it before the next cookie, and session cookies
+  // go back as session cookies.
+  assert.match(restore, /if \(!stillValid\(\)\) return '';\s*await ses\.cookies\.remove\(/);
+  assert.match(restore, /writeCookieList\(jarBefore, `\.\$\{platform\}\.com`, \{ stillValid, keepSession: true \}\)/);
   assert.match(restore, /if \(back === jarBefore\.length\) \{/);
   // The fallback: the card must match the jar.
   const fallback = restore.slice(restore.lastIndexOf('youtubeAuthFingerprint('));
@@ -169,7 +173,7 @@ test('F73 (Twitch writers): the startup check and the follows sync never write o
 
   // The tail: a stale snapshot logs and moves on before any write.
   const tail = validate.slice(validate.indexOf('if (checkErrored) continue;'));
-  const tailGuard = tail.match(/if \(!accountEpochs\.isCurrent\(snap, config\.accounts\)\) \{\s*addLog\(`[^`]*`\);\s*continue;\s*\}/);
+  const tailGuard = tail.match(/if \(!accountEpochs\.isCurrent\(snap, config\.accounts\) \|\| manualImports\.onTrial\(platform\)\) \{\s*addLog\(`[^`]*`\);\s*continue;\s*\}/);
   assert.ok(tailGuard, 'the tail guard skips the platform');
   assert.ok(tailGuard.index < tail.indexOf('expireAccount(platform,'), 'before the expiry delete');
   assert.ok(tailGuard.index < tail.indexOf('twitchUnchecked = snap;'), 'before an unanswered token is kept for later');
@@ -196,7 +200,7 @@ test('F38/F39/F40: pastes and imports go through the shared parser and shaped wr
   assert.doesNotMatch(write, /domain: domain \|\| undefined/);
   const paste = section(/ipcMain\.handle\('set-google-cookies'/);
   assert.match(paste, /assignPastedYouTubeDomains\(parseCookieBlob\(blob\)\)/);
-  assert.match(paste, /importGoogleSession\(parsed, \{ paste: true \}\)/);
+  assert.match(paste, /importGoogleSession\(parsed, \{ paste: true, hold \}\)/);
   assert.doesNotMatch(paste, /net\.fetch|LOGGED_IN|'YouTube User'/);
   const importGoogle = section(/async function importGoogleSession\(/);
   assert.match(importGoogle, /isYouTubeCookieDomain\(c\.domain\)/);

@@ -161,7 +161,9 @@ function autoSyncRefusalFor(reason) {
 //   guard                   createPairingGuard()
 //   importers               { twitch, youtube, kick }: (cookies, { auto }) => result;
 //                           a result with code 'SIGNED_OUT' (the user signed out
-//                           while it ran) is answered like a refusal up front
+//                           while it ran) is answered like a refusal up front,
+//                           and an automatic one with 'SUPERSEDED' (a sign-in by
+//                           hand came first) as a conflict, 409 as well
 //   isSignedOut(platform)   auto re-sync is refused for it (C1 SIGNED_OUT); a
 //                           string is the error to send, anything else truthy
 //                           sends SIGNED_OUT_ERROR
@@ -295,6 +297,11 @@ function createReceiverHandler(deps) {
         const error = signedOutError(out.error);
         noteAuto(409, false, error);
         return send(409, { success: false, code: 'SIGNED_OUT', error });
+      }
+      // Held off, or overtaken, by a sign-in the user made by hand meanwhile.
+      if (auto && out.code === 'SUPERSEDED' && !out.success) {
+        noteAuto(409, false, out.error);
+        return send(409, { success: false, code: 'SUPERSEDED', error: out.error });
       }
       if (!auto && out.success) onManualImport(platform, out);
       // A background re-sync never needs to learn whose account the app holds.
