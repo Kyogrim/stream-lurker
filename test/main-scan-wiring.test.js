@@ -37,6 +37,21 @@ test('F12: no checker uses the scan time as a stream start', () => {
   assert.match(block('async function checkYoutubeStreamer('), /sessionId:\s*page\.sessionId/);
 });
 
+test('Kick start times reach the scan results as UTC ISO, never as Kick\'s zoneless text', () => {
+  // The dashboard reads liveSince with new Date(), which takes Kick's
+  // "2026-10-19 09:00:17" as local time (see live-since.js).
+  assert.match(mainJs, /const \{ startFields \} = require\('\.\/main\/live-since'\);/);
+  const kick = block('async function checkKickStreamer(');
+  assert.match(kick, /^\s*\.\.\.startFields\(ls\.created_at\),?$/m);
+  // Read once: `|| ls.created_at` or a second field would carry the raw text back.
+  assert.equal((kick.match(/created_at/g) || []).length, 1);
+  // Every other start time main.js puts in a result is '' or YouTube's,
+  // which youtube-live.js already gives as ISO in UTC.
+  const sources = [...mainJs.matchAll(/\bliveSince:\s*([^,\n}]+)/g)].map(m => m[1].trim());
+  assert.ok(sources.length > 10, 'found the checkers');
+  for (const s of sources) assert.ok(s === "''" || s === 'page.liveSince', s);
+});
+
 test('G2.2: username derefs in the per-channel checkers are inside their try', () => {
   for (const fn of ['checkKickStreamer', 'checkYoutubeStreamer']) {
     const body = block(`async function ${fn}(`);
