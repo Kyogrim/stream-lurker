@@ -11,6 +11,7 @@ import { createStreamWebview, streamWebviewSrc } from './stream-webview.js';
 import { describeCellFailure, planCellRecovery, MAX_RELOADS, RELOAD_WINDOW_MS } from './cell-recovery.js';
 import { theaterKeyDecision } from './theater-key.js';
 import { guestLogLine, createLineDeduper } from './guest-console.js';
+import { orderedCells, movedOrder } from './grid-order.js';
 import {
   qualityAndTheaterScript,
   ghostSuspendScript,
@@ -116,16 +117,29 @@ const webviewResizeObserver = new ResizeObserver(entries => {
   }
 });
 
+const isExcluded = cell => cell.classList.contains('excluded-from-grid');
+
 export function updateGridLayout() {
   const gridContainer = document.getElementById('multi-lurk-grid');
   if (!gridContainer) return;
 
-  const cells = gridContainer.querySelectorAll('.stream-grid-cell');
-  const visibleCells = Array.from(cells).filter(c => !c.classList.contains('excluded-from-grid'));
+  const cells = orderedCells(gridContainer.querySelectorAll('.stream-grid-cell'));
+  const visibleCells = cells.filter(c => !isExcluded(c));
   const visibleCount = visibleCells.length;
   const totalCount = cells.length;
 
+  // Every cell gets its place in the order, a new one the last. The layouts in
+  // style.css go by data-slot, the place among the cells that are shown:
+  // :first-child and :nth-child count the hidden ones too, and know nothing
+  // of `order`.
+  cells.forEach((c, i) => {
+    c.style.order = String(i);
+    delete c.dataset.slot;
+  });
+  visibleCells.forEach((c, i) => { c.dataset.slot = String(i); });
+
   gridContainer.dataset.streams = visibleCount;
+  gridContainer.style.setProperty('--count', String(visibleCount));
 
   let placeholder = gridContainer.querySelector('.grid-empty-placeholder');
   if (visibleCount === 0 && totalCount > 0) {
@@ -151,6 +165,18 @@ export function updateGridLayout() {
   const tabBtn = document.getElementById('multi-lurk-tab-btn');
   const badge = tabBtn?.querySelector('.active-streams-badge');
   if (badge) badge.textContent = `[${visibleCount}/${totalCount}]`;
+}
+
+// The move buttons: one visible place left or right, without touching the DOM
+// (see grid-order.js). Main is told, because the order it holds is the one a
+// reloaded dashboard restores.
+function moveCell(cell, step) {
+  const cells = orderedCells(document.querySelectorAll('#multi-lurk-grid .stream-grid-cell'));
+  const moved = movedOrder(cells, cell, step, isExcluded);
+  if (!moved) return;
+  moved.forEach((c, i) => { c.style.order = String(i); });
+  updateGridLayout();
+  syncActiveTabs();
 }
 
 // Re-render the meta line on every open cell. Called on each watch-time tick
@@ -205,8 +231,8 @@ export function setupGlobalGhostButton() {
 }
 
 export function syncActiveTabs() {
-  const cells = document.querySelectorAll('#multi-lurk-grid .stream-grid-cell');
-  const tabsList = Array.from(cells).map(c => `${c.dataset.platform.toLowerCase()}:${c.dataset.username.toLowerCase()}`);
+  const cells = orderedCells(document.querySelectorAll('#multi-lurk-grid .stream-grid-cell'));
+  const tabsList = cells.map(c => `${c.dataset.platform.toLowerCase()}:${c.dataset.username.toLowerCase()}`);
   window.api.updateActiveTabs(tabsList);
 }
 
@@ -384,8 +410,6 @@ function bindCellActions(cell, platform, username) {
   const p = platform.toLowerCase();
   const u = username.toLowerCase();
   const key = `${p}:${u}`;
-  // Look up the grid container lazily — `cell` isn't attached yet at bind time.
-  const grid = () => document.getElementById('multi-lurk-grid');
 
   const webview = cell.querySelector('webview');
   const muteBtn = cell.querySelector('.mute-btn');
@@ -673,23 +697,8 @@ function bindCellActions(cell, platform, username) {
     appendLogMessage(`[Pop-out] Opened ${username} (${platform.toUpperCase()}) in a floating window${note}.`);
   });
 
-  moveLeftBtn.addEventListener('click', () => {
-    const prev = cell.previousElementSibling;
-    const g = grid();
-    if (prev?.classList.contains('stream-grid-cell') && g) {
-      g.insertBefore(cell, prev);
-      updateGridLayout();
-    }
-  });
-
-  moveRightBtn.addEventListener('click', () => {
-    const next = cell.nextElementSibling;
-    const g = grid();
-    if (next?.classList.contains('stream-grid-cell') && g) {
-      g.insertBefore(cell, next.nextSibling);
-      updateGridLayout();
-    }
-  });
+  moveLeftBtn.addEventListener('click', () => moveCell(cell, -1));
+  moveRightBtn.addEventListener('click', () => moveCell(cell, 1));
 
   closeBtn.addEventListener('click', async (e) => {
     e.stopPropagation();

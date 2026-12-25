@@ -6,6 +6,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test \"test/**/*.test.js\"",
+    "check:layout": "node scripts/check-layout.mjs",
     "package": "electron-builder build --win --dir",
     "package-linux": "electron-builder build --linux --dir",
     "dist": "electron-builder build --win",

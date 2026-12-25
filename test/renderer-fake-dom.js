@@ -47,7 +47,10 @@ class FakeElement {
     this.parentNode = null;
     this.attributes = {};
     this.dataset = {};
-    this.style = {};
+    this.style = Object.defineProperties({}, {
+      setProperty: { value(name, v) { this[name] = String(v); } },
+      getPropertyValue: { value(name) { return this[name] ?? ''; } },
+    });
     this.listeners = {};
     this.className = '';
     this.id = '';
@@ -77,6 +80,10 @@ class FakeElement {
   get firstElementChild() { return this.children[0] || null; }
   get childElementCount() { return this.children.length; }
   get childNodes() { return [...this.children]; }
+  _sibling(step) { const all = this.parentNode?.children || []; return all[all.indexOf(this) + step] || null; }
+  get previousElementSibling() { return this._sibling(-1); }
+  get nextElementSibling() { return this._sibling(1); }
+  get nextSibling() { return this._sibling(1); }
 
   setAttribute(name, value) {
     const n = String(name).toLowerCase();
@@ -98,6 +105,7 @@ class FakeElement {
     return child;
   }
   insertBefore(child, ref) {
+    child.remove();
     child.parentNode = this;
     const i = ref ? this.children.indexOf(ref) : -1;
     if (i < 0) this.children.push(child); else this.children.splice(i, 0, child);
@@ -107,6 +115,12 @@ class FakeElement {
   removeChild(child) { child.remove(); return child; }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); this.parentNode = null; }
   contains(other) { for (let n = other; n; n = n.parentNode) if (n === this) return true; return false; }
+  get isConnected() { return this.ownerDocument.documentElement.contains(this); }
+  // As in a browser: nothing inside an inert element takes the focus.
+  focus() {
+    for (let n = this; n; n = n.parentNode) if (n.inert) return;
+    if (this.isConnected) this.ownerDocument.activeElement = this;
+  }
   closest(sel) { for (let n = this; n; n = n.parentNode) if (n.matches?.(sel)) return n; return null; }
 
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
@@ -193,6 +207,7 @@ function createDocument() {
   doc.documentElement = new FakeElement('html', doc);
   doc.head = doc.documentElement.appendChild(new FakeElement('head', doc));
   doc.body = doc.documentElement.appendChild(new FakeElement('body', doc));
+  doc.activeElement = doc.body;
   doc.getElementById = id => doc.documentElement.descendants().find(el => el.id === id) || null;
   doc.querySelector = sel => doc.documentElement.querySelector(sel);
   doc.querySelectorAll = sel => doc.documentElement.querySelectorAll(sel);

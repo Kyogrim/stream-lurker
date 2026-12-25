@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, Menu, nativeImage, shell, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, Menu, nativeImage, shell, protocol, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -58,6 +58,7 @@ const {
 const { clipDownloadUrl, clipPageUrl, clipFileName } = require('./main/clip-download');
 const { createScheduleSync, shouldStoreSchedule } = require('./main/schedule-sync');
 const { HANG_GRACE_MS, watchForHang } = require('./main/hang-watch');
+const { fitWindow } = require('./main/window-size');
 
 // One process per profile. Two Electron processes sharing a profile race the
 // cookie store (a real one was wiped this way) and overwrite each other's
@@ -959,10 +960,7 @@ function appIconPath() {
 // Create Main Dashboard Window
 function createMainWindow() {
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
-    minWidth: 1000,
-    minHeight: 700,
+    ...fitWindow(screen.getPrimaryDisplay().workArea),
     frame: true,
     titleBarStyle: 'default',
     backgroundColor: '#09090b',
