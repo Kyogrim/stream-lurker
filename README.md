@@ -186,6 +186,16 @@ First launch walks you through it, and you can reopen the guide any time from
   - **Stopping it.** Click **Stop** next to a platform in the popup's Auto-sync list, clear
     the pairing code to pause all syncing, or remove the extension. **New code** in Platform
     Logins makes the app reject the code the extension has saved.
+- **When a session ends.** Stream Lurker asks Twitch, YouTube and Kick whether your sessions
+  still work, shortly after launch and every 45 minutes. After two clear "signed out" answers it
+  shows the platform as disconnected and notifies you once. If your browser is signed in, the next
+  automatic re-sync connects it again.
+- **When Connect is refused.** If YouTube or Kick does not accept the session from your browser,
+  Connect says so and puts your previous session back. "Not confirmed yet" means the cookies were
+  saved but the app could not see the platform accept them.
+- **When a player dies.** A stream whose player stops is loaded again by itself, and its watch time
+  pauses until it plays. A stream waiting on an age or content prompt shows "Needs a click"; the
+  app never answers it for you.
 - Rumble support is scaffolded but disabled — it's not usable yet.
 - Not affiliated with Twitch, Kick, YouTube, or Rumble. Use it in line with each platform's
   terms of service.
