@@ -1682,6 +1682,21 @@ test('1-D1: the pop-out button says whether the page is one the user went to', a
   t.mock.timers.tick(1);
   await click;
   assert.deepEqual(callsOf('popoutStream'), [['popoutStream', 'youtube', '@chan', picked, false]]);
+  // Clicked twice while the page is slow to answer: one window, with its answer.
+  const d = await late();
+  let answer;
+  d.wv.executeJavaScript = () => new Promise(resolve => { answer = resolve; });
+  const button = d.cell.querySelector('.popout-btn');
+  const clicks = [button.dispatch('click'), button.dispatch('click')];
+  await new Promise(setImmediate);
+  assert.deepEqual(callsOf('popoutStream'), []);
+  answer(d.wv.sample);
+  await Promise.all(clicks);
+  assert.deepEqual(callsOf('popoutStream'), [['popoutStream', 'youtube', '@chan', picked, true]]);
+  api.calls.length = 0;
+  delete d.wv.executeJavaScript;
+  await button.dispatch('click');
+  assert.equal(callsOf('popoutStream').length, 1, 'and it works again after that');
   // Closed meanwhile.
   const c = await late();
   c.wv.executeJavaScript = () => new Promise(() => {});

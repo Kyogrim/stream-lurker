@@ -936,7 +936,12 @@ function bindCellActions(cell, platform, username) {
     // old. (Only YouTube's pop-outs get one, and a raid is nobody's choice.)
     let theirs = false;
     if (p === 'youtube') {
-      life.usersPage(await withTimeout(probePlayer(cell, webview), POPOUT_ASK_MS).catch(() => null));
+      // A second click meanwhile would open the window with the old answer.
+      if (life.poppingOut) return;
+      life.poppingOut = true;
+      const sample = await withTimeout(probePlayer(cell, webview), POPOUT_ASK_MS).catch(() => null);
+      life.poppingOut = false;
+      life.usersPage(sample);
       if (!cell.isConnected) return;
       theirs = life.openedByUser === true;
     }

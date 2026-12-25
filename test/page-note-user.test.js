@@ -199,6 +199,87 @@ test('Play on a media key in the tray ends the pause, although neither site star
   }
 });
 
+test('Play in the tray, and Twitch does not stop itself: its button still says paused', async () => {
+  // Measured in six of nine: 'play' and no 'pause', going at 0 with nothing buffered.
+  const p = noted('www.twitch.tv');
+  const button = p.doc.body.appendChild(p.doc.el('button', { 'data-a-target': 'player-play-pause-button', 'data-a-player-state': 'playing' }));
+  const says = state => button.setAttribute('data-a-player-state', state);
+  const pauseAndPlay = async () => {
+    p.play();
+    says('playing');
+    await p.clock.advance(20_000);
+    p.click();
+    p.pause({ t: 0, rs: 1 });
+    says('paused');
+    p.later();
+    await p.clock.advance(30_000);
+    assert.deepEqual([p.byHand(), p.probe().playAsked], [true, false]);
+    p.click();
+    p.play({ t: 0, rs: 1 });
+    p.later();
+    await p.clock.advance(4_000);
+  };
+  p.hide();
+  await pauseAndPlay();
+  assert.deepEqual([p.v.paused, p.byHand(), p.probe().playAsked], [false, false, true]);
+  says('playing');
+  assert.equal(p.probe().playAsked, false, 'it runs after all');
+  says('paused');
+  // Windows shows it as playing, so the same key is a pause now.
+  p.click();
+  p.pause({ t: 0, rs: 1 });
+  p.later();
+  await p.clock.advance(4_000);
+  assert.deepEqual([p.byHand(), p.probe().playAsked], [true, false]);
+  // Started there and playing: a stop of its own later on was not asked for.
+  await pauseAndPlay();
+  says('playing');
+  await p.clock.advance(60_000);
+  p.pause({ t: 80, rs: 4 });
+  says('paused');
+  await p.clock.advance(4_000);
+  assert.deepEqual([p.byHand(), p.probe().playAsked], [false, false]);
+});
+
+test('Kick: Pause after Play in the tray, before the stream is back, is what counts', async () => {
+  const p = noted('kick.com');
+  const calls = [];
+  for (const type of ['play', 'pause']) p.ctx.navigator.mediaSession.setActionHandler(type, d => calls.push([type, d.action]));
+  const press = (action) => { p.click(); p.session[action]({ action }); p.later(); };
+  p.play();
+  p.hide();
+  await p.clock.advance(20_000);
+  press('pause');
+  assert.equal(p.byHand(), false, 'the player says that itself');
+  p.click();
+  p.pause({ t: 0, rs: 1 });
+  p.later();
+  await p.clock.advance(20_000);
+  press('play');
+  await p.clock.advance(4_000);
+  assert.deepEqual([p.byHand(), p.probe().playAsked], [false, true]);
+  press('pause');
+  await p.clock.advance(4_000);
+  assert.deepEqual([p.byHand(), p.probe().playAsked], [true, false]);
+  press('play');
+  await p.clock.advance(4_000);
+  assert.deepEqual([p.byHand(), p.probe().playAsked], [false, true], 'and Play again after it');
+  assert.deepEqual(calls.map(c => c[0]), ['pause', 'play', 'pause', 'play']);
+  assert.ok(calls.every(([type, action]) => type === action));
+  // One that stood still by itself, and they press Pause: off is what they want.
+  p.play();
+  p.later();
+  await p.clock.advance(20_000);
+  p.pause({ t: 38.5, rs: 2 });
+  assert.equal(p.byHand(), false);
+  press('pause');
+  assert.equal(p.byHand(), true);
+  // Playing: a video that goes on is not marked by the key, only by its own event.
+  p.v.paused = false;
+  press('pause');
+  assert.equal(p.byHand(), false);
+});
+
 test('a player that starts and stops by itself in the tray was not asked to play', async () => {
   // Chromium does that to a muted one. And a click from just before it went is none.
   const p = noted('www.twitch.tv', { hidden: true });
@@ -216,7 +297,7 @@ test('a player that starts and stops by itself in the tray was not asked to play
   assert.equal(p.probe().playAsked, false);
 });
 
-test('only Kick has its media handler wrapped, and one taken away stays away', () => {
+test('only Kick has its media handlers wrapped, and one taken away stays away', () => {
   for (const host of ['www.twitch.tv', 'www.youtube.com', 'notkick.com']) {
     const p = noted(host);
     const fn = () => {};
@@ -224,11 +305,13 @@ test('only Kick has its media handler wrapped, and one taken away stays away', (
     assert.equal(p.session.play, fn, host);
   }
   const kick = noted('kick.com');
-  const pause = () => {};
-  kick.ctx.navigator.mediaSession.setActionHandler('play', () => {});
-  kick.ctx.navigator.mediaSession.setActionHandler('play', null);
-  kick.ctx.navigator.mediaSession.setActionHandler('pause', pause);
-  assert.deepEqual([kick.session.play, kick.session.pause], [null, pause]);
+  const stop = () => {};
+  for (const type of ['play', 'pause']) {
+    kick.ctx.navigator.mediaSession.setActionHandler(type, () => {});
+    kick.ctx.navigator.mediaSession.setActionHandler(type, null);
+  }
+  kick.ctx.navigator.mediaSession.setActionHandler('stop', stop);
+  assert.deepEqual([kick.session.play, kick.session.pause, kick.session.stop], [null, null, stop]);
 });
 
 test('4-D1: Play clicked while the network is down ends the pause, although the player never gets to play', async () => {

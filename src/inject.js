@@ -990,8 +990,10 @@ export const playbackProbeScript = `
       focused: document.hasFocus(),
       idleMs: window.__userActedAt ? Date.now() - window.__userActedAt : null,
       movedByHand: window.__movedByHand === true,
-      // They pressed Play on a page in the tray, and it did not start.
-      playAsked: document.visibilityState === 'hidden' && !!main && main.paused && !!window.__playAskedAt && Date.now() - window.__playAskedAt > 3000,
+      // They pressed Play on a page in the tray, and it did not start. Twitch's
+      // video can count as going all the same, with nothing to play (measured in
+      // six of nine); its button still says 'paused' then.
+      playAsked: document.visibilityState === 'hidden' && !!main && (main.paused || player === 'paused') && !!window.__playAskedAt && Date.now() - window.__playAskedAt > 3000,
       videos: videos.map(read),
       main: main ? read(main) : null,
       player: player,
@@ -1028,10 +1030,10 @@ export const noteUserScript = `
       window.__playAskedAt = 0;
     }, true);
     const justHidden = function() { return hidden() && (!hiddenAt || Date.now() - hiddenAt <= 5000); };
-    // Play on a media key while the page is in the tray: Twitch starts and stops
-    // itself again within a millisecond, and Kick does nothing at all until the
-    // page is seen (measured). That is no pause of theirs, and the watch loads
-    // the stream again for them (playAsked above).
+    // Play on a media key while the page is in the tray: Twitch starts, with
+    // nothing to play, and often stops itself again within a millisecond; Kick
+    // does nothing at all until the page is seen (measured). That is no pause of
+    // theirs, and the watch loads the stream again for them (playAsked above).
     window.__playAskedAt = 0;
     const playAsked = function() { window.__playAskedAt = hidden() && !justHidden() ? Date.now() : 0; };
     // Media events do not bubble; on the way down the document sees them all.
@@ -1054,15 +1056,19 @@ export const noteUserScript = `
       e.target.__pausedByHand = false;
       if (byHand()) playAsked();
     }, true);
-    // Kick sends no event for that key, so its handler for it says when. Only
-    // there: it takes the place of one of the browser's own functions.
+    // Kick sends no event for that key, so its handler for it says when. The one
+    // for Pause too, for a player that stands still already: they changed their
+    // mind before the stream was back. Only there: it takes the place of one of
+    // the browser's own functions.
     const session = navigator.mediaSession;
     if (/(^|\\.)kick\\.com$/.test(location.hostname) && session && session.setActionHandler) {
       const set = session.setActionHandler;
       session.setActionHandler = function(type, fn) {
-        return set.call(session, type, type !== 'play' || typeof fn !== 'function' ? fn : function(details) {
-          document.querySelectorAll('video').forEach(function(v) { v.__pausedByHand = false; });
-          playAsked();
+        return set.call(session, type, (type !== 'play' && type !== 'pause') || typeof fn !== 'function' ? fn : function(details) {
+          const stop = type === 'pause';
+          document.querySelectorAll('video').forEach(function(v) { v.__pausedByHand = stop && v.paused; });
+          if (stop) window.__playAskedAt = 0;
+          else playAsked();
           return fn.call(this, details);
         });
       };

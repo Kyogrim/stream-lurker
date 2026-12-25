@@ -8,6 +8,7 @@
 // SL_LAB_ROOT points the lab at another checkout, to watch a test fail on the
 // code it guards against.
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const vm = require('vm');
 const { Readable } = require('stream');
@@ -15,6 +16,9 @@ const { EventEmitter } = require('events');
 const { createClock } = require('./main-auth-fakes');
 
 const ROOT = process.env.SL_LAB_ROOT || path.join(__dirname, '..');
+// main.js makes this folder when it saves; the saves themselves are faked.
+const PROFILE = path.join(os.tmpdir(), `sl-lab-${process.pid}`);
+process.on('exit', () => { try { fs.rmdirSync(PROFILE); } catch { /* never made */ } });
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const EPOCH = Date.UTC(2026, 11, 25);
@@ -136,7 +140,7 @@ function createLab({
   const session = { cookies: jar };
   const electron = Object.assign(stub(), {
     app: Object.assign(stub(), {
-      requestSingleInstanceLock: () => true, getPath: () => path.join(ROOT, 'no-such-profile'), whenReady: () => new Promise(() => {}),
+      requestSingleInstanceLock: () => true, getPath: () => PROFILE, whenReady: () => new Promise(() => {}),
     }),
     BrowserWindow: FakeWindow,
     Notification: FakeNotification,
