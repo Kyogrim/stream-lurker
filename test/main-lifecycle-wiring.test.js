@@ -78,8 +78,8 @@ test('issue-10: nothing can start the runtime before the config is loaded or wri
   assert.match(load, /^function loadConfig\(\) \{\s*configLoadAttempted = true;\s*try \{\s*const configPath = getConfigPath\(\);/, 'flagged first; nothing outside the try can throw');
   // And saveConfig writes nothing before a load was attempted.
   const save = block('function saveConfig(');
-  assert.ok(save.indexOf('if (!configLoadAttempted) return;') > 0);
-  assert.ok(save.indexOf('if (!configLoadAttempted) return;') < save.indexOf('saveConfigFile('));
+  assert.ok(save.indexOf('if (!configLoadAttempted) return false;') > 0);
+  assert.ok(save.indexOf('if (!configLoadAttempted) return false;') < save.indexOf('saveConfigFile('));
 });
 
 test('G2.1/G2.3: a startup failure cannot leave a process with no window or tray', () => {
@@ -170,7 +170,7 @@ test('F29: saveConfig refuses to write while the config is locked; loadConfig ne
   const save = block('function saveConfig(');
   const lockCheck = save.indexOf('if (configWriteLocked)');
   assert.ok(lockCheck > 0, 'lock check present');
-  for (const touch of ['saveConfigFile(', 'mkdirSync']) {
+  for (const touch of ['keepUnreadConfig(', 'saveConfigFile(', 'mkdirSync']) {
     assert.ok(lockCheck < save.indexOf(touch), `checked before ${touch}`);
   }
   // Every write goes through saveConfigFile, which flushes before it renames
@@ -181,8 +181,9 @@ test('F29: saveConfig refuses to write while the config is locked; loadConfig ne
   assert.match(save, /if \(flushSkipped && !configFlushWarned\) \{\s*configFlushWarned = true;/);
   // A failing save is logged once per distinct error, not every minute.
   assert.match(save, /if \(err\.message !== lastSaveError\) \{\s*lastSaveError = err\.message;/);
-  assert.match(save, /= saveConfigFile\(configPath, json, \{ previous: lastSavedJson \}\);\s*lastSavedJson = json;\s*lastSaveError = '';/, '.bak from the last save; cleared once a save lands');
-  assert.match(save, /if \(configWriteLocked\) \{[\s\S]*?return;\s*\}/);
+  assert.match(save, /= saveConfigFile\(configPath, json, \{ previous: lastSavedJson \}\);\s*lastSavedJson = json;\s*watchTimeDirty = false;/, '.bak from the last save');
+  assert.match(save, /if \(lastSaveError\) addLog\([^;]*\);\s*lastSaveError = '';/, 'a failure that has cleared is said once, and the next one is logged again');
+  assert.match(save, /if \(configWriteLocked\) \{[\s\S]*?return false;\s*\}/);
   const load = block('function loadConfig(');
   assert.match(load, /loadConfigFromDisk\(configPath/);
   assert.match(load, /result\.status === 'defaults'/);
@@ -191,7 +192,7 @@ test('F29: saveConfig refuses to write while the config is locked; loadConfig ne
   assert.match(block('function startRuntime('), /if \(configWriteLocked\) promptConfigUnreadable\(\);/);
   assert.match(block("ipcMain.handle('import-config'"), /if \(configWriteLocked\) \{\s*return \{ success: false/);
   // The recovery copies are flushed like the config itself.
-  assert.match(block("ipcMain.handle('import-config'"), /writeFileDurably\(`\$\{configPath\}\.preimport-/);
+  assert.match(block("ipcMain.handle('import-config'"), /writePreimportCopy\(getConfigPath\(\), config\);/);
   assert.match(block("ipcMain.handle('export-config'"), /replaceFileDurably\(filePath, /, 'never truncated in place');
   // The recovery message names the copy it came from.
   const loadFn = block('function loadConfig(');
@@ -231,8 +232,10 @@ test('r4-1: a Retry that reads the file scans the real list at once, not an inte
 
 test('F30/F76: every exit path finalizes sessions, saves, then flushes cookies', () => {
   const exit = block('function persistOnExit(');
-  assert.ok(before(exit, 'finalizeAllSessions();', 'saveConfig();'), 'finalize before save or the numbers never reach disk');
-  assert.ok(before(exit, 'saveConfig();', 'flushCookies();'), 'save first: the process may be killed any moment');
+  assert.ok(before(exit, 'finalizeAllSessions();', 'saveWithRetry(saveConfig);'), 'finalize before save or the numbers never reach disk');
+  assert.ok(before(exit, 'saveWithRetry(saveConfig);', 'flushCookies();'), 'save first: the process may be killed any moment');
+  // Never while running on defaults: each try would only wait.
+  assert.match(exit, /if \(watchTimeDirty && !configWriteLocked\) saveWithRetry\(saveConfig\);/);
   assert.doesNotMatch(exit, /await|showMessageBox/);
   assert.match(mainJs, /app\.on\('before-quit', \(\) => persistOnExit\(\)\);/);
   assert.match(block('function createMainWindow('), /mainWindow\.on\('session-end', \(\) => \{[\s\S]*?persistOnExit\(\);/);
@@ -241,7 +244,80 @@ test('F30/F76: every exit path finalizes sessions, saves, then flushes cookies',
   assert.match(all, /sessionStarts\.clear\(\);/);
   // One-minute dirty flush instead of five.
   const runtime = block('function startRuntime(');
-  assert.match(runtime, /if \(watchTimeDirty\) \{\s*saveConfig\(\);\s*watchTimeDirty = false;\s*\}\s*\}, 60000\);/);
+  assert.match(runtime, /if \(configWriteLocked\) return;[\s\S]*?if \(saveAlarm\(!watchTimeDirty \|\| saveConfig\(\)\)\) warnSavesFailing\(\);\s*\}, 60000\);/);
+  assert.match(block('function warnSavesFailing('), /dialog\.showMessageBox\(/);
+});
+
+// A failed save used to clear the flag anyway: nothing tried again, and an
+// edit made while another program held config.json was gone after a clean quit.
+test('33: only a save that lands clears the dirty flag, and a failed one sets it', () => {
+  const save = block('function saveConfig(');
+  const code = mainJs.replace(/^\s*\/\/.*$/gm, '');
+  assert.equal((code.match(/watchTimeDirty = false;/g) || []).length, 2, 'the declaration and one place in saveConfig');
+  assert.match(code, /let watchTimeDirty = false;/);
+  const caught = save.indexOf('} catch (err) {');
+  assert.ok(save.indexOf('saveConfigFile(') < save.indexOf('watchTimeDirty = false;') && save.indexOf('watchTimeDirty = false;') < caught, 'after the write, before the catch');
+  assert.match(save.slice(caught), /^\} catch \(err\) \{\s*watchTimeDirty = true;/);
+  assert.match(save, /return true;\s*\} catch \(err\) \{/);
+  assert.match(save.slice(caught), /return false;\s*\}\s*\}/);
+  // The two refusals leave the flag alone: nothing was tried.
+  assert.equal((save.match(/return false;/g) || []).length, 3);
+});
+
+test('33: add, delete and import answer success with a saveError, never failure, when the disk write failed', () => {
+  for (const [channel, field] of [['add-streamer', 'streamers: config.streamers'], ['delete-streamer', 'streamers: config.streamers'], ['import-config', 'skipped: imported.dropped.length']]) {
+    const h = block(`ipcMain.handle('${channel}'`);
+    assert.match(h, /const saved = saveConfig\(\);/, channel);
+    assert.ok(h.includes(`${field}, ...saveErrorField(saved) };`), channel);
+    assert.match(h, /return \{ success: true, [^;]*saveErrorField\(saved\) \};/, channel);
+  }
+  assert.match(block('function saveErrorField('), /return saved \? \{\} : \{ saveError: saveProblem\(\) \};/);
+});
+
+test('62: "Settings saved." is logged, and saved: true answered, only for a save that reached the disk', () => {
+  const save = block("ipcMain.handle('save-config'");
+  assert.match(save, /const saved = saveConfig\(next\);\s*if \(saved\) addLog\('Settings saved\.'\);/);
+  assert.equal((mainJs.match(/'Settings saved\.'/g) || []).length, 1);
+  assert.match(save, /return saved \? \{ saved: true \} : \{ saved: false, error: saveProblem\(\) \};\s*\}\)$/);
+  assert.match(block('function saveProblem('), /configWriteLocked \? 'your settings file could not be read at startup' : lastSaveReason/);
+  assert.match(block('function saveConfig('), /lastSaveReason = saveErrorReason\(err\);/, 'words, not err.message with the profile path in it');
+});
+
+test('34: recovering from .bak because config.json was locked writes nothing until there is something to save, and then keeps that file', () => {
+  const load = block('function loadConfig(');
+  assert.match(load, /if \(result\.from === 'ioerror'\) configUnread = true;\s*else saveConfig\(\);/);
+  assert.equal((load.match(/saveConfig\(\)/g) || []).length, 1, 'no other save on the way');
+  const save = block('function saveConfig(');
+  const keep = save.indexOf('const kept = keepUnreadConfig(configPath);');
+  assert.ok(keep > save.indexOf('if (configUnread) {') && save.indexOf('if (configUnread) {') > 0);
+  assert.ok(keep > save.indexOf('try {'), 'a file still locked fails this save, which is retried');
+  assert.ok(keep < save.indexOf('saveConfigFile('));
+  assert.ok(save.indexOf('configUnread = false;') > keep && save.indexOf('configUnread = false;') < save.indexOf('saveConfigFile('), 'kept once, even when the write after it fails');
+});
+
+test('36: after a Retry no save from the page still holding the defaults is taken, until one fetches the config', () => {
+  const retry = block('function retryConfigLoad(');
+  const expire = retry.indexOf('dashboardCopy.expire();');
+  assert.ok(expire > retry.indexOf('return;', retry.indexOf('if (configWriteLocked) {')), 'only once the file was read');
+  assert.ok(expire < retry.indexOf('loadExtensions()'), 'the reload waits for the extensions; the page can save meanwhile');
+  assert.match(block("ipcMain.handle('get-config'"), /dashboardCopy\.refresh\(\);/);
+  const save = block("ipcMain.handle('save-config'");
+  assert.match(save, /if \(dashboardCopy\.stale\) \{[\s\S]*?return \{ saved: false, error: '[^']+' \};\s*\}/);
+  assert.ok(before(save, 'if (dashboardCopy.stale)', 'rendererConfigPatch('));
+  assert.equal((mainJs.match(/dashboardCopy\.expire\(\)/g) || []).length, 1);
+});
+
+test('48: an exported backup is named after the local date', () => {
+  const exp = block("ipcMain.handle('export-config'");
+  assert.match(exp, /const stamp = todayKey\(\);/);
+  assert.doesNotMatch(exp, /toISOString\(\)/);
+  assert.match(exp, /stream-lurker-backup-\$\{stamp\}\.json/);
+  // The app's one local date key: New Year's Eve evening and New Year's
+  // morning are different days wherever the clock is read.
+  const todayKey = new Function('Date', `${block('function todayKey(')}\nreturn todayKey();`);
+  const at = (y, m, d, h) => class { getFullYear() { return y; } getMonth() { return m; } getDate() { return d; } getHours() { return h; } };
+  assert.equal(todayKey(at(2026, 11, 31, 20)), '2026-12-31');
+  assert.equal(todayKey(at(2027, 0, 1, 6)), '2027-01-01');
 });
 
 test('F31: nothing is credited or opened while the dashboard renderer is dead', () => {

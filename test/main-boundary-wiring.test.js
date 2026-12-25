@@ -229,11 +229,24 @@ test('F11/F55: import takes only the portable keys; export leaves the secrets ou
   const imp = block("ipcMain.handle('import-config'");
   assert.match(imp, /importedConfig\(incoming, config\)/);
   assert.doesNotMatch(imp, /\.\.\.incoming/);
-  assert.ok(before(imp, 'if (watchTimeDirty) {', '.preimport-'), 'pending minutes are in the snapshot');
+  // 39: from memory, so the pending minutes are in the snapshot and a locked
+  // config.json does not stop it; and without a snapshot nothing is imported.
+  assert.match(imp, /try \{\s*writePreimportCopy\(getConfigPath\(\), config\);\s*\} catch \(e\) \{[\s\S]*?return \{ success: false, error: `Nothing was imported: /);
+  assert.ok(before(imp, 'writePreimportCopy(', 'config = imported.config;'));
   assert.match(imp, /sanitizeIncomingConfig\(config, source, imported\.dropped\)/);
   assert.match(imp, /capLongestSessions\(config\.watchTime\)/);
   assert.match(block("ipcMain.handle('export-config'"), /JSON\.stringify\(exportableConfig\(config\), null, 2\)/);
   assert.match(block('function loadConfig('), /repairWatchTime\(config\)/);
+});
+
+test('59/67: an import and a platform switched on are scanned at once', () => {
+  const imp = block("ipcMain.handle('import-config'");
+  assert.ok(before(imp, 'resetPoller();', 'requestScan();'), 'a fresh interval alone can be an hour');
+  assert.ok(before(imp, 'config = imported.config;', 'requestScan();'));
+  const save = block("ipcMain.handle('save-config'");
+  assert.ok(before(save, 'const turnedOn = platformsTurnedOn(config, next);', 'saveConfig(next)'), 'compared before next replaces config');
+  assert.match(save, /if \(turnedOn\.length\) requestScan\(\);/);
+  assert.equal((save.match(/requestScan\(/g) || []).length, 1, 'never on every toggle and reorder');
 });
 
 test('F83: the dead Drops / page-GQL subsystem is gone', () => {

@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const {
   RENDERER_KEYS, IMPORT_KEYS, rendererConfigPatch, importedConfig, importedStreamer, importedWatchTime,
   repairWatchTime, exportableConfig, normalizePairingCode, newPairingCode, isSignedOutIn, withSignedOut,
-  signedOutReasonIn, channelNameProblem,
+  signedOutReasonIn, channelNameProblem, createDashboardCopyGate, platformsTurnedOn,
 } = require('../main/config-boundary');
 const { sanitizeConfig } = require('../main/config-sanitize');
 
@@ -734,4 +734,41 @@ test('channelNameProblem refuses prototype-named platforms instead of throwing',
   for (const p of ['constructor', '__proto__', 'toString', 'hasOwnProperty', ' Constructor ']) {
     assert.equal(channelNameProblem(p, 'someone'), 'Unknown platform.', p);
   }
+});
+
+// 36: a Retry that reads config.json replaces main's config, while the page on
+// screen still holds the empty defaults until its reload fetches it again.
+test('36: between a Retry and the next get-config the dashboard cannot save its empty list', () => {
+  const real = { streamers: ['a', 'b', 'c'].map(username => ({ platform: 'twitch', username, mode: 'auto' })), checkInterval: 7 };
+  const copy = createDashboardCopyGate();
+  let main = { streamers: [], checkInterval: 3 };
+  // get-config and save-config, as main.js wires them.
+  const getConfig = () => { copy.refresh(); return structuredClone(main); };
+  const saveConfig = (page) => {
+    if (copy.stale) return { saved: false };
+    main = { ...main, ...rendererConfigPatch(page, main).patch };
+    return { saved: true };
+  };
+  const page = getConfig();
+  assert.deepEqual(saveConfig({ ...page, autoOpen: false }), { saved: true }, 'an ordinary save');
+  main = real; // the Retry
+  copy.expire();
+  assert.deepEqual(saveConfig({ ...page, autoOpen: true }), { saved: false });
+  assert.deepEqual(saveConfig({ ...page, autoOpen: false }), { saved: false }, 'every one of them');
+  assert.equal(main.streamers.length, 3);
+  const reloaded = getConfig();
+  assert.deepEqual(saveConfig({ ...reloaded, autoOpen: true }), { saved: true });
+  assert.deepEqual(main.streamers.map(s => s.username), ['a', 'b', 'c']);
+  assert.equal(main.autoOpen, true);
+});
+
+test('67: platformsTurnedOn names only what went from off to on', () => {
+  const on = { twitchEnabled: true, kickEnabled: true, youtubeEnabled: true };
+  assert.deepEqual(platformsTurnedOn({ ...on, kickEnabled: false }, on), ['kick']);
+  assert.deepEqual(platformsTurnedOn({ kickEnabled: false }, {}), ['kick'], 'a missing key reads as on');
+  assert.deepEqual(platformsTurnedOn(on, { ...on, kickEnabled: false }), [], 'off');
+  assert.deepEqual(platformsTurnedOn(on, on), []);
+  assert.deepEqual(platformsTurnedOn({}, on), []);
+  assert.deepEqual(platformsTurnedOn({ ...on, kickEnabled: false }, { ...on, kickEnabled: false }), []);
+  assert.deepEqual(platformsTurnedOn({ rumbleEnabled: false }, { rumbleEnabled: true }), [], 'locked off');
 });
