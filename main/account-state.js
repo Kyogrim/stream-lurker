@@ -33,8 +33,13 @@ function sameAccountName(a, b) {
 // kick_session is Laravel's per-visitor cookie: every logged-out visitor, and
 // every Kick stream cell, gets one. Matching on the substring "session" also
 // hits that, and the staff-only impersonate_session_token.
+function kickTokenIn(cookies) {
+  const cookie = (cookies || []).find(c => c && c.name === 'session_token' && typeof c.value === 'string' && c.value.length > 0);
+  return cookie ? cookie.value : '';
+}
+
 function hasKickSessionToken(cookies) {
-  return (cookies || []).some(c => c && c.name === 'session_token' && typeof c.value === 'string' && c.value.length > 0);
+  return kickTokenIn(cookies) !== '';
 }
 
 // The Google sign-in identifiers that only change on a new sign-in. The
@@ -215,6 +220,7 @@ module.exports = {
   placeholderName,
   isPlaceholderName,
   sameAccountName,
+  kickTokenIn,
   hasKickSessionToken,
   youtubeAuthFingerprint,
   isNewYouTubeSignIn,

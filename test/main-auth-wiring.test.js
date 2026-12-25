@@ -58,7 +58,7 @@ test('F33: Kick counts as signed in only with session_token, everywhere', () => 
   assert.match(section(/async function refreshPlaceholderAccountNames\(/), /hasKickSessionToken\(/);
 });
 
-test('F34: an expiry leaves a fingerprint that validateSavedSessions honours', () => {
+test('F34: an expiry leaves a marker, and a launch asks YouTube before it connects the cookies it left', () => {
   const health = section(/async function runYouTubeSessionHealthCheck\(/);
   assert.match(health, /await expireYouTubeAccount\(snap\);/);
   const expire = section(/async function expireYouTubeAccount\(/);
@@ -67,19 +67,20 @@ test('F34: an expiry leaves a fingerprint that validateSavedSessions honours', (
   assert.ok(expire.indexOf('await readYouTubeAuthCookies()') < expire.indexOf('accountEpochs.isCurrent(snap, config.accounts)'));
   assert.ok(expire.indexOf('accountEpochs.isCurrent(snap, config.accounts)') < expire.indexOf('config.youtubeExpiredFingerprint = '));
   const validate = section(/async function validateSavedSessions\(/);
-  // Issue 17: signed in means a fingerprint exists, so an expiry always has
-  // a marker to leave (rotating cookies alone used to count and never match).
+  // Issue 17: signed in means a fingerprint exists (rotating cookies alone used
+  // to count). Whether it equals the marker decides nothing: YouTube's page
+  // deletes half of a session it refuses, and a re-sync writes it again.
   const ytBranch = validate.slice(validate.indexOf("platform === 'youtube'"), validate.indexOf("platform === 'rumble'"));
-  assert.match(ytBranch, /const fingerprint = await look\(async \(\) => youtubeAuthFingerprint\(await readYouTubeAuthCookies\(ses\)\)\);\s*isValid = fingerprint !== null;/);
-  assert.match(ytBranch, /if \(fingerprint === config\.youtubeExpiredFingerprint\)/);
+  assert.match(ytBranch, /isValid = await look\(async \(\) => youtubeAuthFingerprint\(await readYouTubeAuthCookies\(ses\)\)\) !== null;/);
+  assert.match(ytBranch, /unconfirmed = isValid && !config\.accounts\.youtube;/);
+  assert.doesNotMatch(ytBranch, /youtubeExpiredFingerprint/);
   assert.doesNotMatch(mainJs, /YOUTUBE_AUTH_COOKIE/);
   assert.match(validate, /placeholderName\(platform\)/);
-  // A marker is a heuristic verdict: re-asked silently once per launch, and
-  // it can only reconnect, never announce an expiry.
-  assert.match(validate, /setTimeout\(runSafely\('recheckExpiredYouTube', recheckExpiredYouTube\)/);
-  const recheck = section(/async function recheckExpiredYouTube\(/);
-  assert.match(recheck, /state !== 'live' \|\| !accountEpochs\.isCurrent\(snap, config\.accounts\)/);
-  assert.doesNotMatch(recheck, /Notification|session-expired/);
+  // The answer can only connect the account, never announce an expiry.
+  assert.match(health, /if \(!config\.accounts\.youtube\) return checkFoundYouTubeSession\(\);/);
+  const found = section(/async function checkFoundYouTubeSession\(/);
+  assert.match(found, /state === 'unknown' \|\| !accountEpochs\.isCurrent\(snap, config\.accounts\)/);
+  assert.doesNotMatch(found, /Notification|session-expired|expireAccount/);
   assert.match(section(/async function importGoogleSession\(/), /delete config\.youtubeExpiredFingerprint/);
   assert.match(section(/ipcMain\.handle\('logout-platform'/), /delete config\.youtubeExpiredFingerprint/);
   // The dashboard's save can only carry the keys it owns (F18/F22), so the
@@ -92,12 +93,12 @@ test('F34: an expiry leaves a fingerprint that validateSavedSessions honours', (
 
 test('issue-16: the login modal counts a YouTube cookie hit only for a session that is new since it opened', () => {
   const modal = section(/ipcMain\.handle\('open-login-modal'/);
-  const atOpen = modal.indexOf('const youtubeAtOpen = ');
+  const atOpen = modal.indexOf('const sessionAtOpen = readSessionId(p).catch(() => undefined);');
   assert.ok(atOpen > 0 && atOpen < modal.indexOf('loginWin.loadURL(loginUrl'), 'read before the page loads');
-  assert.match(modal, /readYouTubeAuthCookies\(\)\.then\(youtubeAuthFingerprint\)\.catch\(\(\) => undefined\)/);
+  assert.match(section(/async function readSessionId\(/), /if \(platform === 'youtube'\) return youtubeAuthFingerprint\(await readYouTubeAuthCookies\(\)\);/);
   const detect = modal.slice(modal.indexOf('async function detectLogin('));
   const yt = detect.slice(detect.indexOf("} else if (p === 'youtube') {"), detect.indexOf("} else if (p === 'rumble') {"));
-  assert.match(yt, /isNewYouTubeSignIn\(youtubeAuthFingerprint\(await readYouTubeAuthCookies\(ses\)\), \{\s*atOpen: await youtubeAtOpen,\s*expired: config\.youtubeExpiredFingerprint,/);
+  assert.match(yt, /isNewYouTubeSignIn\(youtubeAuthFingerprint\(await readYouTubeAuthCookies\(ses\)\), \{\s*atOpen: await sessionAtOpen,\s*expired: config\.youtubeExpiredFingerprint,/);
   assert.match(yt, /\) return \{\};/);
 });
 
