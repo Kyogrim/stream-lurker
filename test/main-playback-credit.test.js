@@ -10,12 +10,16 @@ const SEC = 1000;
 const MIN = 60 * SEC;
 const KEY = 'twitch:someone';
 
-// Reports every 15 s, a credit decision every minute, the way the app runs.
-function run(credit, { from = T0, minutes, state, reporting = true }) {
+// Reports every 13 s, a credit decision every minute, the way the app runs.
+// `popout` is what the pop-out window of the same stream says, if it has one.
+function run(credit, { from = T0, minutes, state, popout, reporting = true }) {
   const out = [];
-  for (let s = 15; s <= minutes * 60; s += 15) {
+  for (let s = 1; s <= minutes * 60; s++) {
     const now = from + s * SEC;
-    if (reporting) credit.report([{ key: KEY, state }], now, () => true);
+    if (s % 13 === 0) {
+      if (reporting && state) credit.report([{ key: KEY, state }], now, () => true);
+      if (popout) credit.report([{ key: KEY, state: popout }], now, () => true, 'popout');
+    }
     if (s % 60 === 0) out.push(credit.credit(KEY, now));
   }
   return out;
@@ -68,7 +72,7 @@ test('three minutes in a row: a moment of playing starts the count again', () =>
 test('a dashboard that stops reporting stops costing anything', () => {
   const c = createPlaybackCredit();
   run(c, { minutes: 10, state: 'error' });
-  const last = T0 + 10 * MIN;
+  const last = T0 + Math.floor(600 / 13) * 13 * SEC;
   assert.equal(c.credit(KEY, last + FRESH_MS).credit, false, '90 s old still counts');
   assert.deepEqual([c.credit(KEY, last + FRESH_MS + 1).credit, c.credit(KEY, last + 10 * MIN).credit], [true, true]);
 });
@@ -96,4 +100,42 @@ test('a cell that is closed and opened again starts clean', () => {
   const got = run(c, { from: T0 + 10 * MIN, minutes: 3, state: 'error' });
   assert.equal(credited(got), 3);
   assert.deepEqual(got.map(r => r.transition).filter(Boolean), [], 'and no "resumed" for the old one');
+});
+
+test('5-D1: a popped-out stream earns while either copy plays, and stops when both are dead', () => {
+  // Measured: a network drop kills both, and they used to be credited for the
+  // rest of the broadcast.
+  assert.equal(credited(run(createPlaybackCredit(), { minutes: 60, state: 'error', popout: 'error' })), 3);
+  for (const [state, popout] of [['error', 'playing'], ['playing', 'stalled']]) {
+    const got = run(createPlaybackCredit(), { minutes: 240, state, popout });
+    assert.equal(credited(got), 240, `${state} / ${popout}`);
+    assert.deepEqual(got.map(r => r.transition).filter(Boolean), []);
+  }
+  // One comes back: said once, with what that one is doing.
+  const c = createPlaybackCredit();
+  const dead = run(c, { minutes: 20, state: 'error', popout: 'error' });
+  assert.deepEqual(dead.map(r => r.transition).filter(Boolean), ['paused']);
+  const back = run(c, { from: T0 + 20 * MIN, minutes: 5, state: 'error', popout: 'playing' });
+  assert.deepEqual([credited(back), back[0].transition, back[0].state], [5, 'resumed', 'playing']);
+});
+
+test('5-D1: a pop-out that is closed or silent is no copy any more', () => {
+  // Closed while playing over a dead cell: the cell is on its own at once.
+  const c = createPlaybackCredit();
+  run(c, { minutes: 10, state: 'error', popout: 'playing' });
+  c.forget(KEY, 'popout');
+  assert.equal(credited(run(c, { from: T0 + 10 * MIN, minutes: 10, state: 'error' })), 0);
+  // The user took it to another page, where nothing is reported: 90 s later.
+  const away = createPlaybackCredit();
+  run(away, { minutes: 10, state: 'error', popout: 'playing' });
+  assert.equal(credited(run(away, { from: T0 + 10 * MIN, minutes: 10, state: 'error' })), 1);
+  // A dead pop-out that is closed takes nothing from a cell that plays.
+  const fine = createPlaybackCredit();
+  run(fine, { minutes: 10, state: 'playing', popout: 'error' });
+  fine.forget(KEY, 'popout');
+  assert.equal(credited(run(fine, { from: T0 + 10 * MIN, minutes: 10, state: 'playing' })), 10);
+  createPlaybackCredit().forget('kick:never', 'popout'); // nothing there: nothing thrown
+  // Closing the stream forgets both.
+  c.forget(KEY);
+  assert.deepEqual(c.credit(KEY, T0 + 21 * MIN), { credit: true, transition: null, state: undefined });
 });

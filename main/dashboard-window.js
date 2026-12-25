@@ -1,5 +1,6 @@
 // What to do when the user asks for the dashboard (tray, second launch) and
-// its window may be gone. Tested in test/main-dashboard-window.test.js.
+// its window may be gone, and what to do with a new one. Tested in
+// test/main-dashboard-window.test.js.
 //
 // Why: Quit closes the dashboard first, and one window refusing to close calls
 // the quit off after that. The process then lived on with no window while
@@ -38,4 +39,23 @@ function dashboardRequest(app, { hasWindow, started, quitting }) {
   return started ? 'create' : 'nothing';
 }
 
-module.exports = { quitInProgress, dashboardRequest };
+// A new dashboard window is ready to be seen. `startHidden`: the app was started
+// into the tray (at sign-in, or with "start minimised").
+//
+// hide() on a window that was never shown changes nothing on the screen, but it
+// is what tells the pages in it that nobody can see them. Without it the
+// dashboard goes on reporting itself visible, so it brings a dead player back
+// with a plain reload instead of the way that plays in the tray (loadAgain in
+// src/multi-lurk.js), and the stream stood still until the window was opened.
+function presentNewWindow(win, { startHidden }) {
+  // The user was quicker, and opened it from the tray while it loaded.
+  if (win.isVisible() || win.isMinimized()) return 'open';
+  if (startHidden) {
+    win.hide();
+    return 'hidden';
+  }
+  win.show();
+  return 'shown';
+}
+
+module.exports = { quitInProgress, dashboardRequest, presentNewWindow };

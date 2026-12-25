@@ -7,17 +7,19 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { PLAYBACK_STATES: MAIN_STATES, createPlaybackCredit } = require('../main/playback-credit');
+const { PLAYBACK_STATES: MAIN_STATES, FRESH_MS, createPlaybackCredit } = require('../main/playback-credit');
 
 const T0 = 1_780_000_000_000;
 const SEC = 1000;
 const MIN = 60 * SEC;
 const HOUR = 60 * MIN;
-const POLL = 15 * SEC;
+const POLL = 13 * SEC;
+// The first look at or after `ms`.
+const lookAfter = ms => Math.ceil(ms / POLL) * POLL;
 
-let watchPlayback, PLAYBACK_STATES, RELOAD_WAITS_MS, LOGIN_MS;
+let watchPlayback, PLAYBACK_STATES, RELOAD_WAITS_MS, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON;
 test.before(async () => {
-  ({ watchPlayback, PLAYBACK_STATES, RELOAD_WAITS_MS, LOGIN_MS } = await import('../src/playback-watch.js'));
+  ({ watchPlayback, PLAYBACK_STATES, RELOAD_WAITS_MS, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON } = await import('../src/playback-watch.js'));
 });
 
 // What playbackProbeScript returns, for one <video>.
@@ -72,6 +74,13 @@ test('the list of states is the one main accepts', () => {
   assert.deepEqual(PLAYBACK_STATES, MAIN_STATES);
 });
 
+test('these tests look as often as the app does, and every reload has a reason to log', () => {
+  assert.equal(PLAYBACK_POLL_MS, POLL);
+  // Main goes on a report for 90 s: a few may be missed.
+  assert.ok(FRESH_MS >= 5 * PLAYBACK_POLL_MS);
+  assert.deepEqual(Object.keys(RELOAD_REASON).sort(), ['ended', 'error', 'login', 'stalled']);
+});
+
 test('playing: currentTime moving is enough, with no frames to show for it', () => {
   const c = watched();
   c.look(sample({ t: 100 }));
@@ -98,9 +107,9 @@ test('finding 1: Twitch\'s error screen is reloaded after 30 s, once', () => {
   const seen = c.hold(90 * SEC, deadTwitch());
   // The first look at it is a jump back to 0, which reads as movement.
   assert.deepEqual(seen.map(l => [l.state, l.action]), [
-    ['playing', null], ['starting', null], ['starting', null], ['error', 'reload'], ['starting', null], ['starting', null],
+    ['playing', null], ['starting', null], ['starting', null], ['starting', null], ['error', 'reload'], ['starting', null], ['starting', null],
   ]);
-  assert.deepEqual(seen.map(l => l.report).slice(3), ['error', 'error', 'error'], 'still dead to main while it starts over');
+  assert.deepEqual(seen.map(l => l.report).slice(4), ['error', 'error', 'error'], 'still dead to main while it starts over');
 });
 
 test('finding 1: a freeze with the player still saying "playing" is reloaded after 2 minutes', () => {
@@ -112,7 +121,7 @@ test('finding 1: a freeze with the player still saying "playing" is reloaded aft
   const seen = c.hold(3 * MIN, frozen);
   const at = seen.findIndex(l => l.action === 'reload');
   assert.equal(seen[at].state, 'stalled');
-  assert.equal(at * POLL, 2 * MIN);
+  assert.equal(at * POLL, lookAfter(2 * MIN));
   assert.equal(seen.filter(l => l.action).length, 1);
 });
 
@@ -163,6 +172,64 @@ test('a user\'s pause is left alone for hours on every platform', () => {
     assert.deepEqual(seen.filter(l => l.action), [], platform);
     assert.equal(seen.at(-1).report, 'user-paused', platform);
   }
+});
+
+test('8-D5: a stream paused before two looks saw it move is the user\'s pause too', () => {
+  // Opened, watched for a few seconds, paused: the first look finds it stopped.
+  const paused = {
+    twitch: sample({ t: 6.2, rs: 4, paused: true, ahead: 5 }, { player: 'paused' }),
+    youtube: sample({ t: 46801.8, rs: 4, paused: true, ahead: 18 }, { player: 'paused' }),
+    kick: sample({ t: 4.1, rs: 1, paused: true, ahead: 0 }),
+  };
+  for (const [platform, s] of Object.entries(paused)) {
+    const c = watched(platform);
+    const seen = c.hold(3 * HOUR, s);
+    assert.deepEqual(seen.filter(l => l.action), [], platform);
+    assert.ok(seen.every(l => l.state === 'user-paused'), platform);
+    // And in the tray afterwards.
+    assert.deepEqual(c.hold(HOUR, s, { hidden: true }).filter(l => l.action), [], `${platform}, tray`);
+  }
+  // Twitch rewinds a paused stream to 0 with its buffer gone, a while later.
+  const c = watched('twitch');
+  c.look(paused.twitch);
+  c.look(sample({ t: 0, rs: 1, paused: true, ahead: 0 }, { player: 'paused' }));
+  assert.equal(c.hold(HOUR, sample({ t: 0, rs: 1, paused: true, ahead: 0 }, { player: 'paused' })).at(-1).state, 'user-paused');
+});
+
+test('8-D5: and what is not a pause is still brought back', () => {
+  const reloaded = (c, ms, s, obs) => c.hold(ms, s, obs).filter(l => l.action === 'reload').map(l => l.state);
+  // Never started, whatever its player calls that.
+  assert.deepEqual(reloaded(watched('twitch'), 3 * MIN, sample({ t: 0, rs: 1, paused: true, ahead: 0 }, { player: 'paused' })), ['stalled']);
+  // Froze while its player says it plays.
+  assert.deepEqual(reloaded(watched('twitch'), 3 * MIN, sample({ t: 6.2, rs: 4, paused: true, ahead: 0 }, { player: 'playing' })), ['stalled']);
+  // Stopped in the tray before the first look, which nobody there did. Showing
+  // the window does not turn it into the user's pause.
+  const c = watched('twitch');
+  const cut = sample({ t: 6.2, rs: 1, paused: true, ahead: 0 }, { player: 'paused' });
+  c.look(cut, { hidden: true });
+  assert.deepEqual(reloaded(c, 3 * MIN, cut), ['stalled']);
+});
+
+test('8-D7: a page the user is on is not taken away, and one they left is', () => {
+  // Twitch opens its settings without loading a page: the same document, and
+  // a stream that played in it before.
+  const settings = sample(null);
+  const c = watched('twitch');
+  c.play(MIN);
+  const seen = c.hold(3 * HOUR, settings, { onChannel: false, userThere: true });
+  assert.ok(seen.every(l => l.action === null && l.report === null));
+  // Gone for two minutes, not for the time they were there.
+  const left = c.hold(4 * MIN, settings, { onChannel: false });
+  assert.deepEqual(left.filter(l => l.action).map(l => l.at - left[0].at), [lookAfter(2 * MIN)]);
+  // An error there is no more ours than the page is.
+  const failed = watched('twitch');
+  failed.play(MIN);
+  assert.deepEqual(failed.hold(HOUR, deadTwitch(), { onChannel: false, userThere: true }).filter(l => l.action), []);
+  // On the stream's own page the focus changes nothing: that is where a user
+  // clicks to unmute it, and it dies like any other.
+  const home = watched('twitch');
+  home.play(MIN);
+  assert.equal(home.hold(MIN, deadTwitch(), { userThere: true }).filter(l => l.action === 'reload').length, 1);
 });
 
 test('Chromium\'s own pause of a page out of sight is left alone, and only there', () => {
@@ -225,7 +292,7 @@ test('cells#2: a muted video that may not start out of sight is started, not rel
   assert.deepEqual(c.reloads(), []);
   // Twitch says 'paused' for the same thing; that is no user's pause.
   const tw = watched('twitch', { hidden: true });
-  assert.deepEqual(tw.hold(45 * SEC, { ...blocked, player: 'paused' }).map(l => l.state), ['blocked', 'blocked', 'blocked']);
+  assert.deepEqual(tw.hold(3 * POLL, { ...blocked, player: 'paused' }).map(l => l.state), ['blocked', 'blocked', 'blocked']);
 });
 
 test('a cell the app does not silence is never unmuted: it waits to be shown', () => {
@@ -240,7 +307,7 @@ test('a page loaded in the tray, which never fetches its stream, is loaded again
   for (const appMuted of [true, false]) {
     const c = watched('twitch', { hidden: true, appMuted });
     c.hold(4 * MIN, sample({ t: 0, rs: 0, paused: true, ahead: 0 }, { player: 'paused', pageHidden: true }));
-    assert.deepEqual(c.reloads(), [2 * MIN], `appMuted ${appMuted}`);
+    assert.deepEqual(c.reloads(), [lookAfter(2 * MIN)], `appMuted ${appMuted}`);
   }
 });
 
@@ -280,7 +347,7 @@ test('finding 22: the login page gets 10 s, then one load in 10 minutes', () => 
   for (let i = 0; i < 100; i++) assert.equal(typing.look(null, { login: { since, userThere: true } }).action, null);
 });
 
-test('nothing to go on: no answer, a page that wandered, a pop-out', () => {
+test('nothing to go on: no answer, a page that wandered', () => {
   const c = watched();
   c.play(MIN);
   const seen = c.hold(3 * HOUR, null, { unknown: true });
@@ -389,4 +456,29 @@ test('a healthy stream is never touched and never loses a minute', () => {
   const { reloads, credited } = simulate(24, since => sample({ t: since / 1000 }, { player: 'playing' }));
   assert.deepEqual(reloads, []);
   assert.ok(credited >= 24 * 60 - 1, `${credited}`);
+});
+
+test('8-D4: an ad break of equal ads is never mistaken for a frozen player', () => {
+  // Every ad starts over at 0. A look that falls on the same second of each one
+  // sees the same currentTime every time: at one look every 15 s, a break of
+  // 15 s ads.
+  const hit = [];
+  for (const length of [15, 20, 30, 60]) {
+    for (const count of [8, 10, 12, 16]) {
+      for (const gap of [0, 0.03, 0.1, 0.3]) {
+        for (let phase = 0; phase < POLL; phase += 500) {
+          const c = watched('twitch');
+          const breakEnds = 60 + count * (length + gap);
+          c.skip(phase);
+          for (let s = phase / SEC; s < breakEnds + 60; s += POLL / SEC) {
+            const inBreak = s >= 60 && s < breakEnds;
+            const t = inBreak ? Math.min(length, (s - 60) % (length + gap)) : 1000 + s;
+            c.look(sample({ t }, { player: 'playing' }));
+          }
+          if (c.reloads().length) hit.push(`${count} x ${length} s, ${gap} s apart, phase ${phase}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(hit, []);
 });

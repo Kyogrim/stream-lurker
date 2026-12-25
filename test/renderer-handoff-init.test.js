@@ -12,6 +12,7 @@
 //   F83   the dead portal refresh buttons are gone
 //   F32   init logs no whole config or state objects
 //   22    a rejected Scan Now still gives the button back
+//   8-D8  the playback watch is running once the dashboard has started
 // Run: node --test test/renderer-handoff-init.test.js
 
 'use strict';
@@ -144,6 +145,21 @@ test('G4.8 + F77: one boot of the dashboard against a main with three open strea
   for (const args of consoleCalls) {
     for (const a of args) assert.ok(a === null || typeof a !== 'object', `console got an object: ${String(args[0])}`);
   }
+
+  // 8-D8: everything that brings a dead player back hangs on one line of
+  // renderer.js. A look at an open cell reaches main as a report.
+  const { PLAYBACK_POLL_MS } = await import(pathToFileURL(path.join(ROOT, 'src/playback-watch.js')).href);
+  const video = { t: 5, rs: 4, paused: false, ended: false, muted: false, ahead: 3 };
+  Object.assign(doc.getElementById('grid-cell-twitch-alpha').querySelector('webview'), {
+    isCrashed: () => false,
+    isLoadingMainFrame: () => false,
+    getURL: () => 'https://www.twitch.tv/alpha',
+    executeJavaScript: () => Promise.resolve({ doc: 1, videos: [video], main: video, player: 'playing' }),
+  });
+  t.mock.timers.tick(PLAYBACK_POLL_MS);
+  await flush();
+  const reports = invoked.filter(c => c[0] === 'reportPlayback').map(c => c[1]);
+  assert.deepEqual(reports, [[{ key: 'twitch:alpha', state: 'starting' }]], 'renderer.js starts the playback watch');
 
   // 22: forceScan now waits for the real scan; a rejection must not leave
   // the button stuck on "Scanning...".

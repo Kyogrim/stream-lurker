@@ -1,7 +1,7 @@
 // What the app reads from a player and what it does to one: the playback probe
-// and the start script (findings 1 and 16, cells#2) and Ghost Mode's two
-// scripts (cells#2, ui#4), run on the fake page with each platform's own
-// markup, as measured in the app.
+// and the start script (findings 1 and 16, cells#2), what keeps a muted player
+// going in the tray (8-D2) and Ghost Mode's two scripts (cells#2, ui#4), run on
+// the fake page with each platform's own markup, as measured in the app.
 // Run: node --test test/page-playback-probe.test.js
 
 'use strict';
@@ -127,6 +127,108 @@ test('cells#2: the start script unmutes and starts a stuck player, and leaves a 
   p.run(inject.startPlaybackScript);
   assert.deepEqual([v.muted, v.plays], [true, 1], 'already playing');
   page('kick.com').run(inject.startPlaybackScript); // no player: nothing thrown
+});
+
+// A <video> under Chromium's rule for pages nobody can see, as measured on
+// Electron 44: one that was never heard while it played is paused, any other
+// plays on. Being heard takes a volume above 0, for however short a moment.
+function chromiumVideo(p, { muted = true, volume = 1, attrs = {} } = {}) {
+  const v = video(p, p.doc.body, { paused: true }, attrs);
+  const own = { muted, volume, heard: false };
+  v.loudest = 0; // the most that ever came out of it
+  const listen = () => {
+    if (v.paused || own.muted) return;
+    v.loudest = Math.max(v.loudest, own.volume);
+    if (own.volume > 0) own.heard = true;
+  };
+  for (const key of ['muted', 'volume']) {
+    Object.defineProperty(v, key, { get: () => own[key], set: (value) => { own[key] = value; listen(); } });
+  }
+  v.hidePage = () => { if (own.muted && !own.heard) v.paused = true; };
+  return v;
+}
+// The page's 'playing' event, as a listener on the document gets it.
+function mediaEvents(p) {
+  const listeners = [];
+  p.doc.addEventListener = (type, fn, capture) => listeners.push([type, fn, capture]);
+  return {
+    listeners,
+    start(v) {
+      v.paused = false;
+      // Media events do not bubble: only a capturing listener hears them there.
+      for (const [type, fn, capture] of listeners) if (type === 'playing' && capture === true) fn({ type, target: v });
+    },
+  };
+}
+
+test('8-D2: a player muted on its own page plays on in the tray, with its mute and volume as they were', () => {
+  // Without it, the fake does what the app did.
+  const before = chromiumVideo(page('kick.com'));
+  before.paused = false;
+  before.hidePage();
+  assert.equal(before.paused, true);
+
+  // Kick and Twitch turn the volume to 0 along with the mute.
+  for (const volume of [0, 0.5, 1]) {
+    const p = page('kick.com');
+    const media = mediaEvents(p);
+    const v = chromiumVideo(p, { volume, attrs: { id: 'video-player' } });
+    p.run(inject.keepMutedPlayingScript);
+    assert.equal(p.probe().main.kept, false, 'nothing to do before it plays');
+    media.start(v);
+    assert.deepEqual([v.muted, v.volume, v.paused, v.plays], [true, volume, false, 0]);
+    assert.ok(v.loudest > 0 && v.loudest < 0.001, `nobody hears ${v.loudest}`);
+    assert.equal(p.probe().main.kept, true);
+    v.hidePage();
+    assert.equal(v.paused, false, `volume ${volume}`);
+  }
+});
+
+test('8-D2: the video of an ad or a new player is kept too, one that was already playing as well, each once', () => {
+  const p = page('www.twitch.tv');
+  const media = mediaEvents(p);
+  const running = chromiumVideo(p);
+  running.paused = false;
+  p.run(inject.keepMutedPlayingScript);
+  assert.equal(running.__keptPlaying, true, 'the script came late');
+  p.run(inject.keepMutedPlayingScript);
+  assert.equal(media.listeners.length, 1, 'a second dom-ready adds no second listener');
+  const ad = chromiumVideo(p);
+  media.start(ad);
+  let touched = 0;
+  const { get } = Object.getOwnPropertyDescriptor(ad, 'muted');
+  Object.defineProperty(ad, 'muted', { get, set() { touched += 1; } });
+  media.start(ad); // after buffering, 'playing' fires again
+  assert.deepEqual([ad.__keptPlaying, touched], [true, 0]);
+});
+
+test('8-D2: a player with its sound on, a paused one and anything else are not touched', () => {
+  const p = page('kick.com');
+  const media = mediaEvents(p);
+  const loud = chromiumVideo(p, { muted: false, volume: 0.4 });
+  const paused = chromiumVideo(p);
+  p.run(inject.keepMutedPlayingScript);
+  media.start(loud);
+  assert.deepEqual([loud.muted, loud.volume, loud.loudest, loud.__keptPlaying], [false, 0.4, 0, undefined]);
+  assert.deepEqual([paused.paused, paused.muted, paused.plays, paused.__keptPlaying], [true, true, 0, undefined]);
+  media.start(p.doc.body.appendChild(p.doc.el('audio')));
+  // Muted by the user later on: it has been heard by then.
+  loud.volume = 0.4;
+  loud.muted = true;
+  loud.hidePage();
+  assert.equal(loud.paused, false);
+});
+
+test('8-D2: where a page may have no sound without a click, the stream still goes on', () => {
+  // Chromium's autoplay rule: unmuting pauses the video.
+  const p = page('www.twitch.tv');
+  const media = mediaEvents(p);
+  const v = video(p, p.doc.body, { muted: true, volume: 1 });
+  let muted = true;
+  Object.defineProperty(v, 'muted', { get: () => muted, set(value) { muted = value; if (!value) v.paused = true; } });
+  p.run(inject.keepMutedPlayingScript);
+  assert.deepEqual([v.paused, v.muted, v.plays], [false, true, 1]);
+  assert.equal(media.listeners.length, 1);
 });
 
 test('cells#2: ghosting hides the picture and never touches the player\'s own mute', () => {

@@ -24,6 +24,7 @@ const { createKickSlugs, checkKickChannel } = require('./main/kick-scan');
 const { youtubePageRequest, parseYoutubeLivePage } = require('./main/youtube-live');
 const { createStreamLiveness } = require('./main/stream-liveness');
 const { createPlaybackCredit } = require('./main/playback-credit');
+const { loadRules: loadPopoutRules, watchPopout } = require('./main/popout-watch');
 const { applyScanResults, streamerMode, scanTargets, listedResults } = require('./main/scan-planner');
 const { createSingleFlight } = require('./main/scan-runner');
 const { createFatalReporter, createLoadGuard, formatConsoleMessage } = require('./main/app-log');
@@ -67,7 +68,7 @@ const {
 const { clipDownloadUrl, clipPageUrl, clipFileName } = require('./main/clip-download');
 const { createScheduleSync, shouldStoreSchedule } = require('./main/schedule-sync');
 const { HANG_GRACE_MS, watchForHang } = require('./main/hang-watch');
-const { dashboardRequest } = require('./main/dashboard-window');
+const { dashboardRequest, presentNewWindow } = require('./main/dashboard-window');
 const { describeUpdateError, updateErrorLogLine } = require('./main/update-error');
 const { fitWindow } = require('./main/window-size');
 
@@ -227,8 +228,8 @@ const kickSlugs = createKickSlugs();
 // ones the activity log already named (see twitch-scan.js).
 const markMissingLogins = createMissingLoginCheck();
 const loggedMissingLogins = new Set();
-// Per open stream: what the dashboard last saw its player doing. A minute
-// needs both answers (see playback-credit.js).
+// Per open stream: what its player was last seen doing, in the grid and in its
+// pop-out. A minute needs both answers (see playback-credit.js).
 const playbackCredit = createPlaybackCredit();
 // The last scan's statuses, for a dashboard that (re)loads between scans.
 let lastScanResults = [];
@@ -1163,11 +1164,10 @@ function createMainWindow() {
   loadDashboard().catch((err) => addLog(`[System - MainWindow] Dashboard load error: ${err.message}`));
 
   mainWindow.once('ready-to-show', () => {
-    if (shouldStartHidden()) {
+    // In the tray, its icon (and the Show Dashboard item) is the way back in.
+    if (presentNewWindow(mainWindow, { startHidden: shouldStartHidden() }) === 'hidden') {
       addLog('[System] Started minimised — running in the system tray.');
-      return; // tray icon (and its Show Dashboard item) is the way back in
     }
-    mainWindow.show();
   });
 
   // Open DevTools only in development
@@ -3768,15 +3768,35 @@ ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
   win.loadURL(isPlatformUrl(url) ? url : streamWatchUrl(platform, username));
   popoutWindows.set(key, win);
   addLog(`[Pop-out] Opened floating window for ${username} on ${platform.toUpperCase()}.`);
+  keepPopoutPlaying(win, key, { platform, username, openedOn: isPlatformUrl(url) ? url : streamWatchUrl(platform, username) });
 
   win.on('closed', () => {
     popoutWindows.delete(key);
+    playbackCredit.forget(key, 'popout');
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('stream-popout-closed', { platform, username });
     }
   });
   return true;
 });
+
+// Brings the player in a pop-out back when it dies, and counts it for the
+// stream's watch time (see popout-watch.js).
+function keepPopoutPlaying(win, key, { platform, username, openedOn }) {
+  loadPopoutRules().then((rules) => {
+    if (win.isDestroyed()) return;
+    watchPopout(win, {
+      platform,
+      username,
+      openedOn,
+      channelUrl: () => streamWatchUrl(platform, username),
+      rules,
+      isOnline: () => net.isOnline(),
+      report: (state) => playbackCredit.report([{ key, state }], Date.now(), (k) => activeWindows.has(k), 'popout'),
+      log: addLog,
+    });
+  }).catch(err => addLog(`[Pop-out] ${username} is not being watched for a dead player: ${err.message}`));
+}
 
 ipcMain.handle('close-stream-container', (event, { platform, username }) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -3817,7 +3837,7 @@ ipcMain.handle('update-active-tabs', (event, tabsList) => {
   return true;
 });
 
-// What each open cell's player is doing, sent by the dashboard every 15 s (see
+// What each open cell's player is doing, sent by the dashboard every 13 s (see
 // src/playback-watch.js). playback-credit.js drops anything that is not an
 // open cell or not a state it knows.
 ipcMain.handle('report-playback', (event, reports) => {

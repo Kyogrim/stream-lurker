@@ -12,7 +12,7 @@ import {
   describeCellFailure, planCellRecovery, isChannelPage, isTwitchLoginPage,
   MAX_RELOADS, RELOAD_WINDOW_MS, LOAD_RETRY_LOG_MS,
 } from './cell-recovery.js';
-import { watchPlayback, LOGIN_MS } from './playback-watch.js';
+import { watchPlayback, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON } from './playback-watch.js';
 import { guestReady, holdWhilePending, withTimeout } from './guest-call.js';
 import { theaterKeyDecision } from './theater-key.js';
 import { guestLogLine, createLineDeduper } from './guest-console.js';
@@ -22,6 +22,7 @@ import {
   ghostSuspendScript,
   ghostResumeScript,
   playbackProbeScript,
+  keepMutedPlayingScript,
   startPlaybackScript,
 } from './inject.js';
 
@@ -45,17 +46,16 @@ const cellLife = new WeakMap();
 // How long a recovery reload may take before it counts as another failure.
 const RECOVERY_WATCHDOG_MS = 60 * 1000;
 
-// How often every open cell's player is looked at, and how long the page gets
-// to answer.
-const PLAYBACK_POLL_MS = 15 * 1000;
+// How long a page gets to answer a look at its player.
 const PROBE_TIMEOUT_MS = 5 * 1000;
 // Webviews whose last look has not come back (see guest-call.js).
 const probing = new WeakSet();
 
-// A cell on Twitch's login page keeps the page this long for a user who clicked
-// into it and is now in another window, fetching a password or a code. With
-// this window focused there is no limit.
-const LOGIN_AWAY_MS = 10 * 60 * 1000;
+// A cell on Twitch's login page, or on any other page the user opened in it,
+// keeps the page this long for a user who clicked into it and is now in another
+// window, fetching a password or a code. With this window focused there is no
+// limit.
+const AWAY_MS = 10 * 60 * 1000;
 
 function lifeOf(cell) {
   let life = cellLife.get(cell);
@@ -74,7 +74,8 @@ function lifeOf(cell) {
       failureKind: 'crash', // 'crash' or 'load' (planCellRecovery)
       watch: null,         // what the playback watch remembers (playback-watch.js)
       watchReloaded: false, // it loaded this stream again and has not seen it play since
-      pageMuted: null,     // whether the player's own mute was on, at the last look
+      stopsUnseen: null,   // whether Chromium would stop the player out of sight, at the last look
+      focusedAt: 0,        // the last look that found the user in this page
       loginSince: null,    // when this cell landed on Twitch's login page
       loginTimer: null,
       // Bound in bindCellActions: one look at the player, and a fresh load.
@@ -737,34 +738,33 @@ function bindCellActions(cell, platform, username) {
   webview.addEventListener('did-finish-load', markHealthy);
 
   // ── Dead player recovery (policy in playback-watch.js) ──
-  const RELOAD_REASON = {
-    error: 'the player stopped with an error',
-    stalled: 'the player has stopped moving',
-    ended: 'the player says the stream is over',
-    login: 'Twitch is showing its login page',
-  };
-
-  // The user may be signing in on that page: it has the keyboard focus, in a
-  // window that is on screen.
-  const userOnLoginPage = () => document.activeElement === webview && !windowHidden()
-    && (document.hasFocus() || Date.now() - life.loginSince < LOGIN_AWAY_MS);
+  // The user is at work in this page: it has the keyboard focus, in a window
+  // that is on screen. `since` is when they were last known to be, for a user
+  // who is in another window right now.
+  const hasTheKeyboard = () => document.activeElement === webview && !windowHidden();
+  const userThere = (since) => hasTheKeyboard() && (document.hasFocus() || Date.now() - since < AWAY_MS);
 
   // One look at this cell. `sample` is the page's answer, null when it gave
   // none. Returns what to tell main, or null.
   life.look = (sample) => {
-    life.pageMuted = sample?.main ? sample.main.muted === true : null;
+    life.stopsUnseen = sample?.main ? sample.main.muted === true && !sample.main.kept : null;
+    if (hasTheKeyboard() && document.hasFocus()) life.focusedAt = Date.now();
     const url = currentUrl();
     const down = cell.dataset.crashed === 'true';
-    const login = life.loginSince === null ? null : { since: life.loginSince, userThere: userOnLoginPage() };
+    const login = life.loginSince === null ? null : { since: life.loginSince, userThere: userThere(life.loginSince) };
+    // Popped out, this copy goes on lurking, so it is looked after like any
+    // other; the window is main/popout-watch.js's.
+    const poppedOut = cell.dataset.poppedOut === 'true';
+    const who = `${username} (${PLAT}${poppedOut ? ', the copy in the grid' : ''})`;
     const { st, state: playing, report, action, needsClick } = watchPlayback(life.watch, {
       now: Date.now(),
       down,
-      // Popped out, this copy is not the one being watched.
-      unknown: cell.dataset.poppedOut === 'true' || (!down && !login && !sample),
+      unknown: !down && !login && !sample,
       login,
       platform: p,
       onChannel: isChannelPage(url, streamWebviewSrc(platform, username, statusFor(platform, username)))
         || (p === 'youtube' && /^https:\/\/www\.youtube\.com\/(watch\?|live\/)/.test(url)),
+      userThere: userThere(life.focusedAt),
       hidden: windowHidden() || !isCellOnScreen(cell),
       appMuted: muteBtn.classList.contains('muted') || cell.dataset.ghostMode === 'true',
       offline: navigator.onLine === false,
@@ -778,12 +778,12 @@ function bindCellActions(cell, platform, username) {
     }
     if (playing === 'playing' && life.watchReloaded) {
       life.watchReloaded = false;
-      appendLogMessage(`[Lurk] ${username} (${PLAT}) is playing again.`);
+      appendLogMessage(`[Lurk] ${who} is playing again.`);
     }
     if (action === 'play') {
       webview.executeJavaScript(startPlaybackScript).catch(() => { /* page navigating */ });
     } else if (action === 'reload') {
-      appendLogMessage(`[Lurk] ${username} (${PLAT}): ${RELOAD_REASON[playing]}. Loading the stream again.`);
+      appendLogMessage(`[Lurk] ${who}: ${RELOAD_REASON[playing]}. Loading the stream again.`);
       life.watchReloaded = true;
       // The overlay and the watchdog of a dead page, but none of its limits:
       // watchPlayback spaces these out itself and never closes the cell.
@@ -800,6 +800,8 @@ function bindCellActions(cell, platform, username) {
 
     const url = currentUrl();
     if (!safeHttpsUrl(url, INJECT_HOSTS)) return;
+
+    webview.executeJavaScript(keepMutedPlayingScript).catch(err => console.error(err));
 
     const disabled = cell.dataset.autoQualityDisabled === 'true';
     webview.executeJavaScript(`window.__autoQualityDisabled = ${disabled};`).catch(err => console.error(err));
@@ -1174,13 +1176,14 @@ export async function pollPlayback() {
 // frames a second before, none after). Reading the computed style in between is
 // what makes each step count.
 //
-// Only a player known to have its own sound on: Chromium takes the same news as
-// a reason to stop a muted one altogether, and a stream that plays matters more
-// than the CPU. Twitch stops decoding by itself.
+// Never a player that may have been muted from its start, or is not known yet:
+// Chromium takes the same news as a reason to stop that one altogether (see
+// keepMutedPlayingScript), and a stream that plays matters more than the CPU.
+// Twitch stops decoding by itself.
 function hideGhostedCellsAgain() {
   document.querySelectorAll('#multi-lurk-grid .stream-grid-cell[data-ghost-mode="true"][data-platform="kick"]').forEach(cell => {
     const webview = cell.querySelector('webview');
-    if (!webview || cellLife.get(cell)?.pageMuted !== false) return;
+    if (!webview || cellLife.get(cell)?.stopsUnseen !== false) return;
     webview.style.setProperty('visibility', 'visible', 'important');
     void webview.offsetWidth;
     void getComputedStyle(webview).visibility;
