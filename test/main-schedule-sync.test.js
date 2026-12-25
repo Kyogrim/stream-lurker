@@ -4,9 +4,11 @@
 // their JSON strings (F81). Run: npm test
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const {
   createScheduleSync, parseTwitchSchedule, parseYoutubeSchedule, failureSummary, SCHEDULE_CONCURRENCY,
-  MAX_TITLE, twitchScheduleFailure, streamerKey, inCalendarWindow, mergeSchedules, shouldStoreSchedule,
+  MAX_TITLE, twitchWeekVariables, twitchScheduleFailure, streamerKey, inCalendarWindow, mergeSchedules, shouldStoreSchedule,
 } = require('../main/schedule-sync');
 const { extractYtVideoTitle, parseYoutubeLivePage } = require('../main/youtube-live');
 
@@ -318,4 +320,75 @@ test('streamerKey: platform plus lowercased name, a YouTube @ optional', () => {
   assert.equal(streamerKey('youtube', '@Chan'), streamerKey('youtube', 'chan'));
   assert.notEqual(streamerKey('twitch', '@x'), streamerKey('twitch', 'x'), 'only YouTube names carry an optional @');
   assert.equal(streamerKey('kick', null), 'kick:');
+});
+
+// ── Audit 40: the Twitch week is the calendar's week, not Sunday to Saturday ──
+
+// What Twitch answers for a channel that streams every day at 18:00 UTC:
+// without arguments its own Sunday to Saturday week (UTC here), with them the
+// 168 hours from the last `startingWeekday` midnight, at `utcOffsetMinutes`,
+// at or before `relativeDate`. The rule was measured against gql.twitch.tv.
+function dailyChannel(now) {
+  const DAY = 24 * 60 * 60 * 1000;
+  const NAMES = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+  return ({ variables, query }) => {
+    const uses = (name) => new RegExp(`segments\\([^)]*\\b${name}: \\$${name}\\b`).test(query);
+    const rolling = ['startingWeekday', 'utcOffsetMinutes', 'relativeDate'].every(uses);
+    const offsetMs = rolling ? variables.utcOffsetMinutes * 60000 : 0;
+    const from = new Date((rolling ? Date.parse(variables.relativeDate) : now.getTime()) + offsetMs);
+    const back = (from.getUTCDay() - (rolling ? NAMES.indexOf(variables.startingWeekday) : 0) + 7) % 7;
+    const start = Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate() - back) - offsetMs;
+    const segments = [];
+    for (let at = Date.UTC(2026, 8, 1, 18); at < start + 7 * DAY; at += DAY) {
+      if (at >= start) segments.push({ id: new Date(at).toISOString().slice(0, 10), startAt: new Date(at).toISOString(), endAt: null, title: 'daily', isCancelled: false });
+    }
+    return segments;
+  };
+}
+
+test('audit 40: a Friday sync fills all seven days, the next Thursday included', async () => {
+  const friday = new Date(2026, 11, 25, 12); // local noon, in whatever zone the tests run
+  const answer = dailyChannel(friday);
+  const bodies = [];
+  const sync = createScheduleSync({
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return response(200, twitchBody('x', answer(body[0])));
+    },
+    userAgent: 'UA', clientId: 'cid', runParallel,
+  });
+  let reads = 0;
+  // A clock that jumps two days on every read after the first: the whole sync,
+  // requests and merge, works from one reading.
+  const now = () => new Date(friday.getTime() + 48 * 3600 * 1000 * reads++);
+  const { events } = await sync.syncSchedules({ twitch: ['a', 'b'], now });
+  assert.equal(reads, 1);
+  const days = events.filter(e => e.streamer === 'a').map(e => new Date(e.startAt).getDate());
+  assert.deepEqual(days, [25, 26, 27, 28, 29, 30, 31]);
+  assert.equal(events.length, 14);
+  // One operation per request: in a batch, Twitch answers the first schedule
+  // query and returns the rest empty.
+  assert.deepEqual(bodies.map(b => b.length), [1, 1]);
+  const asSent = (v) => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(bodies[0][0].variables, asSent({ channelLogin: 'a', ...twitchWeekVariables(friday) }));
+});
+
+test('audit 40: weekday and offset follow the local day, wherever the PC is', () => {
+  // TZ applies per process, so each zone gets its own.
+  const inZone = (tz, iso) => {
+    const code = `const { twitchWeekVariables } = require(process.argv[1]); console.log(JSON.stringify(twitchWeekVariables(new Date(process.argv[2]))));`;
+    const r = spawnSync(process.execPath, ['-e', code, path.join(__dirname, '..', 'main', 'schedule-sync.js'), iso], { env: { ...process.env, TZ: tz }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const cases = [
+    ['America/Los_Angeles', '2026-12-27T03:00:00Z', 'SATURDAY', -480], // Sat 19:00, already Sunday in UTC
+    ['Asia/Tokyo', '2026-12-26T23:00:00Z', 'SUNDAY', 540],             // Sun 08:00, still Saturday in UTC
+    ['America/Chicago', '2027-03-14T06:30:00Z', 'SUNDAY', -360],       // 00:30, before the clocks change
+    ['America/Chicago', '2027-03-14T17:00:00Z', 'SUNDAY', -300],       // noon, after
+  ];
+  for (const [tz, iso, startingWeekday, utcOffsetMinutes] of cases) {
+    assert.deepEqual(inZone(tz, iso), { startingWeekday, utcOffsetMinutes, relativeDate: new Date(iso).toISOString() }, `${tz} ${iso}`);
+  }
 });
