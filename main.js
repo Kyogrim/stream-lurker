@@ -58,6 +58,8 @@ const {
 const { clipDownloadUrl, clipPageUrl, clipFileName } = require('./main/clip-download');
 const { createScheduleSync, shouldStoreSchedule } = require('./main/schedule-sync');
 const { HANG_GRACE_MS, watchForHang } = require('./main/hang-watch');
+const { dashboardRequest } = require('./main/dashboard-window');
+const { describeUpdateError, updateErrorLogLine } = require('./main/update-error');
 
 // One process per profile. Two Electron processes sharing a profile race the
 // cookie store (a real one was wiped this way) and overwrite each other's
@@ -741,12 +743,23 @@ function guardTopLevelNavigation(contents, url, how) {
   return false;
 }
 
+// A server may ask for a client certificate, and with no listener Electron
+// answers with the first one in the Windows store, signed with its key: any ad
+// frame could read the name on a work or government ID card without a click.
+// Nothing here signs in that way, so every request continues without one. The
+// contents are left alone: Electron 45 passes null for the app's own requests.
+app.on('select-client-certificate', (event, _contents, url, _list, callback) => {
+  event.preventDefault();
+  callback();
+  logSecurityOnce(`cert|${url}`, `Refused to identify you to ${String(url).slice(0, 80)} with a certificate from this computer.`);
+});
+
 app.on('web-contents-created', (event, contents) => {
   // Three routes to the same fact (the user clicked, or pressed Enter or
   // Space, here), so gesture detection does not hinge on any one of them
   // reaching a webview guest. Which input counts is isUserGestureInput.
   const noteGesture = (e, input) => {
-    if (isUserGestureInput(input)) externalOpenGate.noteGesture(contents);
+    if (isUserGestureInput(input)) externalOpenGate.noteGesture(contents, input);
   };
   contents.on('input-event', noteGesture);
   contents.on('before-mouse-event', noteGesture);
@@ -761,6 +774,14 @@ app.on('web-contents-created', (event, contents) => {
     e.preventDefault();
     try { callback(''); } catch (err) { /* request already gone */ }
     logSecurityOnce(`bt|${contentsRole(contents)}`, `Blocked a Bluetooth device request from a ${contentsRole(contents)} page.`);
+  });
+
+  // A page may answer beforeunload with "stay", and with nothing to show the
+  // user Electron takes that as final: one click on an ad frame that did it
+  // left a pop-out that could not be closed, a Quit that never finished and a
+  // Reload button that did nothing. preventDefault here means "leave anyway".
+  contents.on('will-prevent-unload', (e) => {
+    if (contentsRole(contents) !== 'dashboard') e.preventDefault();
   });
 
   // Webviews keep allowpopups: without it a target=_blank link dies inside
@@ -1814,12 +1835,7 @@ function reloadDeadDashboardOnShow() {
 app.on('second-instance', (_event, argv) => {
   // Autostart passes --hidden; a login-time relaunch must not pop the window.
   if (argv.includes('--hidden')) return;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-    reloadDeadDashboardOnShow();
-  }
+  showDashboard();
 });
 
 // Without an application menu of our own, every window (including any a page
@@ -2041,6 +2057,44 @@ app.on('window-all-closed', () => {
   }
 });
 
+// Every way the user asks for the dashboard: the tray icon, its menu and a
+// second launch. Normally there is a window to bring forward. When there is
+// none (see dashboard-window.js) a new one is opened, on this request only.
+function showDashboard() {
+  const request = dashboardRequest(app, {
+    hasWindow: !!mainWindow && !mainWindow.isDestroyed(),
+    started: runtimeStarted,
+    quitting: !!app.isQuitting,
+  });
+  if (request === 'nothing') return;
+  // Whatever quit was asked for has been called off. Left set, the next click
+  // on X would end the app instead of hiding it.
+  app.isQuitting = false;
+  if (request === 'create') {
+    recreateDashboard();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  reloadDeadDashboardOnShow();
+}
+
+function recreateDashboard() {
+  addLog('[System - MainWindow] The dashboard window was gone; opening a new one.');
+  // The cells went with the window: let the scan open what is live again. What
+  // it opens reaches the new page through get-active-containers.
+  openedSessions.clear();
+  createMainWindow();
+  // Even when the app was started hidden: this time the user asked for it.
+  const win = mainWindow;
+  win.once('ready-to-show', () => {
+    win.show();
+    win.focus();
+  });
+  requestScan();
+}
+
 // System Tray
 function createTray() {
   try {
@@ -2076,18 +2130,8 @@ function createTray() {
       tray.on('right-click', () => tray.popUpContextMenu(buildTrayMenu()));
     }
 
-    tray.on('click', () => {
-      if (mainWindow) {
-        if (mainWindow.isVisible()) {
-          mainWindow.focus();
-        } else {
-          mainWindow.show();
-          mainWindow.focus();
-        }
-        reloadDeadDashboardOnShow();
-      }
-    });
-    
+    tray.on('click', () => showDashboard());
+
     addLog('[System] System tray icon created. App will minimize to tray on close.');
   } catch (err) {
     addLog(`[System] System tray creation failed: ${err.message}. App will exit on close.`);
@@ -2098,13 +2142,7 @@ function buildTrayMenu() {
   return Menu.buildFromTemplate([
     {
       label: 'Show Dashboard',
-      click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-          reloadDeadDashboardOnShow();
-        }
-      }
+      click: () => showDashboard()
     },
     {
       label: 'Force Scan Now',
@@ -3745,8 +3783,8 @@ autoUpdater.on('update-not-available', (info) => {
   sendUpdateEvent('update-status', { state: 'not-available', version: info && info.version });
 });
 autoUpdater.on('error', (err) => {
-  addLog(`[Updater] Error: ${err && err.message ? err.message : err}`);
-  sendUpdateEvent('update-status', { state: 'error', message: err && err.message ? err.message : String(err) });
+  addLog(`[Updater] Error: ${updateErrorLogLine(err)}`);
+  sendUpdateEvent('update-status', { state: 'error', message: describeUpdateError(err) });
 });
 autoUpdater.on('download-progress', (progress) => {
   sendUpdateEvent('update-status', {
@@ -3773,7 +3811,7 @@ ipcMain.handle('check-for-updates', async () => {
     const result = await autoUpdater.checkForUpdates();
     return { ok: true, currentVersion: app.getVersion(), updateInfo: result && result.updateInfo };
   } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) };
+    return { ok: false, error: describeUpdateError(err) };
   }
 });
 
@@ -3782,7 +3820,7 @@ ipcMain.handle('download-update', async () => {
     await autoUpdater.downloadUpdate();
     return { ok: true };
   } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) };
+    return { ok: false, error: describeUpdateError(err) };
   }
 });
 
