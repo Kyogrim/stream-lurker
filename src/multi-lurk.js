@@ -51,6 +51,9 @@ function lifeOf(cell) {
       // Restarts recovery with a fresh budget (bound in bindCellActions);
       // setCellPoppedOut calls it when the pop-out that held it off closes.
       restartRecovery: null,
+      // Loads the channel's own address again (bound in bindCellActions);
+      // refreshStreamTab calls it when the channel starts a new broadcast.
+      loadChannel: null,
       ghostTimers: [],
       altTSent: 0,         // native Alt+T presses sent to the current page
       guestLog: createLineDeduper(), // forwarded page lines (guest-console.js)
@@ -371,7 +374,7 @@ function chatPopoutUrl(platform, username, webview) {
       return `https://www.youtube.com/${u.startsWith('@') ? u : '@' + u}/live`;
     }
     case 'kick':
-      return `https://kick.com/${u}`;
+      return streamWebviewSrc(platform, username, statusFor(platform, username));
     case 'rumble':
       try { return webview.getURL() || `https://rumble.com/c/${u}`; }
       catch (e) { return `https://rumble.com/c/${u}`; }
@@ -476,8 +479,9 @@ function bindCellActions(cell, platform, username) {
   // and a stalled one fires nothing at all: without the watchdog the cell would
   // sit at "Reconnecting" for the rest of the broadcast while main credits its
   // minutes. An attempt still unfinished counts as failed. Off the platform it
-  // loads the stream itself, since main refuses a reload of that page.
-  const recoveryLoad = () => {
+  // loads the stream itself, since main refuses a reload of that page, and so
+  // it does when `fresh` says the page the cell is on is over.
+  const recoveryLoad = ({ fresh = false } = {}) => {
     if (cell.dataset.crashed === 'true') {
       clearTimeout(life.recoveryWatchdog);
       life.recoveryWatchdog = setTimeout(() => {
@@ -486,7 +490,7 @@ function bindCellActions(cell, platform, username) {
       }, RECOVERY_WATCHDOG_MS);
     }
     try {
-      if (safeHttpsUrl(currentUrl(), STREAM_HOSTS)) webview.reload();
+      if (!fresh && safeHttpsUrl(currentUrl(), STREAM_HOSTS)) webview.reload();
       else Promise.resolve(webview.loadURL(streamWebviewSrc(platform, username, statusFor(platform, username))))
         .catch(err => console.error('Stream cell recovery load failed:', err));
     } catch (err) { console.error('Stream cell reload failed:', err); }
@@ -628,6 +632,16 @@ function bindCellActions(cell, platform, username) {
     muteBtn.title = newMuted ? 'Unmute Audio' : 'Mute Audio';
     applyAudio();
   });
+
+  // Never webview.reload(): a cell that has moved to a /watch address would
+  // get the finished video back. Mute, ghost mode and quality are put back by
+  // dom-ready, as after any reload.
+  life.loadChannel = () => {
+    // A recovery reload still pending would interrupt this load.
+    clearTimeout(life.reloadTimer);
+    life.reloadTimer = null;
+    recoveryLoad({ fresh: true });
+  };
 
   reloadBtn.addEventListener('click', () => {
     appendLogMessage(`[Lurk] Reloading active container: ${username} on ${platform.toUpperCase()}`);
@@ -896,6 +910,13 @@ export function removeStreamTab(platform, username, { sync = true } = {}) {
   }
 
   if (sync) syncActiveTabs();
+}
+
+// Main's scan found a new broadcast on the channel of an open cell whose page
+// stays with the old one (YouTube, see main/scan-planner.js).
+export function refreshStreamTab(platform, username) {
+  const cell = document.getElementById(gridCellId(platform, username));
+  if (cell) cellLife.get(cell)?.loadChannel?.();
 }
 
 // Reload every open stream webview. Main asks for it whenever the loaded

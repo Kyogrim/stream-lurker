@@ -113,6 +113,38 @@ test('F1: isCompactCard is the one rule', () => {
   assert.equal(dashboard.isCompactCard({ isLive: false, error: 'x' }, false), false, 'error to show');
 });
 
+test('9: a channel that does not exist keeps a full card that says so, ahead of the plain offline ones', () => {
+  assert.equal(dashboard.isCompactCard({ isLive: false, notFound: true }, false), false);
+  state.currentConfig = { streamers: ['quiet', 'zuma'].map(u => ({ platform: 'twitch', username: u })) };
+  state.currentStatuses = [
+    { platform: 'twitch', username: 'quiet', isLive: false },
+    { platform: 'twitch', username: 'zuma', isLive: false, notFound: true },
+  ];
+  state.activeContainers = [];
+  dashboard.renderStreamsGrid();
+  assert.deepEqual(grid.querySelectorAll('.stream-card').map(c => c.querySelector('.streamer-username').textContent), ['zuma', 'quiet']);
+  const zuma = card('zuma');
+  assert.ok(!zuma.classList.contains('compact'));
+  // In the title, which wraps to two lines; the details line would cut it off.
+  assert.equal(zuma.querySelector('.stream-title').textContent, 'No Twitch channel with this name. It was renamed, banned or misspelled.');
+  assert.equal(zuma.querySelector('.stream-details').textContent.trim(), 'Channel not found');
+  assert.doesNotMatch(card('quiet').textContent, /No Twitch channel/);
+});
+
+test('7: a live YouTube card without a count does not claim 0 lurkers', () => {
+  state.currentConfig = { streamers: [{ platform: 'youtube', username: '@none' }, { platform: 'youtube', username: '@some' }, { platform: 'twitch', username: 'zero' }] };
+  state.currentStatuses = [
+    { platform: 'youtube', username: '@none', isLive: true, viewerCount: 0, title: 't', category: 'YouTube Live' },
+    { platform: 'youtube', username: '@some', isLive: true, viewerCount: 5747, title: 't', category: 'YouTube Live' },
+    { platform: 'twitch', username: 'zero', isLive: true, viewerCount: 0, title: 't', category: 'Chess' },
+  ];
+  state.activeContainers = [];
+  dashboard.renderStreamsGrid();
+  assert.equal(card('@none').querySelector('.stream-details').textContent.trim(), 'YouTube Live');
+  assert.match(card('@some').querySelector('.stream-details').textContent, /5\.7K Lurkers/);
+  assert.match(card('zero').querySelector('.stream-details').textContent, /0 Lurkers/, 'Twitch does say 0');
+});
+
 test('F1/F2: a compact card still escapes the name', () => {
   state.currentConfig = { streamers: [{ platform: 'twitch', username: '<img src=x onerror=alert(1)>' }] };
   state.currentStatuses = [{ platform: 'twitch', username: '<img src=x onerror=alert(1)>', isLive: false }];

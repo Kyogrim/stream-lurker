@@ -71,7 +71,9 @@ function describeGqlErrors(errors) {
 }
 
 // One GQL entry. Only `user: null` (an unknown, renamed or banned login) and
-// `stream: null` are offline; any other shape is an error.
+// `stream: null` are offline; any other shape is an error. The first carries
+// notFound, so the dashboard can say why this channel is never live. Not an
+// error: an error never closes an open cell.
 function parseGqlEntry(entry, username) {
   if (!entry || typeof entry !== 'object') return failedResult(username, 'missing GQL response entry');
   if (Array.isArray(entry.errors) && entry.errors.length) {
@@ -79,7 +81,7 @@ function parseGqlEntry(entry, username) {
   }
   const data = entry.data;
   if (!data || typeof data !== 'object' || !('user' in data)) return failedResult(username, 'unexpected GQL response shape');
-  if (data.user === null) return twitchResult(username);
+  if (data.user === null) return twitchResult(username, { notFound: true });
   if (typeof data.user !== 'object' || !('stream' in data.user)) return failedResult(username, 'unexpected GQL response shape');
   const s = data.user.stream;
   if (s === null) return twitchResult(username);
@@ -210,6 +212,45 @@ function mergeFallbackResults(primary, fallback) {
   });
 }
 
+// Helix lists live channels only, so a login that no longer exists reads as
+// offline there. This asks `check` (checkTwitchGql) about each login Helix did
+// not list, once per run of the app, and marks the ones without a channel; a
+// failed answer marks nothing and is not asked again. A login already known to
+// have no channel is asked again with every scan, so a lifted suspension or a
+// name taken into use clears the mark instead of waiting for a restart.
+function createMissingLoginCheck() {
+  const missing = new Map(); // login -> true (no such channel) | false
+  const loginOf = r => String(r.username).toLowerCase();
+  return async function markMissing(results, check) {
+    for (const r of results) if (r.isLive) missing.set(loginOf(r), false);
+    const ask = results.filter(r => !r.isLive && !r.error && missing.get(loginOf(r)) !== false);
+    if (ask.length) {
+      for (const answer of await check(ask.map(r => r.username))) {
+        const login = loginOf(answer);
+        if (!answer.error) missing.set(login, !!answer.notFound);
+        else if (!missing.has(login)) missing.set(login, false);
+      }
+    }
+    return results.map(r => (!r.isLive && !r.error && missing.get(loginOf(r)) ? { ...r, notFound: true } : r));
+  };
+}
+
+// One activity-log line when a login first turns out to have no channel.
+// `known` is the caller's Set of the logins already reported; a login that is
+// answered for again leaves it, so it would be reported anew.
+function logMissingLogins(results, known, log) {
+  for (const r of results) {
+    if (r.platform !== 'twitch' || r.error || r.skipped) continue;
+    const login = String(r.username).toLowerCase();
+    if (!r.notFound) {
+      known.delete(login);
+    } else if (!known.has(login)) {
+      known.add(login);
+      log(`[Twitch] There is no channel named ${r.username}. It was renamed, banned or misspelled, so it is shown as offline.`);
+    }
+  }
+}
+
 // The app-token cache, keyed to the credentials that minted it, so a token is
 // never sent alongside a Client ID it does not belong to after the user saves
 // or imports new credentials.
@@ -249,6 +290,8 @@ module.exports = {
   checkTwitchGql,
   checkTwitchHelix,
   mergeFallbackResults,
+  createMissingLoginCheck,
+  logMissingLogins,
   twitchCredentialKey,
   createTwitchTokenCache,
 };

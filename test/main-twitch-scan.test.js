@@ -6,7 +6,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   TWITCH_GQL_BATCH_LIMIT, HELIX_LOGIN_LIMIT, chunk, bodyExcerpt, parseGqlBatch, parseHelixStreams, helixStreamsUrl,
-  checkTwitchGql, checkTwitchHelix, mergeFallbackResults, twitchCredentialKey, createTwitchTokenCache,
+  checkTwitchGql, checkTwitchHelix, mergeFallbackResults, createMissingLoginCheck, logMissingLogins,
+  twitchCredentialKey, createTwitchTokenCache,
 } = require('../main/twitch-scan');
 
 const reply = (status, body) => ({ status, ok: status >= 200 && status < 300, text: typeof body === 'string' ? body : JSON.stringify(body) });
@@ -276,4 +277,72 @@ test('F02 layer 2: an HTML error page never reaches the error, the log or the ca
   assert.equal(empty[0].error, 'GQL request failed: 503');
   assert.equal(bodyExcerpt(null), '');
   assert.equal(bodyExcerpt('a<b>c</b>  d'), 'a c d');
+});
+
+// ── 9: renamed, banned and misspelled logins ────────────────────────────────
+
+const noUser = () => ({ data: { user: null } });
+
+test('9: a login without a channel is marked, and is not the same answer as an offline one', () => {
+  const [gone, off] = parseGqlBatch([noUser(), offlineEntry()], ['gone', 'off']);
+  assert.deepEqual([gone.isLive, gone.error, gone.notFound], [false, undefined, true], 'no error: an open cell must still close');
+  assert.equal('notFound' in off, false);
+});
+
+test('9: the scan query asks for nothing beyond the stream, so a removed field cannot take every check with it', async () => {
+  const bodies = [];
+  await checkTwitchGql(['a'], gqlDeps(async (url, init) => { bodies.push(init.body); return reply(200, [offlineEntry()]); }));
+  assert.doesNotMatch(bodies[0], /userResultByLogin/);
+});
+
+const helixResult = (username, fields = {}) => ({ platform: 'twitch', username, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', ...fields });
+
+test('9: Helix path: each login it did not list is asked about once; the answer is kept', async () => {
+  const mark = createMissingLoginCheck();
+  const asked = [];
+  const check = async (logins) => { asked.push(logins); return logins.map(u => (u.toLowerCase() === 'zuma' ? helixResult(u, { notFound: true }) : helixResult(u, { title: 'not copied' }))); };
+  const scan = () => mark([helixResult('Zuma'), helixResult('quiet'), helixResult('on', { isLive: true }), helixResult('failed', { error: 'Helix request failed: 500' })], check);
+  const first = await scan();
+  assert.deepEqual(asked, [['Zuma', 'quiet']], 'neither the live one nor the one Helix could not answer');
+  assert.deepEqual(first.map(r => r.notFound), [true, undefined, undefined, undefined]);
+  assert.equal(first[1].title, '', 'only the mark is copied');
+  // From then on only the missing one is looked up, so a lifted ban shows.
+  assert.deepEqual((await scan()).map(r => r.notFound), [true, undefined, undefined, undefined]);
+  assert.deepEqual(asked.slice(1), [['Zuma']]);
+  const back = await mark([helixResult('zuma')], async (logins) => logins.map(u => helixResult(u)));
+  assert.equal(back[0].notFound, undefined);
+  await mark([helixResult('zuma')], async () => { throw new Error('known again: no request'); });
+});
+
+test('9: Helix path: a failed look-up marks nothing, is not repeated, and does not clear a known answer', async () => {
+  const mark = createMissingLoginCheck();
+  const failing = async (logins) => logins.map(u => helixResult(u, { error: 'timed out after 15s' }));
+  let results = await mark([helixResult('a')], failing);
+  assert.deepEqual(results, [helixResult('a')], 'still a clean offline');
+  await mark([helixResult('a')], async () => { throw new Error('no second request'); });
+
+  await mark([helixResult('gone')], async (logins) => logins.map(u => helixResult(u, { notFound: true })));
+  results = await mark([helixResult('gone')], failing);
+  assert.equal(results[0].notFound, true);
+  // Live in Helix: found again, whatever was said before.
+  assert.equal((await mark([helixResult('gone', { isLive: true })], failing))[0].notFound, undefined);
+  assert.equal((await mark([helixResult('gone')], failing))[0].notFound, undefined);
+});
+
+test('9: a missing login is logged once, and again only after it was found in between', () => {
+  const known = new Set();
+  const logs = [];
+  const scan = (...results) => logMissingLogins(results, known, t => logs.push(t));
+  scan(helixResult('Zuma', { notFound: true }), helixResult('quiet'));
+  scan(helixResult('Zuma', { notFound: true }));
+  scan(helixResult('zuma', { error: 'timed out after 15s' }));
+  scan(helixResult('zuma', { skipped: true }));
+  scan(helixResult('zuma', { notFound: true }));
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /^\[Twitch\] There is no channel named Zuma\. It was renamed, banned or misspelled/);
+  scan(helixResult('zuma', { isLive: true }));
+  scan(helixResult('zuma', { notFound: true }));
+  assert.equal(logs.length, 2);
+  scan({ ...helixResult('kicker', { notFound: true }), platform: 'kick' });
+  assert.equal(logs.length, 2);
 });

@@ -10,6 +10,7 @@ import {
   removeStreamTab,
   closeAllStreamTabs,
   reloadAllStreamContainers,
+  refreshStreamTab,
   setupGlobalGhostButton,
   setCellPoppedOut,
   refreshGridCellMeta,
@@ -274,6 +275,7 @@ function setupBackendListeners() {
 
   window.api.onOpenStreamTab(({ platform, username }) => createStreamTab(platform, username, { sync: !restoringStreams }));
   window.api.onCloseStreamTab(({ platform, username }) => removeStreamTab(platform, username, { sync: !restoringStreams }));
+  window.api.onRefreshStreamTab(({ platform, username }) => refreshStreamTab(platform, username));
   window.api.onCloseAllStreamTabs(() => closeAllStreamTabs({ sync: !restoringStreams }));
   // Sent whenever the loaded extensions changed, including a folder that was
   // unreachable at startup loading late: its "Unavailable" badge goes too.

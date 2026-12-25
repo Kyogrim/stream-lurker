@@ -905,3 +905,65 @@ test('F49: a dashed username shows its own cell, not a prefix match', async () =
   assert.deepEqual(maximized(), ['grid-cell-kick-some']);
   assert.equal(activeTab(), 'tab-multi-lurk');
 });
+
+// ── 8/20: the channel started a new broadcast ───────────────────────────────
+
+const LIVE = 'https://www.youtube.com/@chan/live';
+const loadsOf = wv => wv.log.filter(e => e[0] === 'loadURL').map(e => e[1]);
+
+test('8: a refresh loads the channel address, never the page the cell is on', () => {
+  reset();
+  // The cell has moved to the finished broadcast's own address.
+  const { cell, wv } = openCell('youtube', '@chan', 'https://www.youtube.com/watch?v=AAAAAAAAAAA');
+  const other = openCell('twitch', 'other');
+  api.calls.length = 0;
+  ml.refreshStreamTab('youtube', '@Chan');
+  assert.deepEqual(loadsOf(wv), [LIVE]);
+  assert.equal(count(wv, 'reload'), 0, 'a reload would bring the finished video back');
+  assert.deepEqual(other.wv.log, []);
+  // The same cell, in the same place, and nothing for main to count.
+  assert.equal(doc.getElementById('grid-cell-youtube-@chan'), cell);
+  assert.deepEqual(api.calls, []);
+  // No cell (closed in the meantime): nothing to do.
+  ml.refreshStreamTab('youtube', '@gone');
+});
+
+test('8: a refreshed cell gets its mute, ghost mode and quality back', async () => {
+  reset();
+  const { cell, wv } = openCell('youtube', '@chan', LIVE);
+  await cell.querySelector('.mute-btn').dispatch('click');
+  assert.equal(wv.muted, false);
+  ml.refreshStreamTab('youtube', '@chan');
+  wv.muted = true; // the new page
+  await wv.dispatch('dom-ready');
+  assert.equal(wv.muted, false, 'unmuted by the user, so unmuted again');
+  assert.ok(wv.log.some(e => e[0] === 'exec' && e[1].includes('__autoQualityDisabled')));
+});
+
+test('8: a refresh takes over from a pending recovery reload, and is watched like one', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('youtube', '@chan', LIVE);
+  await wv.dispatch('render-process-gone', { details: { reason: 'crashed' } });
+  ml.refreshStreamTab('youtube', '@chan');
+  t.mock.timers.tick(5000);
+  assert.deepEqual([loadsOf(wv), count(wv, 'reload')], [[LIVE], 0], 'the reload that was due did not interrupt it');
+  // It never finishes: recovery picks the dead cell up again.
+  t.mock.timers.tick(55 * 1000);
+  t.mock.timers.tick(5000);
+  assert.equal(count(wv, 'reload'), 1);
+  await wv.dispatch('did-start-loading');
+  await wv.dispatch('did-finish-load');
+  assert.equal(cell.dataset.crashed, undefined);
+});
+
+test('10: the chat button of a Kick cell uses the address the scan found', async () => {
+  reset();
+  state.currentStatuses = [{ platform: 'kick', username: 'Foo_Bar', isLive: true, resolvedUrl: 'https://kick.com/foo-bar' }];
+  const { cell } = openCell('kick', 'Foo_Bar', 'https://kick.com/foo-bar');
+  assert.equal(cell.querySelector('webview').getAttribute('src'), 'https://kick.com/foo-bar');
+  await cell.querySelector('.chat-popout-btn').dispatch('click');
+  const plain = openCell('kick', 'plain').cell;
+  await plain.querySelector('.chat-popout-btn').dispatch('click');
+  assert.deepEqual(callsOf('openExternal'), [['openExternal', 'https://kick.com/foo-bar'], ['openExternal', 'https://kick.com/plain']]);
+});

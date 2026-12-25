@@ -79,6 +79,10 @@ contextBridge.exposeInMainWorld('api', {
   onCloseStreamTab: (callback) => {
     safeOn('close-stream-tab', (event, data) => callback(data));
   },
+  // The channel started a new broadcast: load it in the open cell.
+  onRefreshStreamTab: (callback) => {
+    safeOn('refresh-stream-tab', (event, data) => callback(data));
+  },
   onCloseAllStreamTabs: (callback) => {
     safeOn('close-all-stream-tabs', (event) => callback());
   },

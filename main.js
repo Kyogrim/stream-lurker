@@ -17,12 +17,13 @@ const {
 const { sanitizeConfig, droppedStreamerLines, scanIntervalMs, streamerPlatform, streamerName } = require('./main/config-sanitize');
 const { SCAN_REQUEST_TIMEOUT_MS, fetchTextWithDeadline, parseJsonBody } = require('./main/scan-fetch');
 const {
-  checkTwitchGql, checkTwitchHelix, mergeFallbackResults, twitchCredentialKey, createTwitchTokenCache,
+  checkTwitchGql, checkTwitchHelix, mergeFallbackResults, createMissingLoginCheck, logMissingLogins,
+  twitchCredentialKey, createTwitchTokenCache,
 } = require('./main/twitch-scan');
-const { parseYoutubeLivePage } = require('./main/youtube-live');
-const { startFields } = require('./main/live-since');
+const { createKickSlugs, checkKickChannel } = require('./main/kick-scan');
+const { youtubePageRequest, parseYoutubeLivePage } = require('./main/youtube-live');
 const { createStreamLiveness } = require('./main/stream-liveness');
-const { applyScanResults } = require('./main/scan-planner');
+const { applyScanResults, streamerMode, scanTargets, listedResults } = require('./main/scan-planner');
 const { createSingleFlight } = require('./main/scan-runner');
 const { createFatalReporter, createLoadGuard, formatConsoleMessage } = require('./main/app-log');
 const { loadConfigFromDisk, readConfigFileResult, saveConfigFile, writeFileDurably, replaceFileDurably } = require('./main/config-store');
@@ -200,6 +201,15 @@ const notifiedSessions = new Map(); // key -> last seen timestamp; alert dedupe,
 // Per open stream: when a scan last confirmed it live. Gates auto-close and
 // watch-time credit (see stream-liveness.js).
 const streamLiveness = createStreamLiveness();
+// Per YouTube channel: the video ids its open cell has been on, so a new
+// broadcast is loaded into it once (see scan-planner.js).
+const cellSessions = new Map();
+// Kick channels whose URL name is not the name they are monitored under.
+const kickSlugs = createKickSlugs();
+// Twitch logins without a channel: the Helix path's memory of them, and which
+// ones the activity log already named (see twitch-scan.js).
+const markMissingLogins = createMissingLoginCheck();
+const loggedMissingLogins = new Set();
 // The last scan's statuses, for a dashboard that (re)loads between scans.
 let lastScanResults = [];
 
@@ -1205,17 +1215,11 @@ function sendStreamStatusToUI() {
   }
 }
 
-// Per-streamer alert/open behaviour. Entries saved before this feature existed
-// have no `mode`, so treat a missing value as 'auto' — those users keep exactly
-// the behaviour they had.
+// Per-streamer alert/open behaviour, read from the list as it is now: a scan
+// takes seconds, and a channel removed meanwhile is 'ignore' (see
+// scan-planner.js).
 function getStreamerMode(platform, username) {
-  const p = (platform || '').toLowerCase();
-  const u = (username || '').toLowerCase();
-  const entry = config.streamers.find(
-    s => streamerPlatform(s) === p && streamerName(s).toLowerCase() === u
-  );
-  const mode = entry && entry.mode;
-  return mode === 'notify' || mode === 'ignore' ? mode : 'auto';
+  return streamerMode(config.streamers, platform, username);
 }
 
 // Desktop alert for a streamer going live. Clicking it brings the dashboard
@@ -1362,7 +1366,7 @@ function streamWatchUrl(platform, username) {
   const u = username.toLowerCase();
   switch (platform.toLowerCase()) {
     case 'twitch': return `https://www.twitch.tv/${u}`;
-    case 'kick': return `https://kick.com/${u}`;
+    case 'kick': return `https://kick.com/${kickSlugs.slugFor(u)}`;
     case 'youtube': return `https://www.youtube.com/${u.startsWith('@') ? u : '@' + u}/live`;
     case 'rumble': return `https://rumble.com/c/${u}`;
     default: return '';
@@ -1426,64 +1430,14 @@ async function checkTwitchStreamersGQL(streamersToCheck) {
   });
 }
 
-// Check a single Kick streamer
+// Check a single Kick streamer (see kick-scan.js)
 async function checkKickStreamer(username) {
-  try {
-    const url = `https://kick.com/api/v1/channels/${String(username).toLowerCase()}`;
-    const response = await fetchTextWithDeadline(net.fetch, url, {
-      headers: {
-        'User-Agent': normalizedUserAgent,
-        'Accept': 'application/json',
-        'Accept-Language': 'en-US,en;q=0.9'
-      }
-    });
-
-    if (!response.ok) {
-      // 403 or 404
-      if (response.status === 403) {
-        addLog(`Kick check for ${username} blocked by Cloudflare (403).`);
-      } else {
-        addLog(`Kick API for ${username} returned status: ${response.status}`);
-      }
-      return {
-        platform: 'kick', username, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', error: `Status ${response.status}`
-      };
-    }
-
-    const data = parseJsonBody(response.text, 'Kick');
-    if (!data || typeof data !== 'object') throw new Error('Kick returned an unexpected response');
-
-    if (data.livestream) {
-      const ls = data.livestream;
-      return {
-        platform: 'kick',
-        username: username,
-        isLive: true,
-        title: ls.session_title || 'Live Stream',
-        viewerCount: ls.viewer_count || 0,
-        category: ls.categories && ls.categories[0] ? ls.categories[0].name : 'Gaming',
-        // Never the scan time: go-live dedupe is keyed on this. Kick sends
-        // "2026-10-19 09:00:17", UTC with no zone, which the dashboard read
-        // as local time (see live-since.js).
-        ...startFields(ls.created_at)
-      };
-    } else {
-      return {
-        platform: 'kick',
-        username: username,
-        isLive: false,
-        title: '',
-        viewerCount: 0,
-        category: '',
-        liveSince: ''
-      };
-    }
-  } catch (err) {
-    addLog(`Kick check failed for ${username}: ${err.message}`);
-    return {
-      platform: 'kick', username, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', error: err.message
-    };
-  }
+  return checkKickChannel(username, {
+    request: (url, init) => fetchTextWithDeadline(net.fetch, url, init),
+    log: addLog,
+    userAgent: normalizedUserAgent,
+    slugs: kickSlugs,
+  });
 }
 
 // Check a single YouTube streamer (Keyless Canonical Redirect Fallback)
@@ -1494,12 +1448,7 @@ async function checkYoutubeStreamer(username) {
     const url = `https://www.youtube.com/${cleanUsername}/live`;
     // Twice the usual deadline: the page is over 1 MB, fetched three at a time
     // while the open cells are streaming video over the same link.
-    const response = await fetchTextWithDeadline(net.fetch, url, {
-      headers: {
-        'User-Agent': normalizedUserAgent,
-        'Accept-Language': 'en-US,en;q=0.9'
-      }
-    }, 2 * SCAN_REQUEST_TIMEOUT_MS);
+    const response = await fetchTextWithDeadline(net.fetch, url, youtubePageRequest(normalizedUserAgent), 2 * SCAN_REQUEST_TIMEOUT_MS);
 
     if (!response.ok) {
       return {
@@ -1510,6 +1459,9 @@ async function checkYoutubeStreamer(username) {
     // Live detection, title, viewers, and a session id (the video id) that
     // stays the same for the whole broadcast: see youtube-live.js.
     const page = parseYoutubeLivePage(response.text);
+    // A page that is not about the channel (Google's consent page) is a failed
+    // check, logged and shown as one, never "offline".
+    if (page.error) throw new Error(page.error);
     if (page.isLive) {
       return {
         platform: 'youtube',
@@ -1632,10 +1584,9 @@ function monitoredUsernames(platform) {
 async function doScan() {
   addLog('Starting stream status scan...');
 
-  const twitchStreamers = monitoredUsernames('twitch');
-  const kickStreamers = monitoredUsernames('kick');
-  const youtubeStreamers = monitoredUsernames('youtube');
-  const rumbleStreamers = monitoredUsernames('rumble');
+  // The monitored channels, plus any open one that left the list.
+  const [twitchStreamers, kickStreamers, youtubeStreamers, rumbleStreamers] = ['twitch', 'kick', 'youtube', 'rumble']
+    .map(p => scanTargets(monitoredUsernames(p), activeWindows, p));
 
   let results = [];
 
@@ -1647,7 +1598,7 @@ async function doScan() {
         const twitchResults = await checkTwitchStreamersGQL(twitchStreamers);
         results = results.concat(twitchResults);
       } else {
-        let twitchResults = await checkTwitchStreamers(twitchStreamers);
+        let twitchResults = await markMissingLogins(await checkTwitchStreamers(twitchStreamers), checkTwitchStreamersGQL);
         // Only the logins Helix could not answer go to GQL, so one failed
         // chunk does not resend (or blind) the whole list.
         const failedLogins = twitchResults.filter(r => r.error).map(r => r.username);
@@ -1660,7 +1611,7 @@ async function doScan() {
     } else {
       addLog('[Twitch] Platform disabled in settings. Skipping scan.');
       results = results.concat(twitchStreamers.map(u => ({
-        platform: 'twitch', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: ''
+        platform: 'twitch', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true
       })));
     }
   }
@@ -1673,7 +1624,7 @@ async function doScan() {
     } else {
       addLog('[Kick] Platform disabled in settings. Skipping scan.');
       results = results.concat(kickStreamers.map(u => ({
-        platform: 'kick', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: ''
+        platform: 'kick', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true
       })));
     }
   }
@@ -1686,7 +1637,7 @@ async function doScan() {
     } else {
       addLog('[YouTube] Platform disabled in settings. Skipping scan.');
       results = results.concat(youtubeStreamers.map(u => ({
-        platform: 'youtube', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: ''
+        platform: 'youtube', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true
       })));
     }
   }
@@ -1699,20 +1650,24 @@ async function doScan() {
     } else {
       addLog('[Rumble] Platform disabled in settings. Skipping scan.');
       results = results.concat(rumbleStreamers.map(u => ({
-        platform: 'rumble', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: ''
+        platform: 'rumble', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true
       })));
     }
   }
 
-  addLog(`Scan complete. Found ${results.filter(r => r.isLive).length} live streamers.`);
+  // The dashboard gets the channels that are on the list now, after the scan:
+  // one removed while it ran must not come back as a card.
+  const listed = listedResults(results, config.streamers);
+  addLog(`Scan complete. Found ${listed.filter(r => r.isLive).length} live streamers.`);
+  logMissingLogins(listed, loggedMissingLogins, addLog);
 
   // Kept for get-statuses: a dashboard that reloads between scans would
   // otherwise show every card as 'Checking...' until the next one.
-  lastScanResults = results;
+  lastScanResults = listed;
 
   // Send status update to UI
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('status-update', results);
+    mainWindow.webContents.send('status-update', listed);
   }
 
   // Auto-close, go-live alerts, auto-open and tab-limit preemption: see
@@ -1728,6 +1683,7 @@ async function doScan() {
     openedSessions,
     notifiedSessions,
     liveness: streamLiveness,
+    cellSessions,
     modeOf: getStreamerMode,
     notify: notifyGoLive,
     spawn: spawnStreamContainer,
@@ -1739,6 +1695,17 @@ async function doScan() {
       // offline page, or break the tab limit the preemption just enforced.
       closePopout(platform, username);
       sendStreamStatusToUI();
+    },
+    refresh: (platform, username) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('refresh-stream-tab', { platform, username });
+      }
+      // A pop-out is a page of its own, on the same finished broadcast.
+      const popout = popoutWindows.get(`${platform.toLowerCase()}:${username.toLowerCase()}`);
+      if (popout && !popout.isDestroyed()) {
+        popout.loadURL(streamWatchUrl(platform, username))
+          .catch(err => addLog(`[Pop-out] Loading the new broadcast of ${username} failed: ${err.message}`));
+      }
     },
     log: addLog,
   });

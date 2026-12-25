@@ -39,10 +39,11 @@ function isContainerOpenFor(stream) {
 // An offline card with nothing to act on or report is just its name and
 // badge: dozens of full-size "Stream is currently offline." cards, each with
 // a dead button, pushed the live ones and most of the list off screen. One
-// keeps its full card while its container is open (the button closes it) or
-// its check failed (the error says why).
+// keeps its full card while its container is open (the button closes it),
+// its check failed (the error says why) or there is no such channel: a
+// renamed or banned one would otherwise read as offline for good.
 export function isCompactCard(stream, isContainerOpen = isContainerOpenFor(stream)) {
-  return !stream.isLive && !isContainerOpen && !stream.error;
+  return !stream.isLive && !isContainerOpen && !stream.error && !stream.notFound;
 }
 
 // Before the first scan, compact too, so the grid does not jump from tall
@@ -71,12 +72,19 @@ function createStreamerCard(stream) {
 
   // One line: the viewer count and separator keep their size and only the
   // category gives way (style.css .detail-category), so a long game name no
-  // longer wraps and drops this card's button below its neighbours'.
+  // longer wraps and drops this card's button below its neighbours'. YouTube's
+  // 0 means its page gave no count (main/youtube-live.js), so none is shown.
+  const hasViewerCount = stream.viewerCount > 0 || platformLower !== 'youtube';
   const detailsHTML = isLive
-    ? `<div class="detail-item detail-viewers"><span class="viewers-dot"></span>${formatViewerCount(stream.viewerCount)} Lurkers</div>
-       <div class="detail-item detail-sep">|</div>
+    ? `${hasViewerCount ? `<div class="detail-item detail-viewers"><span class="viewers-dot"></span>${formatViewerCount(stream.viewerCount)} Lurkers</div>
+       <div class="detail-item detail-sep">|</div>` : ''}
        <div class="detail-item detail-category">${escapeHtml(stream.category)}</div>`
-    : `<div class="detail-item detail-category">${stream.error ? `Error: ${escapeHtml(stream.error)}` : 'Offline'}</div>`;
+    : `<div class="detail-item detail-category">${stream.error ? `Error: ${escapeHtml(stream.error)}` : stream.notFound ? 'Channel not found' : 'Offline'}</div>`;
+
+  // The two-line title, not the one-line details, which would cut it short.
+  const offlineText = stream.notFound
+    ? 'No Twitch channel with this name. It was renamed, banned or misspelled.'
+    : 'Stream is currently offline.';
 
   const actionButtonText = isContainerOpen ? 'Close Container' : 'Open Container';
   const actionButtonClass = isContainerOpen
@@ -87,7 +95,7 @@ function createStreamerCard(stream) {
   card.innerHTML = `
     ${cardHeader(platformLower, stream.username, badge)}
     <div class="card-body">
-      <p class="stream-title">${isLive ? escapeHtml(stream.title) : 'Stream is currently offline.'}</p>
+      <p class="stream-title">${isLive ? escapeHtml(stream.title) : offlineText}</p>
       <div class="stream-details">${detailsHTML}</div>
     </div>
     <div class="card-actions">

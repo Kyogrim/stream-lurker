@@ -70,6 +70,36 @@ function buildPriorityMap(streamers) {
   return map;
 }
 
+// Whether to alert for and open a stream. An entry saved before modes existed
+// has none and reads as 'auto', so those users keep exactly the behaviour they
+// had. A channel that is not on the list (removed while its cell is open, or
+// while this scan was running) is 'ignore': nothing may announce or open it.
+function streamerMode(streamers, platform, username) {
+  const key = streamKey(platform, username);
+  const entry = (Array.isArray(streamers) ? streamers : [])
+    .find(s => streamKey(streamerPlatform(s), streamerName(s)) === key);
+  if (!entry) return 'ignore';
+  return entry.mode === 'notify' || entry.mode === 'ignore' ? entry.mode : 'auto';
+}
+
+// The names a scan checks on one platform: the monitored ones, then every
+// open stream that is no longer (or never was) on the list. Nothing else ends
+// such a cell: unchecked, it stayed open after its stream did, and every
+// minute of it was credited as watched.
+function scanTargets(monitored, activeWindows, platform) {
+  const known = new Set(monitored.map(u => streamKey(platform, u)));
+  const unlisted = activeKeysOn(activeWindows, platform).filter(k => !known.has(k));
+  return [...monitored, ...unlisted.map(k => k.slice(platform.length + 1))];
+}
+
+// The results the dashboard may show: those still on the list now. The rest
+// are open cells that left it and channels removed while the scan ran; they
+// go to applyScanResults only, which closes a cell once its stream ends.
+function listedResults(results, streamers) {
+  const listed = buildPriorityMap(streamers);
+  return results.filter(r => listed.has(streamKey(r.platform, r.username)));
+}
+
 // The open stream to close so a higher-priority one can take its slot: the
 // lowest-priority open stream on that platform, if it ranks strictly below
 // the incoming one. Ties keep the earliest-opened. null when nothing ranks
@@ -99,8 +129,15 @@ function activeKeysOn(activeWindows, platform) {
 //   notify(stream), spawn(platform, username) (adds to activeWindows),
 //   closeTab(platform, username) (tells the dashboard; called after the key
 //   has left activeWindows, so what it reports is already current), log(text).
+//   For YouTube cells, both together or neither: cellSessions (Map, key -> Set
+//   of the video ids the channel's open cell has been on, or the one a cell
+//   opened now would load) and refresh(platform, username) (loads the
+//   channel's /live address again in the open cell).
 function applyScanResults(results, ctx) {
-  const { now, config, activeWindows, openedSessions, notifiedSessions, liveness, modeOf, notify, spawn, closeTab, log } = ctx;
+  const {
+    now, config, activeWindows, openedSessions, notifiedSessions, liveness, cellSessions = new Map(),
+    modeOf, notify, spawn, closeTab, refresh = () => {}, log,
+  } = ctx;
 
   // Once per scan, not once per live stream.
   evictStale(openedSessions, now);
@@ -164,6 +201,34 @@ function applyScanResults(results, ctx) {
     // closed for the rest of the broadcast: its session key still reads as
     // already opened.
     clearSessionsFor(openedSessions, key);
+  }
+
+  // A YouTube cell's page belongs to one video, so when the channel starts a
+  // new broadcast it stays on the finished one, credited as watched, unless
+  // two scans in a row saw the gap and closed it. (A Twitch or Kick page is
+  // the channel's and moves on by itself.) Each video id moves a cell at most
+  // once: a channel with two streams running whose /live address alternates
+  // between them must not reload it on every scan. Whatever the mode, and
+  // auto-open or not: this is about a cell that is already open.
+  for (const key of cellSessions.keys()) {
+    if (!scanned.has(key) && !activeWindows.has(key)) cellSessions.delete(key);
+  }
+  for (const stream of ordered) {
+    if (stream.error || String(stream.platform).toLowerCase() !== 'youtube') continue;
+    const key = streamKey(stream.platform, stream.username);
+    const onAir = stream.isLive && stream.sessionId;
+    const seen = cellSessions.get(key);
+    if (!activeWindows.has(key)) {
+      // What a cell opened before the next scan will load, by hand or below.
+      if (onAir) cellSessions.set(key, new Set([stream.sessionId]));
+      else cellSessions.delete(key);
+    } else if (onAir && !seen) {
+      cellSessions.set(key, new Set([stream.sessionId]));
+    } else if (onAir && !seen.has(stream.sessionId)) {
+      seen.add(stream.sessionId);
+      log(`[Lurk] ${stream.username} on ${stream.platform.toUpperCase()} started a new broadcast. Loading it in the open container.`);
+      refresh(stream.platform, stream.username);
+    }
   }
 
   // Go-live alerts and auto-open.
@@ -242,6 +307,9 @@ module.exports = {
   clearSessionsFor,
   tabLimitFor,
   buildPriorityMap,
+  streamerMode,
+  scanTargets,
+  listedResults,
   choosePreemption,
   applyScanResults,
 };
