@@ -18,7 +18,8 @@
   
   --text-primary: hsl(0, 0%, 98%);
   --text-secondary: hsl(240, 5%, 64.9%);
-  --text-muted: hsl(240, 5%, 44.9%);
+  /* 4.5:1 or more on the panels it is read on (test/renderer-a11y.test.js). */
+  --text-muted: hsl(240, 5%, 56%);
   --border-focus: hsl(240, 5%, 34.9%);
   
   --danger-color: hsl(0, 84.2%, 60.2%);
@@ -111,12 +112,22 @@ body {
   -webkit-text-fill-color: transparent;
 }
 
+/* The menu scrolls when the window is too short for it and the open streams
+   (.sidebar-section), which keep their height: with only the streams giving
+   way, a short window showed none of them. */
 .nav-menu {
   display: flex;
   flex-direction: column;
   gap: 8px;
   flex-grow: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
+
+.nav-menu .nav-btn { flex-shrink: 0; }
+
+/* Both sidebar lists clip what reaches past them, the focus ring included. */
+.sidebar .nav-btn:focus-visible { outline-offset: -2px; }
 
 .nav-btn {
   display: flex;
@@ -425,6 +436,13 @@ body {
 .platform-toggle-cell .switch { flex-shrink: 0; }
 .platform-toggle-cell .toggle-label { min-width: 0; flex-wrap: wrap; row-gap: 4px; }
 
+/* Narrower still, half a card has no room for "YouTube" beside its switch. */
+@media (max-width: 1100px) {
+  .platform-toggle-grid { grid-template-columns: 1fr; }
+  .platform-toggle-cell:nth-child(even) { border-left: none; }
+  .platform-toggle-cell:nth-child(n + 2) { border-top: 1px solid var(--panel-border); }
+}
+
 .switch {
   position: relative;
   display: inline-block;
@@ -462,6 +480,26 @@ body {
   border-radius: 50%;
 }
 
+/* The real inputs are 0x0 and transparent, so what stands in for them shows
+   the keyboard focus. */
+.switch input:focus-visible + .slider,
+.platform-option input:focus-visible + .platform-card {
+  outline: 2px solid var(--cyan-color);
+  outline-offset: 2px;
+}
+
+/* These switch their outline off, in index.html even inline. A text field
+   still shows its caret; a list, a time or a tab shows nothing. */
+select:focus-visible,
+input[type="time"]:focus-visible,
+.slider-input:focus-visible,
+.follows-tab-btn:focus-visible {
+  outline: 2px solid var(--cyan-color) !important;
+}
+
+/* Clear of the thumb, which is three times as high as the bar. */
+.slider-input:focus-visible { outline-offset: 7px; }
+
 input:checked + .slider {
   background-color: var(--cyan-color);
   box-shadow: 0 0 10px var(--cyan-glow);
@@ -475,7 +513,7 @@ input:checked + .slider:before {
 /* Dashboard Grid Layout */
 .main-dashboard-grid {
   display: grid;
-  grid-template-columns: 1fr 360px;
+  grid-template-columns: 1fr minmax(0, 360px); /* the console gives way before a card is cut off */
   gap: 24px;
   flex-grow: 1;
   min-height: 0; /* Important for scroll nested containment */
@@ -552,14 +590,12 @@ input:checked + .slider:before {
   transform: translateY(-4px);
 }
 
-.stream-card.offline {
-  opacity: 0.65;
-  border-color: var(--panel-border);
-}
+.stream-card.offline { border-color: var(--panel-border); }
 
-.stream-card.offline:hover {
-  opacity: 0.85;
-}
+/* Only the name-and-badge cards are dimmed. A full offline card is there to be
+   read or clicked: it carries an error or the button that closes its stream. */
+.stream-card.offline.compact { opacity: 0.65; }
+.stream-card.offline.compact:hover { opacity: 0.85; }
 
 /* Neon glow based on platform */
 .stream-card.live-twitch {
@@ -891,12 +927,19 @@ input:checked + .slider:before {
   letter-spacing: 0.05em;
 }
 
+/* The narrowest windows (1080p at 200% scaling), where the console column is
+   about 270 px: the three labels ran past the right edge. */
+@media (max-width: 999px) {
+  .stats-overview { gap: 8px; padding: 12px; }
+  .stat-card { padding: 12px 4px; }
+}
+
 /* Manage Streamers Page Layout */
 /* Fills the tab rather than sitting in a fixed-height block at the top: the
    grid takes the remaining height and the channel list scrolls inside it. */
 .streamer-management-grid {
   display: grid;
-  grid-template-columns: minmax(320px, 400px) 1fr;
+  grid-template-columns: minmax(320px, 400px) minmax(0, 1fr);
   gap: 30px;
   flex: 1 1 auto;
   min-height: 0;
@@ -1118,11 +1161,16 @@ input:checked + .slider:before {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
 }
 
+/* A long name is cut short, not its badge or the buttons after it. */
+.list-item-identity .platform-badge { flex-shrink: 0; }
 .list-item-name {
   font-weight: 600;
   font-size: 0.95rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .delete-btn {
@@ -1493,10 +1541,27 @@ input:checked + .slider:before {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  flex-grow: 0;
+  flex: 0 0 auto;
   margin-bottom: 20px;
-  max-height: 250px;
+  max-height: min(250px, 33vh);
   overflow-y: auto;
+}
+
+/* A tighter sidebar where height is short: at the default window size all
+   eight menu entries still fit beside six open streams, and at 1080p with
+   200% scaling (about 450 px of page) both lists keep a usable height. */
+@media (max-height: 800px) {
+  .logo-area { margin-bottom: 24px; }
+  .sidebar-divider { margin: 12px 0; }
+  .nav-menu { gap: 4px; }
+  .nav-menu .nav-btn { padding: 7px 16px; }
+}
+
+@media (max-height: 600px) {
+  .sidebar { padding: 12px 24px; }
+  .logo-area { margin-bottom: 12px; }
+  .sidebar-section { margin-bottom: 8px; }
+  .sidebar-divider { margin: 8px 0; }
 }
 
 .sidebar-section-title {
@@ -1700,13 +1765,30 @@ input:checked + .slider:before {
   flex-direction: column;
 }
 
+/* updateGridLayout (multi-lurk.js) sets --count to the number of cells shown
+   and data-slot to each one's place among them, from 0. --max-rows is how many
+   rows a layout stacks before it adds a column instead: with more, the cells
+   end up shorter than their own header. The columns here are for a count
+   without a rule of its own below: about as many as there are rows. */
 .multi-lurk-grid {
+  --max-rows: 5;
   display: grid;
+  grid-template-columns: repeat(max(1, round(up, sqrt(var(--count, 1)), 1), round(up, var(--count, 1) / var(--max-rows), 1)), 1fr);
+  grid-auto-rows: 1fr;
   gap: 16px;
   width: 100%;
   height: 100%;
   min-height: 0;
+  /* Tab goes through the cells as they are shown, not as they were opened: by
+     the reading-order updateGridLayout gives each. grid-order went back to the
+     order they were opened in once the big cell of Theater or PiP, placed by
+     its own rule, had been shown. */
+  reading-flow: source-order;
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+@media (max-height: 600px) {
+  .multi-lurk-grid { --max-rows: 3; }
 }
 
 /* Dynamic Grid Layouts based on stream counts */
@@ -1731,7 +1813,7 @@ input:checked + .slider:before {
   grid-template-columns: 1fr 1fr;
   grid-template-rows: 1fr 1fr;
 }
-.multi-lurk-grid[data-streams="3"] > :nth-child(3) {
+.multi-lurk-grid[data-layout="auto"][data-streams="3"] > [data-slot="2"] {
   grid-column: 1 / span 2;
 }
 
@@ -1744,10 +1826,10 @@ input:checked + .slider:before {
   grid-template-columns: 1fr 1fr 1fr;
   grid-template-rows: 1fr 1fr;
 }
-.multi-lurk-grid[data-streams="5"] > :nth-child(4) {
+.multi-lurk-grid[data-layout="auto"][data-streams="5"] > [data-slot="3"] {
   grid-column: 1 / span 1;
 }
-.multi-lurk-grid[data-streams="5"] > :nth-child(5) {
+.multi-lurk-grid[data-layout="auto"][data-streams="5"] > [data-slot="4"] {
   grid-column: 2 / span 2;
 }
 
@@ -1777,7 +1859,10 @@ input:checked + .slider:before {
   display: flex;
   flex-direction: column;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+  /* Never left or top: the big cell of PiP would fly in from where it was
+     parked. */
   transition: var(--transition);
+  transition-property: border-color, box-shadow, opacity;
   position: relative;
 }
 
@@ -1923,6 +2008,19 @@ input:checked + .slider:before {
   .cell-action-btn { padding: 3px; }
 }
 
+/* Narrower than the nine buttons (many streams, a small PiP cell), the last
+   ones, mute and close, were cut off. The others give way first: opened from
+   the sidebar, the stream has them all. */
+@container (max-width: 187px) {
+  .chat-popout-btn, .popout-btn, .quality-toggle-btn, .ghost-mode-btn { display: none; }
+}
+@container (max-width: 103px) {
+  .reload-btn, .move-left-btn, .move-right-btn { display: none; }
+}
+@container (max-width: 40px) {
+  .mute-btn { display: none; }
+}
+
 .cell-action-btn.mute-btn.muted {
   color: var(--danger-color);
   background-color: hsla(0, 84.2%, 60.2%, 0.1);
@@ -1959,17 +2057,24 @@ input:checked + .slider:before {
   background-color: #000;
 }
 
+/* Every page gets the same desktop-sized view, whatever its cell measures, and
+   the ResizeObserver in multi-lurk.js scales it to fit. The size is set here
+   because the observer is too late for a stream that opens while the window is
+   in the tray, or in a cell that is not shown: it first runs when the cell is
+   seen, and by then the page has loaded. At the cell's own width Kick serves
+   its phone layout, whose menu the quality picker cannot use. */
 .stream-cell-webview-container webview {
-  width: 100%;
-  height: 100%;
+  position: absolute;
+  width: 1280px;
+  height: 720px;
+  transform-origin: top left;
   border: none;
 }
 
-/* Player fullscreen stays inside the app window. The grid's ResizeObserver
-   pins each webview to 1280x720 and scales it with an inline transform; those
-   inline styles outrank the browser's fullscreen UA styles, so they have to be
-   cancelled explicitly or the "fullscreen" player would keep rendering at its
-   little scaled-down grid size. */
+/* Player fullscreen stays inside the app window. Each webview is 1280x720 and
+   scaled with an inline transform; both outrank the browser's fullscreen UA
+   styles, so they have to be cancelled explicitly or the "fullscreen" player
+   would keep rendering at its little scaled-down grid size. */
 webview:fullscreen,
 webview:-webkit-full-screen {
   position: fixed !important;
@@ -1986,19 +2091,26 @@ webview:-webkit-full-screen {
   display: flex !important;
 }
 
-.multi-lurk-grid.single-view .stream-grid-cell {
-  display: none !important;
-}
-
 .multi-lurk-grid.single-view .stream-grid-cell.maximized {
-  display: flex !important;
   width: 100% !important;
   height: 100% !important;
   flex-grow: 1 !important;
 }
 
-.stream-grid-cell.excluded-from-grid {
-  display: none !important;
+.multi-lurk-grid.single-view .grid-empty-placeholder {
+  display: none;
+}
+
+/* A cell that is not shown is parked off screen, like an inactive tab, never
+   display: none: a page that opens or reloads in there would load at 0x0 and
+   get the phone layout too (see the webview's size above). It costs what
+   display: none did, because Chromium draws neither. Nothing in it takes the
+   focus or is read out, as in an inert tab. */
+.multi-lurk-grid.single-view .stream-grid-cell:not(.maximized),
+.multi-lurk-grid:not(.single-view) .stream-grid-cell.excluded-from-grid {
+  position: absolute !important;
+  left: -99999px !important;
+  interactivity: inert;
 }
 
 /* Sidebar Grid Toggle Button styling */
@@ -2420,48 +2532,58 @@ webview:-webkit-full-screen {
   box-shadow: 0 0 10px rgba(0, 255, 136, 0.05);
 }
 
-/* Custom Grid Configurations */
+/* Custom Grid Configurations. Each holds any number of streams: past its own
+   slots it adds equal rows (grid-auto-rows), then columns (--max-rows). */
 .multi-lurk-grid[data-layout="grid-2x2"] {
-  grid-template-columns: 1fr 1fr !important;
+  grid-template-columns: repeat(max(2, round(up, var(--count, 4) / var(--max-rows), 1)), 1fr) !important;
   grid-template-rows: 1fr 1fr !important;
 }
 
+/* The big cell spans every row of the first column, so the others can only
+   land beside it. The rows are spelled out because / -1 stops at the last
+   explicit one. */
 .multi-lurk-grid[data-layout="focus-1-3"] {
-  grid-template-columns: 3fr 1fr !important;
-  grid-template-rows: repeat(3, 1fr) !important;
+  --side: max(1, round(up, (var(--count, 4) - 1) / var(--max-rows), 1));
+  grid-template-columns: 3fr repeat(var(--side), 1fr) !important;
+  grid-template-rows: repeat(max(3, round(up, (var(--count, 4) - 1) / var(--side), 1)), 1fr) !important;
 }
 
-.multi-lurk-grid[data-layout="focus-1-3"] > :first-child {
-  grid-row: 1 / span 3 !important;
+.multi-lurk-grid[data-layout="focus-1-3"] > [data-slot="0"] {
+  grid-row: 1 / -1 !important;
   grid-column: 1 !important;
 }
 
-.multi-lurk-grid[data-layout="focus-1-3"] > :not(:first-child) {
-  grid-column: 2 !important;
+/* PiP: the first cell fills the grid, and the rest are grid items over its
+   bottom right corner, side by side, six to a row until that takes more than
+   three rows. Not in single view, which these would shift off its edges, and
+   not with every cell hidden, when the grid holds the placeholder. */
+.multi-lurk-grid[data-layout="pip"]:not(.single-view):not([data-streams="0"]) {
+  position: relative;
+  grid-template-columns: repeat(max(1, min(6, var(--count) - 1), round(up, (var(--count) - 1) / 3, 1)), minmax(0, 280px));
+  grid-template-rows: none;
+  grid-auto-rows: auto;
+  place-content: end;
+  gap: 12px;
+  padding: 20px;
 }
 
-.multi-lurk-grid[data-layout="pip"] {
-  position: relative !important;
-  display: block !important;
+.multi-lurk-grid[data-layout="pip"]:not(.single-view) > [data-slot="0"] {
+  position: absolute;
+  inset: 0;
 }
 
-.multi-lurk-grid[data-layout="pip"] > :first-child {
-  width: 100% !important;
-  height: 100% !important;
+.multi-lurk-grid[data-layout="pip"]:not(.single-view) > [data-slot]:not([data-slot="0"]) {
+  max-height: 160px;
+  z-index: 100;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
+  border-color: #00ff88;
 }
 
-.multi-lurk-grid[data-layout="pip"] > :not(:first-child) {
-  position: absolute !important;
-  bottom: 20px !important;
-  right: 20px !important;
-  width: 280px !important;
-  height: 160px !important;
-  z-index: 100 !important;
-  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6) !important;
-  border-color: #00ff88 !important;
+.multi-lurk-grid[data-layout="pip"]:not(.single-view) > [data-slot]:not([data-slot="0"]) .stream-cell-webview-container {
+  aspect-ratio: 16 / 9;
 }
 
-/* Ghost Mode (Video Decoding Suspension) styles */
+/* Ghost Mode: hides the video, the stream keeps running */
 .ghost-mode-btn {
   transition: all 0.2s ease;
 }
@@ -2492,7 +2614,7 @@ webview:-webkit-full-screen {
 }
 
 .stream-grid-cell[data-ghost-mode="true"] .stream-cell-webview-container::after {
-  content: '👻 GHOST MODE ACTIVE (Video Suspended)';
+  content: '👻 GHOST MODE (picture off, stream still running)';
   position: absolute;
   top: 0;
   left: 0;
@@ -2527,6 +2649,79 @@ webview:-webkit-full-screen {
   font-weight: 500;
   letter-spacing: 1px;
   z-index: 5;
+}
+
+/* A page waiting for an answer (age or content prompt) before it plays. The
+   mark goes in the header and on the sidebar tab, never over the page: that is
+   where the user has to click. */
+.stream-cell-needs-click {
+  display: none;
+  flex: 0 0 auto;
+  margin-right: 5px;
+  padding: 2px 8px;
+  border: 1px solid hsla(38, 92%, 50%, 0.45);
+  border-radius: 10px;
+  background-color: hsla(38, 92%, 50%, 0.12);
+  color: hsl(38, 92%, 60%);
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.stream-grid-cell[data-needs-click="true"] .stream-cell-needs-click {
+  display: inline-block;
+}
+
+/* The badge needs the room; whose prompt it is matters more than the totals. */
+.stream-grid-cell[data-needs-click="true"] .stream-cell-meta {
+  display: none;
+}
+
+/* The frame says it at any size, also where the header has no room for more
+   than the close button. Over the hover, PiP and ghost colours, and not dimmed
+   by Ghost Mode, whose own cover still says it is on. */
+.stream-grid-cell[data-needs-click="true"] {
+  border-color: hsl(38, 92%, 50%) !important;
+  box-shadow: 0 0 0 1px hsl(38, 92%, 50%) !important;
+  opacity: 1;
+}
+
+/* In a narrow cell the buttons that are not about this page make room for the
+   badge and the name. They are back once it is answered, and a stream opened
+   from the sidebar keeps them. */
+@container (max-width: 380px) {
+  .stream-grid-cell[data-needs-click="true"] :is(.chat-popout-btn, .popout-btn, .quality-toggle-btn, .move-left-btn, .move-right-btn) { display: none; }
+}
+@container (max-width: 300px) {
+  .stream-grid-cell[data-needs-click="true"] .platform-badge { display: none; }
+}
+/* Narrower still, the badge is just a mark. The tooltip says the rest, and a
+   screen reader still reads the words. */
+@container (max-width: 215px) {
+  .stream-cell-needs-click { padding: 1px 7px; font-size: 0; }
+  .stream-cell-needs-click::before { content: '!' / ''; font-size: 0.72rem; }
+}
+@container (max-width: 150px) {
+  .stream-grid-cell[data-needs-click="true"] .reload-btn { display: none; }
+}
+@container (max-width: 72px) {
+  .stream-grid-cell[data-needs-click="true"] :is(.mute-btn, .stream-cell-name) { display: none; }
+}
+
+.stream-tab-btn[data-needs-click="true"] .platform-badge {
+  position: relative;
+}
+
+.stream-tab-btn[data-needs-click="true"] .platform-badge::after {
+  content: '';
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: hsl(38, 92%, 55%);
+  box-shadow: 0 0 0 2px var(--bg-sidebar);
 }
 
 /* Specialized styling for reload and move actions in cell headers */
@@ -3700,6 +3895,8 @@ webview:-webkit-full-screen {
 .ob-modal {
   width: 520px;
   max-width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
   padding: 32px;
   background: var(--bg-sidebar);
   border: 1px solid var(--cyan-color);

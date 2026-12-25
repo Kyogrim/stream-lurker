@@ -28,8 +28,8 @@ background, polls the platforms on a schedule, and takes care of it for you.
   window, so watching six channels doesn't cost six browser tabs' worth of RAM.
 - **Support the streamers you follow.** Watch time is counted, and Twitch channel points are
   claimed automatically while you lurk.
-- **Stay in control of your machine.** Per-stream quality caps, a Ghost Mode that suspends
-  video decoding, and priority rules that decide who gets watched when limits are hit.
+- **Stay in control of your machine.** Per-stream quality caps, a Ghost Mode that stops
+  drawing a stream to save CPU, and priority rules that decide who gets watched when limits are hit.
 
 > **Beta.** Stream Lurker is stable in day-to-day use but still evolving —
 > expect the occasional rough edge, and please open an issue if you hit one.
@@ -41,8 +41,8 @@ background, polls the platforms on a schedule, and takes care of it for you.
 Every live channel in one window, each with its own chat, mute, quality, reload and
 Picture-in-Picture controls, and a header line showing your all-time watch time for that
 streamer alongside their current viewers and uptime. Streams run muted at low quality by
-default; the built-in Ghost Mode suspends decoding entirely for the ones you only want
-*credited*, not watched.
+default; the built-in Ghost Mode stops drawing the picture for the ones you only want
+*credited*, not watched, which saves CPU. The stream itself keeps running and downloading.
 
 ![Multi-Lurk Grid with four simultaneous streams](docs/screenshots/multi-lurk-grid.png)
 
@@ -66,7 +66,8 @@ Not every channel deserves the same treatment. Each one can be set to:
 
 ### Lurk Calendar
 
-Weekly schedules pulled straight from the platforms, plus your own manual lurk plans.
+Twitch schedules for the week and each YouTube channel's next scheduled stream, plus your own
+manual lurk plans (Kick has no schedule to sync).
 
 ![Lurk Calendar weekly schedule](docs/screenshots/calendar.png)
 
@@ -75,7 +76,7 @@ Weekly schedules pulled straight from the platforms, plus your own manual lurk p
 | | |
 |---|---|
 | **Live-now glance** | A top-bar pill showing who's live right now, one click to open any of them. |
-| **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy auto-suspends so nothing is decoded twice. |
+| **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy goes into Ghost Mode meanwhile, so it is not drawn twice. If the stream drops out, the window brings it back by itself. |
 | **1-click login** | A companion browser extension imports your existing sessions — no copy-pasting cookies. |
 | **Browser extensions** | Load unpacked Chromium extensions (7TV, …) into the stream containers. Ad blockers load but cannot block ads here: the app's own request handling on the stream session takes precedence. |
 | **Clips** | Browse trending clips from the Twitch streamers you monitor. |
@@ -109,10 +110,8 @@ source build can run a newer Electron than your installed copy, and the newer on
 login (cookie) database in a way the older one cannot read. The older version then deletes it
 on its next start, which signs you out everywhere. Use the recipe below instead. Once you have
 quit the app, it copies the profile folder, switches off `launchOnStartup` in the copy's
-`config.json`, and points the build at the copy. The copy keeps your **Launch on Windows
-Startup** setting, and a source build that sees it on registers `node_modules`' `electron.exe`
-as your Windows sign-in entry. That entry can replace the installed app's own, so every sign-in
-opens a bare Electron window instead of Stream Lurker until you start the installed app again.
+`config.json`, and points the build at the copy. (An `npm start` build never touches the Windows
+sign-in entry. A packaged test build does, so the copy has **Launch on Windows Startup** off.)
 On a PC that has never run Stream Lurker, a bare `npm start` is fine.
 
 The recipe is for **Git Bash** (it comes with Git for Windows) and does not work in PowerShell
@@ -157,7 +156,8 @@ First launch walks you through it, and you can reopen the guide any time from
 2. **Add streamers** under **Manage Streamers**. Their order is the watch priority, used when
    per-platform stream limits are reached, and the button beside each one sets how it alerts you.
 3. **Turn on Auto-Open** on the dashboard and leave it running. Set your default quality,
-   per-platform limits and startup behaviour under **System Settings**.
+   per-platform limits and startup behaviour under **System Settings**. A new default quality also
+   reaches streams that are already open, except those whose auto quality you switched off.
 
 ## Notes
 
@@ -166,10 +166,14 @@ First launch walks you through it, and you can reopen the guide any time from
   of this repository.
 - Your config — including all watch history — is written atomically and kept alongside a
   rolling backup, so an unexpected shutdown can't leave it corrupt.
+  When a save fails (another program is holding the file, or the disk is full), the app keeps
+  trying, and it asks before it quits with changes that are not saved.
 - The connector extension reads a platform's cookies in your browser when you click
   **Connect** for it. After that it re-reads and re-sends them by itself about every 30
   minutes, for the platforms you connected and only while its pairing code is filled in,
-  because Google keeps rotating its sign-in tokens and a one-time copy goes stale.
+  because Google keeps rotating its sign-in tokens and a one-time copy goes stale. You can close
+  the popup while a Connect is running: the extension asks Stream Lurker about a minute later
+  whether it worked, and shows the result the next time you open it.
   - **What it sends.** Twitch: `twitch.tv` cookies. Kick: `kick.com` cookies. YouTube:
     `youtube.com` cookies, plus the ones set for `google.com` and `accounts.google.com`
     themselves. Those Google cookies are your Google account sign-in, not just YouTube's.
@@ -180,13 +184,28 @@ First launch walks you through it, and you can reopen the guide any time from
     challenge and checks the answer before it sends anything. The app refuses imports with the
     wrong code (after five wrong codes in a row it refuses every import for a minute) and
     refuses requests that come from web pages.
-  - **Signing out.** Sign a platform out in Stream Lurker, or connect it from inside the app
-    instead, and the app turns down the extension's automatic re-sync for it; the extension
-    then stops syncing that platform and its popup says so. Clicking **Connect** for it in the
-    extension turns syncing back on.
+  - **Signing out.** Sign a platform out in Stream Lurker, or sign in to it with another
+    session from inside the app, and the app turns down the extension's automatic re-sync for
+    it; the extension then stops syncing that platform and its popup says so. Clicking
+    **Connect** for it in the extension turns syncing back on.
   - **Stopping it.** Click **Stop** next to a platform in the popup's Auto-sync list, clear
     the pairing code to pause all syncing, or remove the extension. **New code** in Platform
     Logins makes the app reject the code the extension has saved.
+- **When a session ends.** Stream Lurker asks Twitch and YouTube whether your sessions still work,
+  shortly after launch and every 45 minutes. After two clear "signed out" answers it shows the
+  platform as disconnected and notifies you once. Kick's own page drops a session that has ended, so
+  the app notices that one while a Kick stream is open, or when it asks Kick during the extension's
+  re-sync (the first one after a start, then every 12 hours). If your browser is signed in, the next
+  automatic re-sync connects the platform again. If a sign-in is already gone when the app starts, it
+  tells you then, at most once a week per platform.
+- **When Connect is refused.** If YouTube or Kick does not accept the session from your browser,
+  Connect says so and puts your previous session back. "Not confirmed yet" means the cookies were
+  saved but the app could not see the platform accept them. Only one Connect per platform is checked at
+  a time; a second click asks you to wait. If you sign out while one is being checked, you stay signed
+  out.
+- **When a player dies.** A stream whose player stops is loaded again by itself, and its watch time
+  pauses until it plays. A stream waiting on an age or content prompt gets an amber frame and
+  "Needs a click" (a "!" in a small cell); the app never answers it for you.
 - Rumble support is scaffolded but disabled — it's not usable yet.
 - Not affiliated with Twitch, Kick, YouTube, or Rumble. Use it in line with each platform's
   terms of service.

@@ -47,11 +47,11 @@ const IMPORT_KEYS = [
 ];
 
 // Left out of an exported backup. The pairing code is what lets a local
-// process write cookies into the app; the other two are markers about this
+// process write cookies into the app; the others are markers about this
 // machine's cookie jar. twitchClientSecret stays in on purpose: it is the
 // user's own Twitch developer credential, restoring a setup elsewhere needs
 // it, and the file goes where the user chose to save it.
-const EXPORT_OMIT_KEYS = ['extensionPairingCode', 'youtubeExpiredFingerprint', 'signedOutPlatforms'];
+const EXPORT_OMIT_KEYS = ['extensionPairingCode', 'youtubeExpiredFingerprint', 'signedOutPlatforms', 'launchExpiryToldAt', 'kickFrom014'];
 
 const WATCH_MAPS = ['streamers', 'platforms', 'streamerSessions', 'daily', 'streamerLongestMs', 'streamerLastSeen'];
 const WATCH_TOTALS = ['sessions', 'longestSessionMs'];
@@ -390,6 +390,28 @@ function rendererConfigPatch(incoming, current, { approvedExtensions, dashboardE
   return { patch, refused, approvedUsed, keptExtensions };
 }
 
+// Whether the copy of the config the dashboard holds may be saved. Between a
+// Retry that reads config.json at last and the dashboard's reload, the page on
+// screen still holds the empty defaults the app was running on, and one save
+// from it would replace the monitored list with an empty one: rendererStreamers
+// takes a missing entry as removed. expire() when the file is read, refresh()
+// when a dashboard fetches the config.
+function createDashboardCopyGate() {
+  let stale = false;
+  return {
+    expire() { stale = true; },
+    refresh() { stale = false; },
+    get stale() { return stale; },
+  };
+}
+
+// The platforms a settings change switched on. The last scan holds made-up
+// offline results for a platform that was off, so each needs a fresh one.
+// Rumble is locked off on every load and never counts.
+function platformsTurnedOn(before, after) {
+  return ['twitch', 'kick', 'youtube'].filter(p => before[`${p}Enabled`] === false && after[`${p}Enabled`] !== false);
+}
+
 // A backup file, reduced to the portable keys and merged over `current`.
 // Returns { config, dropped, ignored, refused }:
 //   dropped  streamer entries that could not be used ({ index, entry, reason }),
@@ -488,6 +510,8 @@ module.exports = {
   EXPORT_OMIT_KEYS,
   isPlainObject,
   rendererConfigPatch,
+  createDashboardCopyGate,
+  platformsTurnedOn,
   importedConfig,
   importedStreamer,
   channelNameProblem,

@@ -1,7 +1,9 @@
 // Manage Streamers panel: monitored list per platform, with drag & arrow reorder.
 
-import { PLATFORMS, state, appendLogMessage, getPlatformSVG, platformColorVar, isPlatformEnabled, escapeHtml, monitoredStreamers } from './state.js';
+import { PLATFORMS, state, appendLogMessage, getPlatformSVG, platformColorVar, isPlatformEnabled, escapeHtml, monitoredStreamers, streamKeyOf } from './state.js';
 import { renderStreamsGrid, updateStats } from './dashboard.js';
+import { renderLiveNow } from './live-now.js';
+import { refreshFollowsList } from './follows.js';
 
 function monitoredListEl() { return document.getElementById('monitored-channels-list'); }
 
@@ -143,12 +145,15 @@ function buildRow(streamer, index, listLength) {
     }
   });
 
-  // Cycle auto → notify → ignore. `streamer` is the same object held in
-  // state.currentConfig.streamers, so mutating it and saving persists the change.
+  // Cycle auto → notify → ignore, on the entry state.currentConfig holds now.
+  // `streamer` can be a copy nothing saves any more: installing or removing a
+  // catalog extension refetches the config without redrawing these rows.
   row.querySelector('.mode-btn').addEventListener('click', async (e) => {
     e.stopPropagation();
-    const next = STREAM_MODES[(STREAM_MODES.indexOf(getStreamMode(streamer)) + 1) % STREAM_MODES.length];
-    streamer.mode = next;
+    const entry = monitoredStreamers().find(s => streamKeyOf(s) === streamKeyOf(streamer));
+    if (!entry) return;
+    const next = STREAM_MODES[(STREAM_MODES.indexOf(getStreamMode(entry)) + 1) % STREAM_MODES.length];
+    entry.mode = next;
     await window.api.saveConfig(state.currentConfig);
     renderMonitoredList();
     const wording = next === 'auto'
@@ -166,7 +171,11 @@ function buildRow(streamer, index, listLength) {
       state.currentConfig.streamers = res.streamers;
       renderMonitoredList();
       updateStats();
-      appendLogMessage('[System] Monitored list updated.');
+      renderLiveNow();
+      refreshFollowsList();
+      appendLogMessage(res.saveError
+        ? `[System] Monitored list updated, but not saved to disk yet: ${res.saveError}.`
+        : '[System] Monitored list updated.');
     }
   });
 
@@ -196,7 +205,7 @@ function renderPlatformGroup(platformKey, list) {
   `;
   groupHeader.innerHTML = `
     <span style="color: ${accentColor}; font-weight: 700;">${escapeHtml(platformName.toUpperCase())} CHANNELS</span>
-    <span style="font-size: 0.75rem; opacity: 0.6;">${escapeHtml(list.length)} Monitored</span>
+    <span style="font-size: 0.75rem;">${escapeHtml(list.length)} Monitored</span>
   `;
   host.appendChild(groupHeader);
 
@@ -204,12 +213,20 @@ function renderPlatformGroup(platformKey, list) {
 }
 
 export function renderMonitoredList() {
+  renderRows();
+  // Whatever the list shows, the empty message included: the last channel's
+  // card has to go with it.
+  renderStreamsGrid();
+}
+
+function renderRows() {
   const host = monitoredListEl();
   if (!host) return;
   host.innerHTML = '';
 
   const cfg = state.currentConfig;
-  if (!cfg || monitoredStreamers(cfg).length === 0) {
+  const total = monitoredStreamers(cfg).length;
+  if (!cfg || total === 0) {
     host.innerHTML = `
       <div class="no-extensions-message" style="height: 120px;">
         <p>No channels added to monitor list. Add channels using the form on the left.</p>
@@ -223,5 +240,13 @@ export function renderMonitoredList() {
     if (isPlatformEnabled(p)) renderPlatformGroup(p, groups[p]);
   }
 
-  renderStreamsGrid();
+  // None of the platforms that are on has a channel: say where they went, or
+  // the list looks lost.
+  if (host.childElementCount === 0) {
+    host.innerHTML = `
+      <div class="no-extensions-message" style="height: 120px;">
+        <p>${total === 1 ? 'Your 1 channel is hidden because its platform is' : `Your ${escapeHtml(total)} channels are hidden because their platforms are`} turned off in System Settings.</p>
+      </div>
+    `;
+  }
 }

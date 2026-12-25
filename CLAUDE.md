@@ -417,7 +417,7 @@ conflict, this section wins.**
 
 An Electron desktop app that monitors Twitch / Kick / YouTube channels, auto-opens them when they go
 live, and lurks a whole lineup in one window. Releases are Windows-only NSIS installers; nothing has
-ever been published for Linux (see "Releasing"). Runs on Electron 44.4.5 (Chromium 152); every release
+ever been published for Linux (see "Releasing"). Runs on Electron 44.13.3 (Chromium 152); every release
 up to v0.14.0-beta shipped Electron 30 (Chromium 124), which matters for the cookie database (see
 "The profile").
 
@@ -430,27 +430,144 @@ the background, so a release reaches only the users who click, whenever they cli
 | Path | Role |
 |---|---|
 | `main.js` | Main process, the largest file (over 4k lines; `wc -l main.js` for today's count, and read it in pages): windows, sessions/cookies, IPC handlers, the scan loop, config, tray, updater, releases. The decisions it makes live in `main/` |
-| `main/*.js` | CommonJS modules for main-process logic, one concern each (config store and sanitizing, cookie import and migration, the extension's local receiver, scan planning, dashboard protocol and health, …). None requires `electron` (Electron objects come in as arguments), so each runs under plain Node in `test/main-<name>.test.js` (two predate that prefix: `cookie-migration` and `safe-unzip` are tested in `test/<name>.test.js`) |
+| `main/*.js` | CommonJS modules for main-process logic, one concern each (config store and sanitizing, cookie import and migration, the extension's local receiver, scan planning, session health, whether a minute counts, bringing a dead pop-out back, the save on the way out, dashboard protocol, health and window size, …). None requires `electron` (Electron objects come in as arguments), so each runs under plain Node in `test/main-<name>.test.js` (two predate that prefix: `cookie-migration` and `safe-unzip` are tested in `test/<name>.test.js`). `popout-watch.js` loads four modules from `src/` with `import()` (`playback-watch`, `inject`, `cell-recovery`, `guest-call`), so those must load without a DOM |
 | `preload.js` | `contextBridge` for the dashboard, which runs with `sandbox: true`, so it may only `require('electron')`. Everything the renderer can call lives on `window.api` |
 | `renderer.js` | Entry point (ES module): wires modules together, binds main→renderer events |
-| `src/*.js` | ES modules loaded from `renderer.js`: one per feature (`multi-lurk`, `leaderboard`, `streamers`, `settings`, `live-now`, `onboarding`, …) plus shared ones (`state.js`, `tabs.js`, and `inject.js`, the scripts injected into platform pages). One exception: `src/twitch-preload.js` is a plain-script preload for the sandboxed login window (`open-login-modal` in `main.js`), not an ES module. Sandboxed preloads cannot be ES modules, so never add `import`/`export` to it |
+| `src/*.js` | ES modules loaded from `renderer.js`: one per feature (`multi-lurk`, `leaderboard`, `streamers`, `settings`, `live-now`, `onboarding`, …) plus shared ones (`state.js`, `tabs.js`, `inject.js` for the scripts injected into platform pages, `playback-watch.js` for what the player in each open cell and pop-out is doing and when to load it again, `guest-call.js` for the guards on calls into a webview, `grid-order.js` for the order of the cells). One exception: `src/twitch-preload.js` is a plain-script preload for the sandboxed login window (`open-login-modal` in `main.js`), not an ES module. Sandboxed preloads cannot be ES modules, so never add `import`/`export` to it |
 | `index.html` | One page, served from `app://bundle` (`main/dashboard-protocol.js`), never `file://`; one `<section class="tab-content">` per tab |
 | `style.css` | CSS custom properties, dark/cyan theme |
 | `extension/` | The "Stream Lurker Connector" browser extension (MV3). `connector.js` holds its protocol, shared by `popup.js`, the `background.js` worker and the tests; the app side is `main/cookie-receiver.js` |
-| `test/` | `node:test` gate tests, run by `npm test`: `main-*` (the `main/` modules, plus static guards that read `main.js` as text), `cookie-migration` and `safe-unzip` (two `main/` modules named before the prefix), `renderer-*`, `page-*` (scripts injected into platform pages), `extension-*` |
+| `scripts/` | Checks run by hand. `check-release.mjs` checks a release, before and after publishing, the way the in-app updater reads it (see "Releasing"); its rules are in `release-verdict.mjs`. `check-layout.mjs` (`npm run check:layout`) measures the real page at several window sizes. `check-live.mjs` (`npm run check:live`) plays one live channel per platform in the real app on a new empty profile and says whether each plays, at what height, and with theater on; `check-live.app.js` is the half that runs inside the app |
+| `test/` | `node:test` gate tests, run by `npm test`: `main-*` (the `main/` modules, plus static guards that read `main.js` as text), `cookie-migration` and `safe-unzip` (two `main/` modules named before the prefix), `renderer-*`, `page-*` (scripts injected into platform pages), `extension-*`, `release-*` (the release check, and how releases are published), `check-live` (the parts of the live check that need no app), `docs` (this file, AGENTS.md and README.md), `line-endings` (sources stay LF, and tests that read them normalize). `main-session-lab.js` is a helper, not a test: it runs the real `main.js` in a vm with a fake cookie jar, clock, pages and Twitch, for the multi-day simulations in `main-session-wiring.test.js`, the scan and calendar-sync races in `main-scan-lab.test.js` and the quits in `main-quit-save.test.js`; `SL_LAB_ROOT=<checkout>` points it at other source |
 
 ### Patterns to reuse
 
 - **Adding a tab:** a `data-tab="x"` nav button plus `<section id="tab-x" class="tab-content">`.
-  `switchTab` in `src/tabs.js` is generic — no JS change needed.
+  `switchTab` in `src/tabs.js` is generic — no JS change needed. Inactive tabs are `inert`
+  (`syncInertTabs` in `src/tabs.js`), so nothing on them takes focus.
 - **Adding IPC:** always three places — `ipcMain.handle` in `main.js`, a bridge in `preload.js`, a
   `window.api.*` call in the renderer. Use `ipcMain.handle` only: `main.js` wraps it so every handler
   refuses any caller but the dashboard's top frame on `app://bundle`. `test/main-ipc-surface.test.js`
   fails if the preload calls a channel that has no handler.
 - **Main-process logic:** put the decision in a `main/<name>.js` module with its inputs passed in,
   test it in `test/main-<name>.test.js`, and leave only the wiring in `main.js`. `main.js` cannot load
-  outside Electron, so the `main-*-wiring` tests read it as text to check it still routes through the
-  modules.
+  outside Electron, so most `main-*-wiring` tests read it as text to check it still routes through the
+  modules; `main-session-wiring`, `main-scan-lab` and `main-quit-save` run it in the lab described under
+  `test/`.
+- **Multi-Lurk cells:** the order lives in each cell's CSS `order`, never in the DOM, because taking a
+  `<webview>` out of the document reloads its stream. Read the cells through `orderedCells`
+  (`src/grid-order.js`). `updateGridLayout` numbers the visible cells with `data-slot` and sets
+  `--count`; layout rules in `style.css` go by those, never by `:first-child` or `:nth-child`, which
+  count hidden cells too (`test/renderer-layout.test.js` fails on it). It also sets each cell's
+  `reading-order`, which is what Tab follows. A cell that is not shown (taken out of the grid, or
+  behind a stream watched alone) is parked off screen and `inert`, never `display: none`, and every
+  webview gets its 1280x720 from `style.css`, not from the ResizeObserver, which does not run in the
+  tray: a Kick page that loads at another size gets the phone layout, stays at 720p and has no theater.
+- **Loading a cell again:** `life.loadAgain` in `src/multi-lurk.js`, never `webview.reload()`
+  directly. In the tray a reloaded page stays hidden, and Twitch and Kick never fetch the stream, so
+  the webview has to be re-attached. That choice goes by `document.visibilityState`, so a window
+  started into the tray is hidden with `hide()` (`presentNewWindow` in `main/dashboard-window.js`):
+  one that was only never shown reports itself visible.
+- **The playback watch** looks at every player each 13 s (`PLAYBACK_POLL_MS`), never at the length of
+  an ad: at 15 s a break of 15 s ads read as a frozen player. The dashboard watches the cells, the grid
+  copy of a popped-out stream included; main watches the pop-out windows (`main/popout-watch.js`). A
+  pop-out the user paused or took to another page is never loaded again, not for a new broadcast
+  either, and that goes for a page the user had gone to in the cell before popping it out (`theirs`).
+  Minutes count while either copy plays.
+- **"The user paused it" is never read from the player alone.** On Twitch and Kick a paused player, a
+  starved one and one in the middle of a quality switch look the same (`currentTime` 0, nothing
+  buffered). Only the click tells: `noteUserScript` (`src/inject.js`) notes a pause or a page change
+  that came within 5 s of a real click or key (`navigator.userActivation`), and the probe hands it on
+  as `byHand`, `movedByHand` and `idleMs`. A media key counts too, in the tray as well, but not in
+  the first 5 s out of sight, when Chromium stops pages itself. The pause is over at Play, even when
+  the player never gets to play: without a network (`emptied`, or Twitch's own button saying
+  'playing'), or in the tray, where neither site starts and the watch loads the stream again
+  (`playAsked`). Main puts that script in every cell and pop-out at `dom-ready` through
+  `contents.mainFrame` (`noteUser` in `main/popout-watch.js`), because
+  `webContents.executeJavaScript` and `webview.executeJavaScript` wait until the page has stopped
+  loading: 10 to 13 s after `dom-ready` on Kick and Twitch, which can play after 4 s.
+- **The user is at work in a cell** when its webview is the active element of a window on screen and
+  the page saw a click, key or scroll in the last 10 minutes (`userThere` in `src/multi-lurk.js`).
+  `document.hasFocus()` in the dashboard is false while the focus is in a webview.
+- **Muted players in the tray.** Chromium pauses a video that was never heard once its page is out of
+  sight. `keepMutedPlayingScript` (`src/inject.js`) gives each muted video one inaudible moment of
+  sound as it starts, at volume 0.0001 (0 does not count), and puts its mute and volume back at once.
+- **Default quality:** the page script reads `window.__quality` on every tick, so a new default reaches
+  streams that are already open. Whatever changes `defaultQuality` calls `applyDefaultQuality()`
+  (`src/multi-lurk.js`), which calls only the pages that were given another value. A cell's own switch
+  goes through `autoQualityScript` (`src/inject.js`). While an ad runs, the YouTube script leaves the
+  settings menu shut and picks right after it. Pop-outs have no auto quality.
+- **Scan results:** `error` means the check failed and never closes an open cell. `notFound` (no
+  Twitch channel with that login) and `skipped` (platform switched off) are clean offline results and
+  do. `resolvedUrl` is the page a cell loads (Kick, Rumble); a cell keeps the last one a check without
+  an error gave (`cellStatus` in `src/multi-lurk.js`). A Kick cell or pop-out opened before any check
+  gave one is on an address made from the name, and goes to the real one once a check has it.
+  `sessionId` is the broadcast's own id. A new one on an open YouTube cell or pop-out loads the
+  channel's /live address again, unless the page says it is on that video already
+  (`playingVideoScript`), or the user paused it or went to another page in it: a cell gets the new
+  broadcast once they have left it, a pop-out stays as it is. One it was on before does so only after
+  two scans in a row, and each return without a new broadcast in between takes twice as many, up to
+  eight. A scan
+  covers the monitored list plus every open stream that is not on it, so a removed streamer's cell
+  closes when its stream ends. The dashboard gets both (`scanTargets` and `dashboardResults` in
+  `main/scan-planner.js`), so whatever lists or counts channels goes through `visibleStatuses`.
+- **What main read before an `await` can be out of date after it.** A scan or a calendar sync takes
+  seconds, and meanwhile the user can remove a channel, switch a platform off or import a backup. Read
+  the list, the switches and the stored calendar again before acting on the answers.
+- **Fetching a YouTube page from main:** always `youtubePageRequest(userAgent)`
+  (`main/youtube-live.js`), which answers the EU cookie question ("Reject all") and leaves stored
+  cookies out. Check the body with `youtubePageProblem` before reading it: Google's consent page is an
+  HTTP 200 that says nothing about the channel.
+- **User agents.** Everything presents plain Chrome (`main/ua-spoof.js`) except YouTube cells and
+  pop-outs, which name the app (`cellUserAgent`): as plain Chrome, YouTube stopped the player after 52
+  to 60 s. Never strip that token. A new surface that plays YouTube takes its user agent from
+  `cellUserAgent` before the first load. `app.userAgentFallback` is set as well as the session's,
+  because cross-site frames and workers read only that one.
+- **Ending an account:** only through `expireAccount` in `main.js`, on a verdict from
+  `main/session-health.js`: a clear "no" from the platform (Twitch 401, YouTube signed out, Kick's
+  `session_token` gone), twice, at least 10 minutes apart. A cell stuck on Twitch's login page counts
+  as the first. A failed page load, 403, 429, 5xx or a 200 without a user never counts, and an expiry
+  never deletes cookies. A background re-sync must not clear a pending verdict unless the platform
+  confirmed the session during it (Twitch naming the account, for example). Two exceptions. At
+  launch, an account whose sign-in cookie is gone (or a placeholder Twitch account whose token gets a
+  401) ends after that one check, which looks for the cookie twice, 5 s apart; the user is told at most
+  once a week per platform, unless they signed in or out by hand in between (`mayAnnounceAtLaunch`,
+  `config.launchExpiryToldAt`). And a refused Connect or paste whose previous cookies cannot be put back
+  disconnects the account without a notification, because its answer says so. Neither a re-sync nor a
+  launch connects a Kick account that Kick has not confirmed; only a Connect click may. A launch that
+  finds a Google sign-in without a stored account asks YouTube first as well
+  (`checkFoundYouTubeSession`, about 45 s after launch, then every 45 minutes until YouTube gives a
+  clear answer). `youtubeExpiredFingerprint` is deleted only once the account is connected, never when
+  an import starts. The first check of Kick after v0.14 (`config.kickFrom014`) clears a "Kick User"
+  without a Kick sign-in cookie and announces nothing: v0.14 stored that name for anyone who had
+  opened a Kick stream.
+- **Writing sign-in cookies:** one sign-in by hand (a Connect click or a paste) at a time per platform
+  (`importingByHand`, `createManualImports` in `main/account-state.js`). Every import takes an
+  `importTicket`: `claim()` before the first write, `valid()` after every await and before every cookie,
+  then `refuse()` or `undo()`. A Sign Out always ends an import that is running. The sign-in window
+  turns the extension's re-sync off only for a session made in it: it compares `readSessionId` when it
+  opens (or once a Connect that is on trial then is over) with the one it detects, and leaves out a
+  token a re-sync wrote meanwhile.
+  `ses.cookies.get({ domain })` leaves out the cookies of subdomains (measured on Electron 44.13.3): use
+  `readSiteCookies(site)` in `main.js`.
+- **A Connect in the extension outlives its popup.** The popup closes on the first click anywhere else
+  while the app goes on signing in. The popup stores the click first (`startConnect`,
+  `pendingConnects`), and the worker (one-minute alarm, and before every re-sync) and the next popup
+  ask the app through `/import-result` (`settleConnects`). Only the app's yes puts a platform in
+  `connectedPlatforms`; marking it earlier would push a refused session over the working one every 30
+  minutes. A click the app has given up on (`createManualImports`) is `unknown`, not `running`, unless
+  another sign-in by hand for that platform is running by then.
+- **Showing the dashboard:** `showDashboard()`, never `mainWindow.show()` alone. It does nothing while
+  a quit is running (a new window would keep the quit from finishing) and opens a new dashboard when
+  the old one is gone. To tell the two apart it calls `app.quit()` and refuses the `before-quit` ahead
+  of every other listener (`quitInProgress` in `main/dashboard-window.js`), so a `before-quit`
+  listener does nothing when `event.defaultPrevented` is already set: nothing is quitting. Pop-out
+  windows outlive a dashboard that crashed: the new page asks main for them (`get-popped-out-streams`)
+  and `setCellPoppedOut` puts the cells back, ghosted.
+- **Startup entries.** Every copy of the app, unpacked test builds included, writes the same Windows
+  startup entry name, so `main/login-item.js` removes an entry only after reading it and seeing that
+  it runs this exe. Never clear the default name unread: a test build with the setting off would switch
+  off the installed app.
 - **HTML in the renderer:** every value interpolated into `innerHTML` / `insertAdjacentHTML` /
   `outerHTML` goes through `escapeHtml`, or is set with `textContent` / `setAttribute` instead. Every
   URL put in a `src` / `href` goes through `safeHttpsUrl` with the hosts it may point at, unless it
@@ -461,8 +578,10 @@ the background, so a release reaches only the users who click, whenever they cli
   Ctrl+Shift+I and the zoom keys do nothing; never build on them. DevTools opens by itself in an
   unpackaged build and cannot open in a packaged one.
 - **Shared helpers** live in `src/state.js` (`fmtDuration`, `formatViewerCount`, `getPlatformSVG`,
-  `platformColorVar`, `isPlatformEnabled`, `escapeHtml`, `safeHttpsUrl`). Put anything used by two
-  modules there rather than duplicating it.
+  `platformColorVar`, `isPlatformEnabled`, `escapeHtml`, `safeHttpsUrl`, `monitoredStreamers`,
+  `streamKeyOf`, `visibleStatuses`). `visibleStatuses` is what to render: the last scan's results for
+  channels still on the list and platforms still on. Put anything used by two modules there rather than
+  duplicating it.
 
 ### The config is irreplaceable
 
@@ -487,11 +606,31 @@ turned into `-`, e.g. `config.json.corrupt-2026-09-27T14-03-11-123Z.json`:
   back to `.bak` (a damaged `.bak` or daily copy is copied to `config.json.bak.corrupt-<stamp>.json`
   or `config.json.daily.bak.corrupt-<stamp>.json`).
 - `dropped-streamers`: monitored-streamer entries the app could not use.
-- `preimport`: the config as it was just before a backup import replaced it.
+- `unread`: a config.json that was locked at startup while `.bak` could be read. The app ran on `.bak`,
+  and the first save kept the newer file under this name instead of writing over it.
+- `preimport`: the config as it was just before a backup import replaced it, written from memory. The
+  import stops if this copy cannot be written.
 
 A config.json that exists but cannot be read (held by a backup or sync tool, a drive not mounted
-yet) is never overwritten: the app runs on defaults, saves nothing, and offers Retry
-(`main/config-store.js`).
+yet) is never overwritten. If `.bak` reads, the app waits about 3 seconds more for config.json, then
+runs on `.bak`, and the first save keeps the unread file (see `unread`). If nothing reads, it runs on
+defaults, saves nothing, and offers Retry (`main/config-store.js`); after a Retry, saves from a page
+still holding the defaults are refused until a dashboard has fetched the config again
+(`createDashboardCopyGate`).
+
+Only a save that reached the disk clears `watchTimeDirty`. A failed one is retried every minute and
+tried up to five times on the way out, and five failed minutes in a row put up a warning box. A
+read-only mark on config.json or its copies is cleared (`overOwnFile`). `save-config` answers
+`{ saved, error? }`; add, delete and import keep `success: true` and add `saveError`, because the
+change is in memory and the page must adopt main's list.
+
+When the last save of a quit fails, `main/quit-save.js` calls the quit off and asks: Try again, or Quit
+anyway. Until the answer the app runs on (X hides the dashboard, sessions go on), a second Quit counts
+as Try again, and an answer holds for that one quit. Restart & Install asks before `quitAndInstall`,
+because the installer ends the app itself once it starts installing. Nothing is asked while
+Windows ends the session, once the installer runs, or when the app runs on defaults because
+config.json could not be read. A new way to end the app goes through `app.quit()`; `app.exit()` skips
+the last save as well as the question.
 
 - Back it up before any destructive test.
 - Every new field needs a safe default for existing installs — a missing streamer `mode` must read as
@@ -504,7 +643,8 @@ get back.
 
 - **One process per profile.** `app.requestSingleInstanceLock()` runs at the top of `main.js`,
   before anything touches the profile: a second launch on the same profile exits at once and brings
-  the running window forward (a `--hidden` launch, the Windows sign-in one, stays in the tray). The
+  the running window forward, or opens a new one if it is gone (`showDashboard` in `main.js`, decided
+  in `main/dashboard-window.js`; a `--hidden` launch, the Windows sign-in one, stays in the tray). The
   lock is keyed on the profile directory and binds only processes that ask for it, so it does not
   stop a loose script, or a process started with a different `--user-data-dir`.
 - **The cookie schema migration.** Electron 30 stores cookies at schema v21. Chromium 147 dropped
@@ -523,7 +663,8 @@ get back.
   opaque origin with no localStorage, the import fails on every launch, and every user's saved clips
   are lost. The dashboard is safe either way because an `app://` page cannot read `file://`
   (verified: fetch, XHR and iframe all refused). It only shows in a packaged build, so test it with
-  `npm run package` and `dist/win-unpacked/Stream Lurker.exe --user-data-dir=<copy of a profile>`.
+  `npm run package` and `dist/win-unpacked/Stream Lurker.exe --user-data-dir=<copy of a profile>`,
+  the copy made as in Verification step 3: a packaged build writes the Windows sign-in entry.
 - **The Node escape-hatch fuses are OFF** (`runAsNode`, `enableNodeOptionsEnvironmentVariable`,
   `enableNodeCliInspectArguments`): the packaged exe ignores `ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS`,
   `NODE_EXTRA_CA_CERTS` and `--inspect`. So main never spawns a child Node process, and all outbound
@@ -531,9 +672,14 @@ get back.
   `--remote-debugging-port` is Chromium's switch, not Node's, so CDP on a packaged build still works.
 - **Every Electron bump:** users skip versions (updates are user-triggered), so any old release can
   update straight to the new one. Check that the new Chromium still migrates v23, which is what
-  `cookie-migration.js` leaves for anyone arriving from an Electron 30 release, and extend the
-  migration first if it does not. Prove it on a copy of a real pre-upgrade profile by counting
-  cookies before and after.
+  `cookie-migration.js` leaves for anyone arriving from an Electron 30 release, and extend the migration
+  first if it does not. Prove it on a copy of a real pre-upgrade profile by counting cookies before and
+  after. Raise the floor in `test/main-electron-version.test.js`. Then close the window to the tray,
+  open a stream, and check that it plays (`currentTime` grows and `document.visibilityState` is
+  `visible`); repeat minimized and on another tab, whose cells are `inert`, and once with the player
+  muted on its own page. Electron 45.8.2 fails this: a cell created while the window is hidden starts
+  out hidden and Twitch never starts, so that same test keeps the app on 44 until new cells are kept
+  visible. Electron 44 reaches end of life on 2027-03-02.
 
 ### Verification
 
@@ -553,11 +699,11 @@ bad=0
 # CommonJS and plain scripts, pinned like the ES-module loop: a file operand leaves
 # the parse to module-syntax detection, which passes import/export in a CommonJS
 # file (and a sandboxed preload cannot load ESM).
-for f in main.js preload.js main/*.js src/twitch-preload.js extension/*.js; do
+for f in main.js preload.js main/*.js src/twitch-preload.js extension/*.js scripts/*.js; do
   node --input-type=commonjs --check < "$f" || { echo "SYNTAX: $f"; bad=1; }
 done
 # ES modules. Errors read from stdin say [stdin], which is why the loop names the file.
-for f in renderer.js src/*.js; do
+for f in renderer.js src/*.js scripts/*.mjs; do
   [ "$f" = src/twitch-preload.js ] && continue   # plain-script preload, checked above
   node --input-type=module --check < "$f" || { echo "SYNTAX: $f"; bad=1; }
 done
@@ -569,6 +715,16 @@ the `main/` modules, the extension's connector, the renderer modules and page sc
 guards over `main.js`, `preload.js` and `index.html`. No pre-commit hook runs them; run them before
 every commit. A behavior fix ships with its test here, so logic stuck inside `main.js` gets pulled
 into a `main/` module first.
+
+**2b. `npm run check:layout`, when `index.html`, `style.css` or anything that builds dashboard markup
+changed.** It opens the real page in a hidden Electron window on a temporary profile with a stubbed
+`window.api`, and fails on cells that overlap or are cut off, a cell whose page would load at the wrong
+size, a "Needs a click" that cannot be seen, a Tab order that is not the one on screen, a stream watched
+alone that does not fill the grid, controls that cannot be reached and tabs that overflow, at five
+window sizes with 1 to 20 streams in every layout. 10 to 30 seconds.
+`npm run check:layout -- --shots=<dir>` also saves screenshots. Set `ELECTRON_EXE` when Electron is not
+in this checkout's `node_modules`: Node then finds the one of a folder above, and the check refuses it
+when it is not the version in package.json.
 
 **3. A dev build, on a copy of the profile.** Never run unreleased code on the live profile. `npm
 start` without a switch uses it: while the app is running the lock just hands off to it and exits,
@@ -586,10 +742,10 @@ copy itself, so a failed step, the placeholder left in, or the last line run alo
 ```bash
 # Quit the app first (tray > Quit Stream Lurker): a copy taken mid-write can be torn.
 SL_PROFILE="<your scratchpad>/sl-profile"   # <- a path that does not exist yet, never under %APPDATA%
-# The copy keeps launchOnStartup, and a dev build that sees it on registers
-# node_modules' electron.exe as a Windows sign-in entry, so it is switched off.
-# The marker is written only after that, and the launch refuses a folder without
-# it; the check shares the launch's line so no split of this block runs it bare.
+# An npm start build never touches the Windows sign-in entry. A packaged test
+# build does, so launchOnStartup is switched off in the copy. The marker is
+# written only after that, and the launch refuses a folder without it; the
+# check shares the launch's line so no split of this block runs it bare.
 # (npx electron . is the same as npm start --)
 mkdir "$SL_PROFILE" && cp -r "$APPDATA/stream-lurker/." "$SL_PROFILE" &&
 node -e "const f=process.argv[1],fs=require('fs'),c=JSON.parse(fs.readFileSync(f,'utf8'));c.launchOnStartup=false;fs.writeFileSync(f,JSON.stringify(c,null,2))" "$SL_PROFILE/config.json" &&
@@ -606,23 +762,63 @@ the `SL_PROFILE=` line and the last line, together in one invocation. The marker
 empty path, the live profile, and a copy the block did not finish (delete that one and run the block
 again).
 
+**4. `npm run check:live`, before every release.** The platforms change their pages without notice: Kick
+quality, YouTube theater and YouTube playback all broke with every test green. It opens one live
+channel per platform signed out, needs 90 s of unbroken playback outside ads, and exits 0 when all
+three work, 1 when something does not, 2 when nothing failed but a platform had no live channel. Name
+one yourself with `npm run check:live -- kick:name youtube:@name`. It never touches a real profile.
+
 For pure logic, a test in `test/` beats a throwaway harness; a harness in the scratchpad is fine
 for exploring real cases first. Do not claim something works because it parses.
 
 ### Releasing
 
 ```bash
-# 0. both syntax loops and npm test pass, and a dev build ran on a copy of a real profile
-# 1. bump version in package.json, then:
-npm install --package-lock-only
-git commit && git tag -a vX.Y.Z-beta && git push origin main && git push origin vX.Y.Z-beta
-# 2. stop the running app first — the build hits file locks otherwise
+# 0. both syntax loops and npm test pass, npm run check:live exits 0, and a dev build ran on a copy
+#    of a real profile
+# 1. bump version in package.json, run "npm install --package-lock-only", commit, and get that
+#    commit onto main on GitHub. Do not tag it. Then check it out here: HEAD is what gets tagged.
+# 2. make the draft before the build. Every shell needs its own V=, so it is repeated in step 5.
+V=$(node -p "require('./package.json').version") &&
+gh release create "v$V" --draft --target "$(git rev-parse HEAD)" --title "Stream Lurker v$V" --notes-file "<path to the release notes>"
+# 3. stop the running app first, or the build hits file locks. Uploads into the draft.
 GH_TOKEN="$(gh auth token)" npm run release
-gh release edit vX.Y.Z-beta --title "Stream Lurker vX.Y.Z-beta" --notes "..." --latest
+# 4. must print "Ready to publish"
+node scripts/check-release.mjs --draft
+# 5. this is the moment it goes live, and GitHub creates the tag
+V=$(node -p "require('./package.json').version") && gh release edit "v$V" --draft=false --latest
+# 6. must print "Ready", or installed copies may not be able to update
+node scripts/check-release.mjs
+git fetch --tags origin
 ```
 
-`build.publish.releaseType` is `release`, so it publishes live — there is no draft step to clean up.
+Nothing is public until step 5, so a failed build or a NOT READY in step 4 costs nothing.
+`build.publish.releaseType` is `draft` for the same reason: a forgotten step ships nothing.
 
+- **The draft comes first, on the tag `v<version>`.** electron-builder uploads the installer and its
+  blockmap at the same time, and in 26.15.3 each upload looks for the release itself and creates one
+  when it finds none. On v0.15.0-beta that made two live releases on one tag, and GitHub called the
+  one without `latest.yml` "latest". Uploads that find the draft all land in it, and running step 3
+  again replaces the files in place. They would also take a draft on the tag without the `v`, but
+  step 4 looks only for `v<version>`.
+- **A live release takes no more uploads.** After step 5, step 3 uploads nothing, only warns ("GitHub
+  release not created", "skipped publishing") and still ends without an error. To ship another build,
+  bump the version and start again at step 1.
+- **Never push the tag yourself.** Installed betas read `releases.atom`, which lists bare tags as well
+  as releases, and take the first version in it. A tag without a finished release makes every Check
+  for Updates fail until the release is up.
+- **If step 4 says NOT READY.** A fix committed after step 2 leaves the draft on the old commit: run
+  the `gh release edit ... --target` line the check prints, then step 3 again. Two drafts on the tag:
+  delete both by the ids it prints
+  (`gh api --method DELETE repos/Kyogrim/stream-lurker/releases/<id>`) and start again at step 2.
+- **What the check reads.** Step 6 reads what an installed copy reads, without a login: the feed
+  (given 30 seconds to catch up), `latest.yml`, and the installer link. While the repo is private
+  that fails with "the repo or its feed is not public", and no installed copy can update either. The
+  installer's hash comes from `dist/` and GitHub's digest of the upload. Without the installer in
+  `dist/`, or in step 6 with another build of the same version there, the script downloads the
+  published one (over 100 MB) and hashes that. "dist/ holds another build" under "Ready" is therefore
+  no fault of the release. The rules are in `scripts/release-verdict.mjs`, tested in
+  `test/release-verdict.test.js`.
 - **Electron never goes backwards** between releases (see "The profile").
 - **A release reaches only users who click Check for Updates**, whenever they get to it. There is no
   recalling a bad one from anyone who installed it, and a fix does not reach anyone who does not
@@ -648,7 +844,9 @@ gh release edit vX.Y.Z-beta --title "Stream Lurker vX.Y.Z-beta" --notes "..." --
   It discards everything, not just the patch. Commit first, or revert the patch with a targeted edit.
 - **Don't trust bare-HTTP auth checks against Google.** Fetching youtube.com with the cookie jar
   returns `"LOGGED_IN":false` for sessions that are perfectly alive in a real browser context.
-  Verify auth inside a webview (`window.ytcfg.get('LOGGED_IN')`), never from a plain request.
+  Verify auth inside a webview (`window.ytcfg.get('LOGGED_IN')`), never from a plain request. YouTube's
+  and Kick's pages delete the cookies of a session they refuse, so write the cookies again before
+  asking a second time.
 - **Never point a second Electron process at the live user profile.** Two processes sharing one
   Chromium profile (`%APPDATA%/stream-lurker`) can wipe the cookie store — a full set of platform
   logins was destroyed this way by a throwaway test script overlapping the running app. Copy the

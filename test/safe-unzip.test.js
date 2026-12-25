@@ -7,8 +7,13 @@ const path = require('path');
 const { zipSync, strToU8 } = require('fflate');
 const { extractZipBuffer, safeEntryPath } = require('../main/safe-unzip');
 
+const madeDirs = [];
+test.after(() => { for (const d of madeDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
 function tmp() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'sl-unzip-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sl-unzip-test-'));
+  madeDirs.push(dir);
+  return dir;
 }
 
 // Overwrites the uncompressed size that a zip's first central-directory record

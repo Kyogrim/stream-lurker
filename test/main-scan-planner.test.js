@@ -5,10 +5,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   SESSION_TTL_MS, streamKey, sessionKeyFor, evictStale, clearSessionsFor, tabLimitFor,
-  buildPriorityMap, choosePreemption, applyScanResults,
+  buildPriorityMap, streamerMode, scanTargets, listedResults, dashboardResults, choosePreemption, applyScanResults,
 } = require('../main/scan-planner');
 const { createStreamLiveness } = require('../main/stream-liveness');
 const { parseYoutubeLivePage } = require('../main/youtube-live');
+const { startFields } = require('../main/live-since');
 
 const MIN = 60 * 1000;
 const INTERVAL = 3 * MIN;
@@ -23,9 +24,12 @@ function makeWorld(streamers, configOverrides = {}) {
     openedSessions: new Map(),
     notifiedSessions: new Map(),
     liveness: createStreamLiveness(),
+    cellSessions: new Map(),
     notified: [],
     spawned: [],
     closed: [],
+    refreshed: [],
+    refreshedTo: [], // the video id each of them was for
     logs: [],
   };
   w.scan = (results, now) => applyScanResults(results, {
@@ -35,10 +39,8 @@ function makeWorld(streamers, configOverrides = {}) {
     openedSessions: w.openedSessions,
     notifiedSessions: w.notifiedSessions,
     liveness: w.liveness,
-    modeOf: (p, u) => {
-      const e = config.streamers.find(s => streamKey(s.platform, s.username) === `${p}:${u}`);
-      return e && (e.mode === 'notify' || e.mode === 'ignore') ? e.mode : 'auto';
-    },
+    cellSessions: w.cellSessions,
+    modeOf: (p, u) => streamerMode(config.streamers, p, u),
     notify: s => w.notified.push(streamKey(s.platform, s.username)),
     // As spawnStreamContainer does.
     spawn: (p, u) => {
@@ -48,6 +50,7 @@ function makeWorld(streamers, configOverrides = {}) {
       w.spawned.push(key);
     },
     closeTab: (p, u) => w.closed.push(streamKey(p, u)),
+    refresh: (p, u, id) => { w.refreshed.push(streamKey(p, u)); w.refreshedTo.push(id); },
     log: t => w.logs.push(t),
   });
   // The user opening or closing a cell in the dashboard.
@@ -105,6 +108,41 @@ test('F12: a YouTube cell the user closes stays closed for the rest of that broa
   w.scan([youtubeLiveResult('@lofi', 'NEWvideo_01', '2026-09-28T06:00:00+00:00')], T0 + 21 * INTERVAL);
   assert.deepEqual(w.notified, ['youtube:@lofi', 'youtube:@lofi']);
   assert.deepEqual(w.spawned, ['youtube:@lofi', 'youtube:@lofi']);
+});
+
+// What checkKickStreamer returns for a live channel: Kick's created_at
+// through live-since.js startFields.
+const kickLiveResult = (username, createdAt) => live('kick', username, startFields(createdAt));
+
+test('Kick: one broadcast alerts once and a closed cell stays closed, with its start in UTC ISO', () => {
+  const w = makeWorld([{ platform: 'kick', username: 'someone' }]);
+  w.scan([kickLiveResult('someone', '2026-09-27 06:00:00')], T0);
+  assert.equal(w.notifiedSessions.keys().next().value, 'kick:someone:2026-09-27T06:00:00');
+  w.userClose('kick:someone');
+  for (let i = 1; i <= 20; i++) w.scan([kickLiveResult('someone', '2026-09-27 06:00:00')], T0 + i * INTERVAL);
+  assert.deepEqual(w.notified, ['kick:someone']);
+  assert.deepEqual(w.spawned, ['kick:someone']);
+  assert.equal(w.notifiedSessions.size, 1);
+  // The next broadcast is a new go-live.
+  w.scan([kickLiveResult('someone', '2026-09-28 06:00:00')], T0 + 21 * INTERVAL);
+  assert.deepEqual(w.notified, ['kick:someone', 'kick:someone']);
+  assert.deepEqual(w.spawned, ['kick:someone', 'kick:someone']);
+});
+
+test('Kick: a start that is not a readable time still holds one broadcast past midnight', () => {
+  // With liveSince '' and no sessionId the key would be the day, and a new
+  // day would alert again and reopen the closed cell. 25 hours cross a local
+  // midnight in every zone.
+  for (const createdAt of ['2026-09-27 06:00:00 UTC', '0000-00-00 00:00:00', 'soon']) {
+    const w = makeWorld([{ platform: 'kick', username: 'someone' }]);
+    w.scan([kickLiveResult('someone', createdAt)], T0);
+    w.userClose('kick:someone');
+    for (let t = T0 + INTERVAL; t <= T0 + 25 * 60 * MIN; t += INTERVAL) w.scan([kickLiveResult('someone', createdAt)], t);
+    assert.deepEqual(w.notified, ['kick:someone'], createdAt);
+    assert.deepEqual(w.spawned, ['kick:someone'], createdAt);
+    // The same key the raw text gave before liveSince was normalized.
+    assert.deepEqual([...w.notifiedSessions.keys()], [sessionKeyFor(live('kick', 'someone', { liveSince: createdAt }), T0)], createdAt);
+  }
 });
 
 test('F12/F23: two open live YouTube channels at maxYoutubeTabs=2 never churn', () => {
@@ -557,4 +595,288 @@ test('log lines: each auto-close and auto-open decision, and silence for live or
 // and threw instead of falling back to the default limit.
 test('tabLimitFor falls back to 2 for prototype-named platforms', () => {
   for (const p of ['constructor', '__proto__', 'toString', 'valueOf']) assert.equal(tabLimitFor({}, p), 2, p);
+});
+
+// ── 8/20: an open YouTube cell follows its channel to the next broadcast ────
+
+const [VIDEO_A, VIDEO_B, VIDEO_C] = ['AAAAAAAAAAA', 'BBBBBBBBBBB', 'CCCCCCCCCCC'];
+const onAir = (id) => live('youtube', '@Chan', { sessionId: id });
+const offAir = () => offline('youtube', '@Chan');
+
+// One scan per interval over a world with only @Chan on the list.
+function youtubeRun(results, configOverrides, streamer = {}) {
+  const w = makeWorld([{ platform: 'youtube', username: '@Chan', ...streamer }], configOverrides);
+  results.forEach((r, i) => w.scan([r], T0 + i * INTERVAL));
+  return w;
+}
+
+test('8: a new video id loads the open cell again, once, without closing or reopening it', () => {
+  const w = youtubeRun([onAir(VIDEO_A), onAir(VIDEO_A), onAir(VIDEO_B), onAir(VIDEO_B)]);
+  assert.deepEqual(w.refreshed, ['youtube:@chan']);
+  assert.deepEqual(w.spawned, ['youtube:@chan']);
+  assert.deepEqual(w.closed, []);
+  assert.deepEqual(w.notified, ['youtube:@chan', 'youtube:@chan'], 'the new broadcast is still announced');
+  assert.equal(w.logs.filter(l => /new broadcast/.test(l)).length, 1);
+});
+
+test('8: one offline scan between the broadcasts does not hide the change', () => {
+  const w = youtubeRun([onAir(VIDEO_A), offAir(), onAir(VIDEO_B)]);
+  assert.deepEqual(w.refreshed, ['youtube:@chan']);
+  assert.deepEqual(w.closed, []);
+});
+
+test('8: the same broadcast never reloads its cell', () => {
+  assert.deepEqual(youtubeRun([onAir(VIDEO_A), onAir(VIDEO_A), offAir(), onAir(VIDEO_A)]).refreshed, []);
+  // A page without a video id says nothing about which broadcast it is.
+  assert.deepEqual(youtubeRun([onAir(VIDEO_A), onAir(''), onAir(VIDEO_A)]).refreshed, []);
+  assert.deepEqual(youtubeRun([onAir(''), onAir(VIDEO_A)]).refreshed, []);
+});
+
+test('8: a channel whose /live alternates between two running streams moves the cell once, not every scan', () => {
+  const w = youtubeRun([VIDEO_A, VIDEO_B, VIDEO_A, VIDEO_B, VIDEO_A, VIDEO_B].map(onAir));
+  assert.deepEqual(w.refreshed, ['youtube:@chan']);
+  // Nor in the first days of it.
+  const days = youtubeRun(Array.from({ length: 1000 }, (_, i) => onAir(i % 2 ? VIDEO_B : VIDEO_A)));
+  assert.equal(days.refreshed.length, 1);
+});
+
+test('scan#1: a cell goes back to the channel\'s permanent stream once a second scan in a row names it', () => {
+  // A runs all day; B is a show next to it.
+  const w = youtubeRun([VIDEO_A, VIDEO_B, VIDEO_B, VIDEO_A, VIDEO_A, VIDEO_A].map(onAir));
+  assert.deepEqual(w.refreshedTo, [VIDEO_B, VIDEO_A]);
+  assert.deepEqual([w.spawned, w.closed], [['youtube:@chan'], []]);
+  assert.match(w.logs.at(-1), /@Chan on YOUTUBE is back on an earlier broadcast\. Loading it in the open container\./);
+  const until = (n) => youtubeRun([VIDEO_A, VIDEO_B, VIDEO_B, VIDEO_A, VIDEO_A].slice(0, n).map(onAir)).refreshedTo.length;
+  assert.deepEqual([until(4), until(5)], [1, 2], 'at the second scan, not the first');
+  // What says nothing about the broadcast neither counts nor starts it over.
+  for (const nothing of [errored('youtube', '@Chan'), offAir(), onAir('')]) {
+    assert.deepEqual(youtubeRun([onAir(VIDEO_A), onAir(VIDEO_B), onAir(VIDEO_A), nothing, onAir(VIDEO_A)]).refreshedTo, [VIDEO_B, VIDEO_A]);
+    assert.deepEqual(youtubeRun([onAir(VIDEO_A), onAir(VIDEO_B), onAir(VIDEO_A), nothing, onAir(VIDEO_B)]).refreshedTo, [VIDEO_B]);
+  }
+});
+
+test('scan#1: every show moves the cell at once, and every end of one back after two scans', () => {
+  const shows = ['1', '2', '3', '4', '5'].map(n => VIDEO_B.slice(1) + n);
+  const w = youtubeRun([VIDEO_A, ...shows.flatMap(show => [show, show, VIDEO_A, VIDEO_A, VIDEO_A])].map(onAir));
+  assert.deepEqual(w.refreshedTo, shows.flatMap(show => [show, VIDEO_A]));
+});
+
+test('scan#1: with the broadcast it is on over, a cell takes one of two the channel goes back and forth between', () => {
+  const w = youtubeRun([VIDEO_A, VIDEO_B, VIDEO_C, VIDEO_A, VIDEO_B, VIDEO_A, VIDEO_B, VIDEO_A].map(onAir));
+  assert.deepEqual(w.refreshedTo, [VIDEO_B, VIDEO_C, VIDEO_B]);
+});
+
+test('scan#1: two streams that take turns for a few scans at a time move the cell ever less often', () => {
+  // Two scans each, for a day of three-minute scans: at two scans per return
+  // the cell would be loaded again every six minutes.
+  const w = youtubeRun(Array.from({ length: 480 }, (_, i) => onAir(i % 4 < 2 ? VIDEO_A : VIDEO_B)));
+  assert.deepEqual(w.refreshedTo, [VIDEO_B, VIDEO_A]);
+  // Turns of a coin (a fixed sequence of them): a handful in a day, not one in six scans.
+  let seed = 7;
+  const coin = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 < 0.5; };
+  const random = youtubeRun(Array.from({ length: 480 }, () => onAir(coin() ? VIDEO_A : VIDEO_B)));
+  assert.ok(random.refreshedTo.length <= 8, `${random.refreshedTo.length} loads`);
+  // It never gives up on a stream that is really gone.
+  const gone = youtubeRun([...Array.from({ length: 480 }, (_, i) => i % 4 < 2), ...Array(8).fill(false)].map(a => onAir(a ? VIDEO_A : VIDEO_B)));
+  assert.equal(gone.refreshedTo.at(-1), VIDEO_B);
+  assert.equal(gone.refreshedTo.length, 3);
+  const slow = youtubeRun(Array.from({ length: 480 }, (_, i) => onAir(Math.floor(i / 10) % 2 ? VIDEO_B : VIDEO_A)));
+  assert.equal(slow.refreshedTo.length, 47, 'turns of ten scans: every one of them');
+});
+
+test('8: a gap of two offline scans closes the cell and opens a new one, with no reload on top', () => {
+  const w = youtubeRun([onAir(VIDEO_A), offAir(), offAir(), onAir(VIDEO_B), onAir(VIDEO_B)]);
+  assert.deepEqual(w.closed, ['youtube:@chan']);
+  assert.deepEqual(w.spawned, ['youtube:@chan', 'youtube:@chan']);
+  assert.deepEqual(w.refreshed, []);
+});
+
+test('8: a cell opened by hand follows too, whatever its mode and auto-open say', () => {
+  for (const [cfg, streamer] of [[{ autoOpen: false }, {}], [{}, { mode: 'ignore' }], [{}, { mode: 'notify' }]]) {
+    const w = makeWorld([{ platform: 'youtube', username: '@Chan', ...streamer }], cfg);
+    w.userOpen('youtube:@chan', T0);
+    [VIDEO_A, VIDEO_A, VIDEO_B, VIDEO_B, VIDEO_C].forEach((id, i) => w.scan([onAir(id)], T0 + i * INTERVAL));
+    assert.deepEqual(w.refreshed, ['youtube:@chan', 'youtube:@chan'], JSON.stringify([cfg, streamer]));
+    assert.deepEqual(w.spawned, []);
+  }
+});
+
+test('8: a cell opened by hand on one broadcast follows when the very next scan sees another', () => {
+  const w = makeWorld([{ platform: 'youtube', username: '@Chan' }], { autoOpen: false });
+  w.scan([onAir(VIDEO_A)], T0);
+  w.userOpen('youtube:@chan', T0 + MIN); // the page loads A
+  w.scan([onAir(VIDEO_B)], T0 + INTERVAL);
+  assert.deepEqual(w.refreshed, ['youtube:@chan']);
+  // Nothing was known about the channel (its checks failed): nothing to compare.
+  const blind = makeWorld([{ platform: 'youtube', username: '@Chan' }], { autoOpen: false });
+  blind.scan([errored('youtube', '@Chan')], T0);
+  blind.userOpen('youtube:@chan', T0 + MIN);
+  blind.scan([onAir(VIDEO_B)], T0 + INTERVAL);
+  assert.deepEqual(blind.refreshed, []);
+});
+
+test('8: a cell reopened on the broadcast that is on is left alone, whatever its last cell was on', () => {
+  const w = makeWorld([{ platform: 'youtube', username: '@Chan' }], { autoOpen: false });
+  w.userOpen('youtube:@chan', T0);
+  w.scan([onAir(VIDEO_A)], T0);
+  w.userClose('youtube:@chan');
+  w.scan([onAir(VIDEO_B)], T0 + INTERVAL);
+  w.userOpen('youtube:@chan', T0 + INTERVAL + MIN);
+  w.scan([onAir(VIDEO_B)], T0 + 2 * INTERVAL);
+  assert.deepEqual(w.refreshed, []);
+  // Offline with no cell, or off the list: nothing is kept.
+  w.userClose('youtube:@chan');
+  w.scan([offAir()], T0 + 3 * INTERVAL);
+  assert.equal(w.cellSessions.size, 0);
+  w.scan([onAir(VIDEO_C)], T0 + 4 * INTERVAL);
+  w.scan([], T0 + 5 * INTERVAL);
+  assert.equal(w.cellSessions.size, 0);
+});
+
+test('8: Twitch and Kick cells are never reloaded: their page is the channel\'s', () => {
+  const w = makeWorld([{ platform: 'twitch', username: 't' }, { platform: 'kick', username: 'k' }]);
+  // Kick's result carries a sessionId when its start is not a readable time.
+  ['soon', 'later', 'never'].forEach((start, i) => w.scan([
+    live('twitch', 't', { liveSince: `2026-09-27T0${i}:00:00Z` }), kickLiveResult('k', start),
+  ], T0 + i * INTERVAL));
+  assert.ok(kickLiveResult('k', 'soon').sessionId, 'the case this guards');
+  assert.deepEqual(w.refreshed, []);
+});
+
+// ── 3/44, config#1: channels that are not on the list ───────────────────────
+
+test('3/44: the names a scan checks are the list, plus open streams that left it', () => {
+  const open = new Map([['kick:gone', true], ['kick:kept', true], ['twitch:gone', true], ['youtube:@old', true]]);
+  assert.deepEqual(scanTargets(['Kept', 'Other'], open, 'kick'), ['Kept', 'Other', 'gone']);
+  assert.deepEqual(scanTargets([], open, 'youtube'), ['@old']);
+  assert.deepEqual(scanTargets([], open, 'rumble'), []);
+  assert.deepEqual(scanTargets(['a'], new Map(), 'kick'), ['a']);
+});
+
+test('config#1: only channels still on the list are listed, whatever the casing', () => {
+  const results = [live('twitch', 'Kept'), live('twitch', 'removed'), live('kick', 'kept'), offline('youtube', '@CHAN')];
+  const list = [{ platform: 'Twitch', username: 'kept' }, { platform: 'youtube', username: '@chan' }, null];
+  assert.deepEqual(listedResults(results, list).map(r => streamKey(r.platform, r.username)), ['twitch:kept', 'youtube:@chan']);
+  assert.deepEqual(listedResults(results, undefined), []);
+});
+
+test('scan#3: the dashboard gets the list, plus the open cells that left it', () => {
+  const results = [live('twitch', 'Kept'), live('kick', 'Gone_One'), live('kick', 'closed'), offline('youtube', '@chan')];
+  const list = [{ platform: 'twitch', username: 'kept' }, { platform: 'youtube', username: '@Chan' }];
+  const keys = (open) => dashboardResults(results, list, new Map(open.map(k => [k, true]))).map(r => streamKey(r.platform, r.username));
+  assert.deepEqual(keys(['kick:gone_one', 'twitch:kept']), ['twitch:kept', 'kick:gone_one', 'youtube:@chan'], 'once each, in the order of the scan');
+  assert.deepEqual(keys([]), ['twitch:kept', 'youtube:@chan'], 'without a cell it is gone');
+});
+
+test('scan#4: a live channel on a platform that is off now is neither announced nor opened', () => {
+  for (const platform of ['twitch', 'kick', 'youtube']) {
+    const w = makeWorld([{ platform, username: 'a' }, { platform: 'rumble', username: 'b' }], { [`${platform}Enabled`]: false });
+    const results = [live(platform, 'a', { liveSince: '2026-09-27T07:00:00Z' }), live('rumble', 'b')];
+    w.scan(results, T0);
+    assert.deepEqual([w.notified, w.spawned], [['rumble:b'], ['rumble:b']], platform);
+    // On again, in the same broadcast: nothing was marked as seen or opened.
+    w.config[`${platform}Enabled`] = true;
+    w.scan(results, T0 + INTERVAL);
+    assert.deepEqual([w.notified, w.spawned], [['rumble:b', `${platform}:a`], ['rumble:b', `${platform}:a`]], platform);
+  }
+});
+
+test('config#1: a channel that is not on the list has mode ignore; a listed one without a mode is auto', () => {
+  const list = [{ platform: 'twitch', username: 'Plain' }, { platform: 'kick', username: 'n', mode: 'notify' },
+    { platform: 'kick', username: 'i', mode: 'ignore' }, { platform: 'kick', username: 'odd', mode: 'nonsense' }, null];
+  assert.equal(streamerMode(list, 'TWITCH', 'plain'), 'auto');
+  assert.equal(streamerMode(list, 'kick', 'n'), 'notify');
+  assert.equal(streamerMode(list, 'kick', 'i'), 'ignore');
+  assert.equal(streamerMode(list, 'kick', 'odd'), 'auto');
+  assert.equal(streamerMode(list, 'kick', 'plain'), 'ignore');
+  assert.equal(streamerMode(undefined, 'kick', 'n'), 'ignore');
+});
+
+// One doScan as main.js puts it together, for channels answered by
+// `statusOf(username, now)`. `during` runs while the "requests" are out.
+function doScan(w, platform, statusOf, now, during = () => {}) {
+  const names = scanTargets(w.config.streamers.filter(s => s.platform === platform).map(s => s.username), w.activeWindows, platform);
+  const results = names.map(u => statusOf(u, now));
+  during();
+  const shown = listedResults(results, w.config.streamers);
+  w.scan(results, now);
+  return shown.map(r => r.username);
+}
+
+test('3/44: a cell whose streamer left the list closes when its stream ends, and only its live minutes count', () => {
+  // Removed by hand, or by a config import that replaces the whole list.
+  const removals = {
+    removed: (w) => { w.config.streamers.splice(0, 1); },
+    imported: (w) => { w.config.streamers = [{ platform: 'kick', username: 'someone-else' }, { platform: 'kick', username: 'other' }]; },
+  };
+  for (const [how, remove] of Object.entries(removals)) {
+    const w = makeWorld([{ platform: 'kick', username: 'Gone' }, { platform: 'kick', username: 'other' }]);
+    let credited = 0;
+    let closedAt = null;
+    for (let t = 0; t < 24 * 60; t++) {
+      const now = T0 + t * MIN;
+      if (t === 31) remove(w);
+      if (t % 3 === 0) {
+        const shown = doScan(w, 'kick', (u) => (u.toLowerCase() === 'gone' && t < 120 ? live('kick', u, { liveSince: '2026-09-27T07:00:00Z' }) : offline('kick', u)), now);
+        assert.equal(shown.some(u => u.toLowerCase() === 'gone'), t < 31, `${how}: on the dashboard at minute ${t}`);
+        if (closedAt === null && w.closed.length) closedAt = t;
+      }
+      if (w.activeWindows.has('kick:gone') && w.liveness.credit('kick:gone', now, INTERVAL).credit) credited++;
+    }
+    assert.equal(closedAt, 123, how);
+    assert.equal(credited, 120, how);
+    assert.deepEqual(w.closed, ['kick:gone'], how);
+    assert.deepEqual(w.notified, ['kick:gone'], `${how}: only the alert from before it left`);
+    assert.deepEqual(w.spawned, ['kick:gone'], how);
+  }
+});
+
+test('3/44: a removed stream that goes live again is neither announced nor opened', () => {
+  const w = makeWorld([{ platform: 'kick', username: 'gone' }]);
+  const at = (i) => T0 + i * INTERVAL;
+  doScan(w, 'kick', u => live('kick', u, { liveSince: '2026-09-27T07:00:00Z' }), at(0));
+  w.config.streamers.length = 0;
+  doScan(w, 'kick', u => live('kick', u, { liveSince: '2026-09-27T09:00:00Z' }), at(1)); // a new broadcast, the cell still open
+  for (const i of [2, 3]) doScan(w, 'kick', u => offline('kick', u), at(i));
+  assert.deepEqual(w.closed, ['kick:gone']);
+  assert.deepEqual(doScan(w, 'kick', u => live('kick', u), at(4)), [], 'closed: not even checked any more');
+  assert.deepEqual(w.notified, ['kick:gone']);
+  assert.deepEqual(w.spawned, ['kick:gone']);
+});
+
+test('config#1: a channel removed while the scan ran is not announced, opened or shown', () => {
+  for (const mode of [undefined, 'notify', 'ignore']) {
+    const w = makeWorld([{ platform: 'twitch', username: 'Removed', mode }, { platform: 'twitch', username: 'Kept' }]);
+    const shown = doScan(w, 'twitch', u => live('twitch', u, { liveSince: '2026-09-27T07:00:00Z' }), T0, () => w.config.streamers.shift());
+    assert.deepEqual(shown, ['Kept']);
+    assert.deepEqual(w.notified, ['twitch:kept'], String(mode));
+    assert.deepEqual(w.spawned, ['twitch:kept'], String(mode));
+  }
+});
+
+test('63: a made-up result for a switched-off platform still closes an open cell after two scans', () => {
+  const w = makeWorld([{ platform: 'kick', username: 'k' }]);
+  w.userOpen('kick:k', T0);
+  const skipped = { ...offline('kick', 'k'), skipped: true };
+  w.scan([skipped], T0);
+  assert.deepEqual(w.closed, []);
+  w.scan([skipped], T0 + INTERVAL);
+  assert.deepEqual(w.closed, ['kick:k']);
+});
+
+test('9: a Twitch login without a channel is still a clean offline: its cell closes after two scans', () => {
+  const w = makeWorld([{ platform: 'twitch', username: 'renamed' }]);
+  w.userOpen('twitch:renamed', T0);
+  const gone = { ...offline('twitch', 'renamed'), notFound: true };
+  w.scan([gone], T0);
+  w.scan([gone], T0 + INTERVAL);
+  assert.deepEqual(w.closed, ['twitch:renamed']);
+});
+
+test('6: a failed YouTube check (the consent page) never closes an open cell', () => {
+  const page = parseYoutubeLivePage('<html><head><link rel="canonical" href="https://consent.youtube.com/d"></head></html>');
+  const w = makeWorld([{ platform: 'youtube', username: '@chan' }]);
+  w.userOpen('youtube:@chan', T0);
+  for (let i = 0; i < 4; i++) w.scan([{ ...offline('youtube', '@chan'), ...page }], T0 + i * INTERVAL);
+  assert.deepEqual(w.closed, []);
 });

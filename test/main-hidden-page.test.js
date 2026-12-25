@@ -28,7 +28,7 @@ function start(clock, overrides = {}) {
 }
 
 const listenerCount = (contents) =>
-  ['render-process-gone', 'unresponsive', 'did-start-navigation'].reduce((n, e) => n + contents.listenerCount(e), 0);
+  ['render-process-gone', 'unresponsive', 'did-start-navigation', 'dom-ready', 'did-stop-loading'].reduce((n, e) => n + contents.listenerCount(e), 0);
 
 test('default deadline covers a slow load plus the 6 s settle', () => {
   assert.equal(HIDDEN_PAGE_DEADLINE_MS, 45000);
@@ -153,6 +153,82 @@ test('a failed load resolves null without waiting for the deadline', async () =>
   assert.equal(run.value(), null);
   assert.equal(run.state.destroyed, true);
   assert.equal(clock.pending(), 0);
+});
+
+// Finding 26: YouTube reloads itself as /?themeRefresh=1 when PREF names the
+// other theme, and Kick on a dead session_token. loadURL then rejects with
+// ERR_ABORTED while the page that replaced the first one is still loading.
+const aborted = () => Object.assign(new Error('ERR_ABORTED (-3) loading'), { code: 'ERR_ABORTED', errno: -3 });
+
+test('a page that replaces itself while loading is still asked, once its successor is ready', async () => {
+  for (const event of ['dom-ready', 'did-stop-loading']) {
+    const clock = createClock();
+    const run = start(clock);
+    await clock.flush();
+    run.state.loads[0].reject(aborted());
+    await clock.advance(3000);
+    assert.equal(run.isSettled(), false, 'waits for the new document');
+    run.contents.emit(event);
+    await clock.advance(5999);
+    assert.equal(run.state.scripts.length, 0, 'the settle starts over with the new document');
+    await clock.advance(1);
+    assert.equal(run.state.scripts.length, 1, event);
+    run.state.scripts[0].resolve({ cfgReady: true, loggedIn: false });
+    await clock.flush();
+    assert.deepEqual(run.value(), { cfgReady: true, loggedIn: false });
+    assert.equal(run.state.destroyed, true);
+    assert.equal(clock.pending(), 0);
+    assert.equal(listenerCount(run.contents), 0);
+  }
+});
+
+test('a replaced page that had finished loading before the abort was reported is asked too', async () => {
+  const clock = createClock();
+  const run = start(clock);
+  await clock.flush();
+  run.state.loading = false; // both events are already past
+  run.state.loads[0].reject(aborted());
+  await clock.advance(6000);
+  assert.equal(run.state.scripts.length, 1);
+  run.state.scripts[0].resolve('answer');
+  await clock.flush();
+  assert.equal(run.value(), 'answer');
+});
+
+test('a replaced page whose successor never comes ends at the deadline, with nothing left behind', async () => {
+  const clock = createClock();
+  const watch = watchUnhandled();
+  const run = start(clock);
+  await clock.flush();
+  run.state.loads[0].reject(aborted());
+  await clock.advance(44999);
+  assert.equal(run.isSettled(), false);
+  await clock.advance(1);
+  assert.equal(run.value(), null);
+  assert.equal(run.state.destroyed, true);
+  assert.equal(run.state.scripts.length, 0);
+  assert.equal(clock.pending(), 0);
+  assert.equal(listenerCount(run.contents), 0);
+  await new Promise((r) => setImmediate(r));
+  watch.stop();
+  assert.deepEqual(watch.seen, []);
+});
+
+test('a window that goes away while the replaced page loads throws nothing', async () => {
+  const clock = createClock();
+  const watch = watchUnhandled();
+  const run = start(clock);
+  await clock.flush();
+  run.state.loads[0].reject(aborted());
+  await clock.flush();
+  run.state.destroyed = true;
+  run.contents.emit('render-process-gone', {}, { reason: 'killed' });
+  run.contents.emit('dom-ready');
+  await clock.advance(45000);
+  assert.equal(run.value(), null);
+  assert.equal(run.state.scripts.length, 0);
+  watch.stop();
+  assert.deepEqual(watch.seen, []);
 });
 
 test('a script that rejects resolves null', async () => {

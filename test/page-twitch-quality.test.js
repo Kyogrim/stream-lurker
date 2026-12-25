@@ -5,8 +5,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { makePage, FakeKeyboardEvent } = require('./page-fake-dom');
 
-let qualityAndTheaterScript;
-test.before(async () => { ({ qualityAndTheaterScript } = await import('../src/inject.js')); });
+let qualityAndTheaterScript, setQualityScript, autoQualityScript;
+test.before(async () => { ({ qualityAndTheaterScript, setQualityScript, autoQualityScript } = await import('../src/inject.js')); });
 
 // A Twitch player as the script sees it: settings cog, a settings menu whose
 // first view has the Quality row, and a quality submenu of radio options.
@@ -218,6 +218,20 @@ test('a quality row that only works after a long ad is still used (backoff, not 
   assert.equal(p.menuOpen, false);
 });
 
+test('the menu waits for a pre-roll to end: a pick during it left the player standing at 0', async () => {
+  for (const hook of ['video-ad-label', 'video-ad-countdown']) {
+    const p = twitchPage();
+    const label = p.player.appendChild(p.doc.el('span', { 'data-a-target': hook }, 'Ad', { left: 20, top: 20, width: 60, height: 20 }));
+    p.start('160p');
+    await p.clock.advance(3 * 60_000);
+    assert.equal(p.stats.cogClicks, 0, `${hook}: the menu was opened during the ad`);
+    label.remove();
+    await p.clock.advance(4000);
+    assert.equal(p.selected, '160p', `${hook}: nothing was picked after the ad`);
+    assert.equal(p.menuOpen, false);
+  }
+});
+
 test('a menu the page already closed is not toggled back open (F44)', async () => {
   const p = twitchPage({ closeOnSelect: true });
   p.start('160p');
@@ -364,6 +378,65 @@ test('auto quality disabled: hands off; re-enabled: caps again', async () => {
   p.ctx.__autoQualityDisabled = false;
   await p.clock.advance(30_000);
   assert.equal(p.selected, '160p');
+});
+
+test('a new default quality reaches a playing stream; the same one again does not touch it', async () => {
+  const p = twitchPage();
+  p.start('160p');
+  await p.clock.advance(60_000);
+  for (const [quality, picked] of [['source', '1080p60 (Quelle)'], ['360p', '360p'], ['160p', '160p']]) {
+    p.run(setQualityScript(quality));
+    await p.clock.advance(60_000);
+    assert.equal(p.selected, picked, quality);
+  }
+  assert.equal(p.stats.opens, 4);
+  p.select('480p'); // by hand
+  p.run(setQualityScript('160p'));
+  await p.clock.advance(10 * 60_000);
+  assert.equal(p.selected, '480p');
+  assert.equal(p.stats.opens, 4);
+});
+
+test('a quality saved in the middle of a walk is picked right after it', async () => {
+  const p = twitchPage({ rowDelay: 1000 });
+  p.start('160p');
+  await p.clock.advance(3100);
+  assert.equal(p.ctx.__qualityBusy, true, 'a walk is in progress');
+  p.run(setQualityScript('source'));
+  await p.clock.advance(30_000);
+  assert.equal(p.selected, '1080p60 (Quelle)');
+  assert.deepEqual(p.logText('Quality set to'), ['[Twitch Quality] Quality set to 1080p60 (Quelle) on /somechannel.']);
+  assert.equal(p.menuOpen, false);
+});
+
+test('a new default quality starts a channel that had given up over', async () => {
+  const p = twitchPage({ options: ['Auto'] });
+  p.start('160p');
+  await p.clock.advance(60 * 60_000);
+  assert.equal(p.stats.opens, 7);
+  p.run(setQualityScript('360p'));
+  await p.clock.advance(60_000);
+  assert.ok(p.stats.opens > 7, 'tried again');
+});
+
+test('auto quality off: a new default waits for the switch; off and on between two ticks caps again', async () => {
+  const p = twitchPage();
+  p.start('160p');
+  await p.clock.advance(30_000);
+  p.run(autoQualityScript(false));
+  p.select('480p'); // by hand
+  p.run(setQualityScript('360p'));
+  await p.clock.advance(5 * 60_000);
+  assert.equal(p.selected, '480p');
+  assert.equal(p.stats.opens, 1);
+  p.run(autoQualityScript(true));
+  await p.clock.advance(10_000);
+  assert.equal(p.selected, '360p');
+  p.select('480p');
+  p.run(autoQualityScript(false));
+  p.run(autoQualityScript(true));
+  await p.clock.advance(10_000);
+  assert.equal(p.selected, '360p');
 });
 
 test('switching auto quality off in the middle of a walk drops that walk cleanly', async () => {

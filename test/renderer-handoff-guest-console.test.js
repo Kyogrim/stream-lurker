@@ -35,7 +35,7 @@ test('F43/F44: guestLogLine ignores everything else', async () => {
   for (const message of [
     '[Twitch Theater] Need Alt+T',        // handled by the Alt+T path, not logged
     '[YT Quality] Selected 144p',
-    '[Ghost Mode] Video decoding suspended to save CPU.',
+    '[Ghost Mode] Picture hidden to save CPU; the stream keeps running.',
     '[Rewards - x] Claimed channel points chest!', // points.js logs these itself (F48)
     'ad says [Twitch Quality] you won',   // a tag mid-line is not ours
     '[Twitch Quality]',                   // nothing after the tag

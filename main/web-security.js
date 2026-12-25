@@ -200,16 +200,33 @@ function isTrustedDashboardSender(event, dashboardContents) {
 // key press in it, while its window is focused, once per gesture, and never the
 // same URL twice in a row. An unattended page can then open nothing at all.
 function createExternalOpenGate({ gestureWindowMs = 5000, minIntervalMs = 2000, dedupeMs = 10000, now = Date.now } = {}) {
-  const state = new WeakMap(); // webContents -> { gestureAt, lastOpenAt, lastUrl }
+  const state = new WeakMap(); // webContents -> { gestureAt, byTouch, pressSpent, touchSpent, lastOpenAt, lastUrl }
   const get = (key) => {
     let s = state.get(key);
     // null is "never": 0 is a real time for a clock that starts there.
-    if (!s) { s = { gestureAt: null, lastOpenAt: null, lastUrl: '' }; state.set(key, s); }
+    if (!s) { s = { gestureAt: null, byTouch: false, pressSpent: false, touchSpent: false, lastOpenAt: null, lastUrl: '' }; state.set(key, s); }
     return s;
   };
   return {
-    noteGesture(key) {
-      if (key && typeof key === 'object') get(key).gestureAt = now();
+    // A click arrives as a press and a release. Once the press has opened a
+    // tab its release is the same click, not a second one: counted again, an
+    // ad polling window.open got two tabs out of every click on the stream.
+    // A tap arrives as a touchEnd and then a gestureTap, up to a double-tap
+    // delay (or a busy page) later. If the touchEnd has opened a tab by then,
+    // the gestureTap is that same tap; if not, it is what a tapped link opens on.
+    noteGesture(key, input) {
+      if (!key || typeof key !== 'object') return;
+      const s = get(key);
+      const type = input ? input.type : '';
+      if (type === 'gestureTap' && s.touchSpent) return;
+      s.touchSpent = false;
+      s.byTouch = type === 'touchEnd';
+      if (RELEASE_INPUTS.has(type)) {
+        if (s.pressSpent) return;
+      } else {
+        s.pressSpent = false;
+      }
+      s.gestureAt = now();
     },
     decide(key, url, { focused } = {}) {
       const u = parseUrl(url);
@@ -224,6 +241,8 @@ function createExternalOpenGate({ gestureWindowMs = 5000, minIntervalMs = 2000, 
       s.lastOpenAt = t;
       s.lastUrl = u.href;
       s.gestureAt = null; // one gesture, one tab
+      s.pressSpent = true;
+      s.touchSpent = s.byTouch;
       return { open: true, reason: '', href: u.href };
     },
   };
@@ -239,6 +258,7 @@ function createExternalOpenGate({ gestureWindowMs = 5000, minIntervalMs = 2000, 
 // uses: { key, code, alt, meta } (before-input-event, input-event) and
 // { keyCode, modifiers } (sendInputEvent).
 const POINTER_GESTURE_INPUTS = new Set(['mouseDown', 'mouseUp', 'gestureTap', 'touchEnd']);
+const RELEASE_INPUTS = new Set(['mouseUp', 'touchEnd']);
 const KEY_DOWN_INPUTS = new Set(['keyDown', 'rawKeyDown']);
 const ACTIVATION_KEY = /^(?:enter|numpadenter|return| |space|spacebar)$/i;
 

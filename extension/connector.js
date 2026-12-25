@@ -35,6 +35,13 @@
   // listener proving such a code proves nothing, so none is checked against.
   const MIN_CODE_LENGTH = 32;
   const LOCK_NAME = 'stream-lurker-sync-state';
+  // Wakes the worker a minute after a click on Connect (see settleConnects).
+  const CONNECT_ALARM = 'stream-lurker-connect';
+  const ASK_TIMEOUT_MS = 5000;
+  // A click this recent may still be on its way to the app.
+  const CONNECT_ARRIVES_MS = 10000;
+  // How long a refused Connect stays on show.
+  const CONNECT_NEWS_MS = 24 * 60 * 60 * 1000;
 
   function normalizeCode(value) {
     return String(value == null ? '' : value).trim().toUpperCase();
@@ -186,15 +193,24 @@
   // bounds how long it takes to receive a request, not how long an importer
   // runs, so the wait is bounded here; like getJson, the abort also covers
   // the body. A timeout throws an error with code 'IMPORT_TIMEOUT'.
-  async function postImport({ fetch: fetchFn, port, code, platform, cookies, auto, timeoutMs }) {
+  // connectId: startConnect's, for a click. Older apps ignore it.
+  async function postImport({ fetch: fetchFn, port, code, platform, cookies, auto, connectId, timeoutMs }) {
     const body = { platform, cookies };
     if (auto) body.auto = true;
+    if (connectId) body.connectId = connectId;
+    const { httpStatus, json } = await postToApp({
+      fetch: fetchFn, port, path: '/import', code, body, timeoutMs: timeoutMs || (auto ? AUTO_IMPORT_TIMEOUT_MS : MANUAL_IMPORT_TIMEOUT_MS),
+    });
+    return importAnswer(httpStatus, json);
+  }
+
+  async function postToApp({ fetch: fetchFn, port, path, code, body, timeoutMs }) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs || (auto ? AUTO_IMPORT_TIMEOUT_MS : MANUAL_IMPORT_TIMEOUT_MS));
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     let r;
     let j = {};
     try {
-      r = await fetchFn(`http://127.0.0.1:${port}/import`, {
+      r = await fetchFn(`http://127.0.0.1:${port}${path}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Pairing-Code': normalizeCode(code) },
         body: JSON.stringify(body),
@@ -209,13 +225,20 @@
     } finally {
       clearTimeout(timer);
     }
+    return { httpStatus: r.status, json: j };
+  }
+
+  function importAnswer(httpStatus, j) {
     return {
-      httpStatus: r.status,
+      httpStatus,
       success: j.success === true,
       code: typeof j.code === 'string' ? j.code : '',
       error: typeof j.error === 'string' ? j.error : '',
       cookiesSet: Number.isFinite(j.cookiesSet) ? j.cookiesSet : null,
       username: typeof j.username === 'string' ? j.username : '',
+      // false: saved, but the app never saw the platform accept the session.
+      // null: it did not say (a Twitch import, or Kick with an older app).
+      verified: typeof j.verified === 'boolean' ? j.verified : null,
     };
   }
 
@@ -240,9 +263,14 @@
   // resync was in flight, so it does not reappear in the popup.
   // unlessResultAfter: a time; change nothing if the stored result for this
   // platform is newer, i.e. a manual Connect landed while a resync ran.
-  function updatePlatform(storage, platform, { connected, result, onlyIfConnected = false, unlessResultAfter } = {}) {
+  // pending: a Connect whose answer is still to come (startConnect), null to
+  // forget it, undefined to leave alone. ifPending: its id; change nothing if
+  // it was answered, stopped or clicked again meanwhile.
+  function updatePlatform(storage, platform, { connected, result, onlyIfConnected = false, unlessResultAfter, pending, ifPending } = {}) {
     return withLock(async () => {
-      const d = await storage.get({ connectedPlatforms: [], lastResyncResults: {} });
+      const d = await storage.get({ connectedPlatforms: [], lastResyncResults: {}, pendingConnects: {} });
+      const waiting = { ...pendingIn(d) };
+      if (ifPending && (waiting[platform] || {}).id !== ifPending) return;
       const set = new Set(Array.isArray(d.connectedPlatforms) ? d.connectedPlatforms : []);
       const results = { ...(d.lastResyncResults && typeof d.lastResyncResults === 'object' ? d.lastResyncResults : {}) };
       if (onlyIfConnected && !set.has(platform)) return;
@@ -252,8 +280,80 @@
       if (connected === false) set.delete(platform);
       if (result === null) delete results[platform];
       else if (result !== undefined) results[platform] = result;
-      await storage.set({ connectedPlatforms: [...set], lastResyncResults: results });
+      const next = { connectedPlatforms: [...set], lastResyncResults: results };
+      if (pending !== undefined) {
+        if (pending) waiting[platform] = pending;
+        else delete waiting[platform];
+        // How the click before this one failed is old news now.
+        if (pending && results[platform] && results[platform].kind === 'connect-failed') delete results[platform];
+        next.pendingConnects = waiting;
+      }
+      await storage.set(next);
     });
+  }
+
+  function pendingIn(state) {
+    const p = state.pendingConnects;
+    return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+  }
+
+  // The popup closes as soon as the user clicks anywhere else, and the answer
+  // to its Connect is lost with it, while the app finishes the sign-in. So a
+  // click is written down before anything is sent, with an id the app is told
+  // too, and settleConnects asks the app about it later. Only the app's yes
+  // turns auto-sync on: a platform marked connected before that would have a
+  // session the app just refused pushed over a working one every 30 minutes.
+  // Returns the id.
+  async function startConnect({ storage, crypto: cryptoObj, now = Date.now }, platform) {
+    const id = makeNonce(cryptoObj);
+    await updatePlatform(storage, platform, { pending: { id, at: now() } });
+    return id;
+  }
+
+  // Records the answer to a click. shown: the popup is open and says itself why
+  // the app refused.
+  function finishConnect({ storage, now = Date.now }, platform, id, r, { shown = false } = {}) {
+    if (r.success) {
+      // Keep this one refreshed from now on: a one-off snapshot goes stale as
+      // the platform rotates its tokens. A manual connect also lifts an in-app
+      // sign-out, so the worker may push it again.
+      return updatePlatform(storage, platform, { connected: true, result: { kind: 'ok', cookiesSet: r.cookiesSet, at: now() }, pending: null, ifPending: id });
+    }
+    const message = (r.error || `Import failed (HTTP ${r.httpStatus}).`).slice(0, 300);
+    return updatePlatform(storage, platform, { result: shown ? undefined : { kind: 'connect-failed', message, at: now() }, pending: null, ifPending: id });
+  }
+
+  // Asks the app how each Connect went whose popup never got the answer, and
+  // records it. Resolves to the platforms the app is still working on. An app
+  // that is closed is asked with the next pass, or when the popup opens.
+  async function settleConnects({ storage, fetch: fetchFn, crypto: cryptoObj, now = Date.now, findOptions = {} }) {
+    const d = await storage.get({ pairingCode: '', pendingConnects: {} });
+    const pending = pendingIn(d);
+    const platforms = PLATFORMS.filter(p => pending[p] && pending[p].id);
+    const code = normalizeCode(d.pairingCode);
+    if (!platforms.length || !code) return [];
+    const app = await findApp({ ...findOptions, fetch: fetchFn, crypto: cryptoObj, code });
+    if (app.status !== 'verified') return [];
+    const running = [];
+    for (const platform of platforms) {
+      const { id, at } = pending[platform];
+      let answer;
+      try {
+        answer = await postToApp({ fetch: fetchFn, port: app.port, path: '/import-result', code, body: { connectId: id }, timeoutMs: ASK_TIMEOUT_MS });
+      } catch (e) { continue; }
+      const { httpStatus, json } = answer;
+      // 404: an app too old to be asked. An open popup may still get its answer.
+      if (httpStatus !== 200 && httpStatus !== 404) continue;
+      const patience = httpStatus === 404 ? MANUAL_IMPORT_TIMEOUT_MS : CONNECT_ARRIVES_MS;
+      if (json.state === 'done') {
+        await finishConnect({ storage, now }, platform, id, importAnswer(json.httpStatus, json));
+      } else if (json.state === 'running' || Math.abs(now() - at) < patience) {
+        running.push(platform);
+      } else {
+        await finishConnect({ storage, now }, platform, id, { success: false, error: `Stream Lurker cannot say whether your last Connect worked (it may have been restarted since). Click Connect ${PLATFORM_NAMES[platform]} again.` });
+      }
+    }
+    return running;
   }
 
   const SKIP_STATUS = {
@@ -307,8 +407,10 @@
   // to storage so the popup never shows a days-old "ok" as if it were current.
   async function runResync({ storage, cookies, fetch: fetchFn, crypto: cryptoObj, now = Date.now, findOptions = {}, importTimeoutMs }) {
     await migrateLegacyResults(storage);
+    const connecting = await settleConnects({ storage, fetch: fetchFn, crypto: cryptoObj, now, findOptions });
     const d = await storage.get({ pairingCode: '', connectedPlatforms: [] });
-    const platforms = PLATFORMS.filter(p => Array.isArray(d.connectedPlatforms) && d.connectedPlatforms.includes(p));
+    // Not one the app is signing in right now: it would turn the re-sync down.
+    const platforms = PLATFORMS.filter(p => Array.isArray(d.connectedPlatforms) && d.connectedPlatforms.includes(p) && !connecting.includes(p));
     const code = normalizeCode(d.pairingCode);
     const finish = async (status, results) => {
       await storage.set({ lastResync: now(), lastResyncStatus: status });
@@ -438,6 +540,9 @@
       case 'signed-out':
         if (typeof r.message === 'string' && r.message.trim()) return { tone: 'idle', text: r.message };
         return { tone: 'idle', text: `Stream Lurker turned auto-sync off for ${name} (signed out or connected in the app). Click Connect ${name} to turn it back on.` };
+      // Why a Connect did not work whose popup was gone by then (settleConnects).
+      case 'connect-failed':
+        return { tone: 'err', text: `${r.message}${suffix}` };
       default:
         if (r.httpStatus === 403) return { tone: 'err', text: `Pairing code rejected${suffix}. Paste the current code from the app.` };
         if (r.httpStatus === 429) return { tone: 'err', text: `The app is refusing imports after too many wrong codes${suffix}. Check the code, then try again in a minute.` };
@@ -449,13 +554,22 @@
   function describeSync(state, now) {
     const connected = Array.isArray(state.connectedPlatforms) ? state.connectedPlatforms : [];
     const results = state.lastResyncResults && typeof state.lastResyncResults === 'object' ? state.lastResyncResults : {};
+    const pending = pendingIn(state);
     const legacyAt = state.lastResyncStatus ? undefined : state.lastResync;
     const rows = [];
     for (const platform of PLATFORMS) {
       const isConnected = connected.includes(platform);
+      const row = { platform, name: PLATFORM_NAMES[platform], connected: isConnected };
+      if (pending[platform]) {
+        rows.push({ ...row, tone: 'idle', text: 'Connect sent. This shows whether it worked once Stream Lurker says so.' });
+        continue;
+      }
       const r = normalizeResult(results[platform], legacyAt);
-      if (!isConnected && !(r && r.kind === 'signed-out')) continue;
-      rows.push({ platform, name: PLATFORM_NAMES[platform], connected: isConnected, ...describeRow(platform, results[platform], now, legacyAt) });
+      // There is no button to take such a row away, so a refused Connect
+      // leaves by itself after a day.
+      const tell = r && (r.kind === 'signed-out' || (r.kind === 'connect-failed' && now - r.at < CONNECT_NEWS_MS));
+      if (!isConnected && !tell) continue;
+      rows.push({ ...row, ...describeRow(platform, results[platform], now, legacyAt) });
     }
 
     const when = relativeTime(state.lastResync, now);
@@ -487,6 +601,7 @@
     normalizeCode, isAllowedCookieDomain, collectCookies,
     makeNonce, hmacSha256Hex, constantTimeEqual, verifyPingProof,
     findApp, postImport, importFailureText, updatePlatform, runResync,
+    CONNECT_ALARM, startConnect, finishConnect, settleConnects,
     relativeTime, describeConnection, describeSync,
   };
   if (typeof module === 'object' && module && module.exports) module.exports = api;

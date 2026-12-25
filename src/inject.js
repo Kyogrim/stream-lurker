@@ -60,11 +60,14 @@ export function isQualityLabel(text) {
 
 // Per-channel attempt budget for the menu-driven quality pickers (Twitch,
 // Kick). st is the previous state or null; obs is { key, quality, now,
-// videoHeight }. Keyed on the pathname, not the document: raids and in-page
-// channel switches keep the document, and a document-wide latch would skip
-// the next channel. Once a channel resolves or gives up, videoHeight is
-// ignored: ads and stream restarts report other heights and must not restart
-// the menu loop. Returns { st, action: idle|attempt|resolved|gaveup, log }.
+// videoHeight, decoding, menuStuck }. Keyed on the pathname, not the document:
+// raids and in-page channel switches keep the document, and a document-wide
+// latch would skip the next channel. Once a channel resolves or gives up,
+// videoHeight is ignored: ads and stream restarts report other heights and must
+// not restart the menu loop. decoding false means the video produced no frame
+// since the last tick, so videoHeight says nothing about a pick just made.
+// menuStuck true means the settings menu cannot open now, so a try would only
+// burn budget. Returns { st, action: idle|attempt|resolved|gaveup, log }.
 export function qualityStep(st, obs) {
   // Wait before attempt 2, 3, ...: four quick tries, then minutes apart so a
   // long pre-roll ad cannot use up the whole budget, then give up (~18 min).
@@ -89,6 +92,12 @@ export function qualityStep(st, obs) {
       st.resolved = true;
       return { st: st, action: 'resolved', log: 'Quality set to ' + p.label + ' on ' + st.key + '.' };
     }
+    // A cell nobody is looking at stops decoding and keeps reporting the old
+    // height: the wait for the new one starts when frames come in again.
+    if (obs.decoding === false) {
+      st.pending = Object.assign({}, p, { at: obs.now });
+      return { st: st, action: 'idle', log: '' };
+    }
     if (obs.now - p.at < VERIFY_MS) return { st: st, action: 'idle', log: '' };
     st.pending = null;
     st.lastFail = 'the player stayed at ' + obs.videoHeight + 'p after picking ' + p.label;
@@ -103,6 +112,7 @@ export function qualityStep(st, obs) {
       log: 'Giving up on ' + st.quality + ' for ' + st.key + ' after ' + st.attempts + ' attempts (' + (st.lastFail || 'no reason recorded') + ').' };
   }
   if (st.attempts > 0 && obs.now - st.lastAt < RETRY_MS[st.attempts - 1]) return { st: st, action: 'idle', log: log };
+  if (obs.menuStuck) return { st: st, action: 'idle', log: log };
   st.attempts += 1;
   st.lastAt = obs.now;
   return { st: st, action: 'attempt', log: log };
@@ -209,10 +219,26 @@ export function directClick(el) {
   }
 }
 
+// The page script keeps two switches on window, which these set from outside:
+// __quality, the default quality, read on every tick, so a new one reaches a
+// stream that is already open (a changed value starts the pick over, the same
+// one does nothing); and __autoQualityDisabled, the cell's own button.
+export function setQualityScript(quality) {
+  return `window.__quality = ${JSON.stringify(quality)};`;
+}
+
+// On starts the pick over by itself: the page sees the switch every 3 s, so an
+// off and on between two ticks would leave the quality the user had picked.
+export function autoQualityScript(on) {
+  return on
+    ? 'window.__qualityState = null; window.__qualitySet = null; window.__autoQualityDisabled = false;'
+    : 'window.__autoQualityDisabled = true;';
+}
+
 export function qualityAndTheaterScript(quality) {
   return `
     (function() {
-      const quality = ${JSON.stringify(quality)};
+      ${setQualityScript(quality)}
 
       const parseRendition = ${parseRendition.toString()};
       const pickRendition = ${pickRendition.toString()};
@@ -285,10 +311,20 @@ export function qualityAndTheaterScript(quality) {
         return true;
       };
 
+      // Whether the video produced a frame since the last tick (see
+      // qualityStep). A player that swapped its <video> counts from the next one.
+      const decodedSinceLastTick = (video) => {
+        if (!video || !video.getVideoPlaybackQuality) return true;
+        const last = window.__qualityFrames;
+        const total = video.getVideoPlaybackQuality().totalVideoFrames;
+        window.__qualityFrames = { video: video, total: total };
+        return !!last && last.video === video && total > last.total;
+      };
+
       // One attempt budget per channel for Twitch and Kick: resolve once, or
       // give up after a few failed rounds, instead of reopening the settings
       // menu every 15s for the life of the cell. Logs only on state changes.
-      const runQuality = async (tag, walk) => {
+      const runQuality = async (tag, walk, menuStuck) => {
         if (window.__autoQualityDisabled) {
           // Re-enabling auto quality later should cap again from scratch.
           window.__qualityState = null;
@@ -297,8 +333,9 @@ export function qualityAndTheaterScript(quality) {
         if (window.__qualityBusy) return;
         const video = document.querySelector('video');
         const step = qualityStep(window.__qualityState, {
-          key: window.location.pathname, quality: quality, now: Date.now(),
-          videoHeight: video ? video.videoHeight : 0
+          key: window.location.pathname, quality: window.__quality, now: Date.now(),
+          videoHeight: video ? video.videoHeight : 0,
+          decoding: decodedSinceLastTick(video), menuStuck: !!menuStuck
         });
         window.__qualityState = step.st;
         if (step.log) console.log('[' + tag + '] ' + step.log);
@@ -386,7 +423,8 @@ export function qualityAndTheaterScript(quality) {
           return root ? root.querySelector('[role="menu"]') : null;
         };
 
-        const twitchQualityWalk = async () => {
+        const twitchQualityWalk = async (st) => {
+          const quality = st.quality;
           const cog = document.querySelector('[data-a-target="player-settings-button"]');
           if (!cog) return { fail: 'settings button not found' };
           const before = shownMenus();
@@ -518,20 +556,71 @@ export function qualityAndTheaterScript(quality) {
               }
             }
 
-            runQuality('Twitch Quality', twitchQualityWalk);
+            // Not during an ad: a pick swaps the video under it, and often the
+            // player then stands still at 0, saying it plays, until the watch
+            // loads the page again minutes later.
+            const inAd = !!document.querySelector('[data-a-target="video-ad-label"], [data-a-target="video-ad-countdown"]');
+            runQuality('Twitch Quality', twitchQualityWalk, inAd);
           } catch(e){}
         }, 3000);
       } else if (window.location.host.includes('kick.com')) {
-        setInterval(() => {
+        // Kick takes a closed menu out of the page when its closing animation
+        // ends, and will not open it again before that. In a cell that is not
+        // being painted (app in the tray, another tab in front) the animation
+        // never runs, so our own last menu is still there, closed. A new default
+        // quality is saved with the Settings tab in front, so it has to get past
+        // that: the page is sent the event the animation would have ended with,
+        // and the menu is gone by the next tick. Until it is, no try is spent.
+        const kickMenuStuck = () => {
+          const menu = window.__kickMenuNode;
+          if (!menu || !menu.isConnected || menu.getAttribute('data-state') !== 'closed') return false;
+          menu.dispatchEvent(new AnimationEvent('animationend', {
+            animationName: getComputedStyle(menu).animationName, bubbles: true
+          }));
+          return true;
+        };
+
+        // Kick puts the player's controls in the page when the mouse moves over
+        // it, and takes them out again after 3 s. Resolves to the player's box.
+        const showControls = async (player) => {
+          const playerContainer = player.parentElement.closest('[id*="player"], [class*="player"], [class*="Player"]') || player.parentElement;
+          const rect = playerContainer.getBoundingClientRect();
+          const centerX = Math.round(rect.left + rect.width / 2) || 100;
+          const centerY = Math.round(rect.top + rect.height / 2) || 100;
+          ['mouseenter', 'mouseover', 'mousemove'].forEach(type => {
+            const ev = new MouseEvent(type, { view: window, bubbles: true, cancelable: true, clientX: centerX, clientY: centerY });
+            playerContainer.dispatchEvent(ev);
+            player.dispatchEvent(ev);
+          });
+          await sleep(100);
+          return playerContainer;
+        };
+
+        const findTheaterButton = () => document.querySelector('button[data-testid="video-player-theatre-mode"], button[aria-label*="theater" i], button[title*="theater" i], button[aria-label*="theatre" i], button[title*="theatre" i]');
+
+        // Ticks that may bring the controls up to look for the theater button. A
+        // player that has none would otherwise hold them over the stream for good.
+        const MAX_THEATER_LOOKS = 20;
+
+        setInterval(async () => {
           try {
             const tstate = window.__kickTheaterState;
-            if (!tstate || !tstate.done) {
-              const tbtn = document.querySelector('button[aria-label*="theater" i], button[title*="theater" i], button[aria-label*="theatre" i], button[title*="theatre" i]');
+            // Not during a quality attempt: a click beside its menu closes it.
+            if ((!tstate || !tstate.done) && !window.__qualityBusy) {
+              // The page's own state: the button reads the same on and off.
+              const inTheater = !!document.querySelector('[data-theatre="true"]');
+              let tbtn = findTheaterButton();
+              const video = document.querySelector('video');
+              if (!tbtn && !inTheater && video && video.videoHeight > 0 && (window.__kickTheaterLooks || 0) < MAX_THEATER_LOOKS) {
+                window.__kickTheaterLooks = (window.__kickTheaterLooks || 0) + 1;
+                await showControls(video);
+                tbtn = findTheaterButton();
+              }
               const tlabel = tbtn ? ((tbtn.getAttribute('aria-label') || '') + ' ' + (tbtn.getAttribute('title') || '')).toLowerCase() : '';
               const ticon = tbtn ? tbtn.querySelector('path') : null;
               const tstep = theaterStep(tstate, {
-                found: !!tbtn,
-                on: !!tbtn && (tbtn.getAttribute('aria-pressed') === 'true' || /exit|leave|normal|default|close|quit|disable/.test(tlabel)),
+                found: !!tbtn || inTheater,
+                on: inTheater || !!tbtn && (tbtn.getAttribute('aria-pressed') === 'true' || /exit|leave|normal|default|close|quit|disable/.test(tlabel)),
                 // What a real toggle changes on the button: label, pressed
                 // state, icon. Not the video's width: the grid relays out
                 // whenever another cell opens, and that confirmed clicks that
@@ -545,22 +634,8 @@ export function qualityAndTheaterScript(quality) {
           } catch(e){}
 
           runQuality('Kick Quality', async (st, player) => {
-            const targetQuality = quality;
-
-            const playerContainer = player.parentElement.closest('[id*="player"], [class*="player"], [class*="Player"]') || player.parentElement;
-
-            if (playerContainer) {
-              const rect = playerContainer.getBoundingClientRect();
-              const centerX = Math.round(rect.left + rect.width / 2) || 100;
-              const centerY = Math.round(rect.top + rect.height / 2) || 100;
-              ['mouseenter', 'mouseover', 'mousemove'].forEach(type => {
-                const ev = new MouseEvent(type, { view: window, bubbles: true, cancelable: true, clientX: centerX, clientY: centerY });
-                playerContainer.dispatchEvent(ev);
-                player.dispatchEvent(ev);
-              });
-            }
-
-            await new Promise(r => setTimeout(r, 100));
+            const targetQuality = st.quality;
+            const playerContainer = await showControls(player);
 
             const findSettingsCog = () => {
               if (!playerContainer) return null;
@@ -674,179 +749,79 @@ export function qualityAndTheaterScript(quality) {
 
             if (!cog) return { fail: 'settings button not found' };
 
-            // Returns the visible rows and the menu element they came from, so
-            // closing can check that exact element instead of re-running this
-            // loose match, whose last fallback hits ordinary text near the cog.
-            const findActiveMenu = (clickTarget) => {
-              const playerRect = player.getBoundingClientRect();
-              const viewportHeight = window.innerHeight;
-              const viewportWidth = window.innerWidth;
-
-              const containers = Array.from(document.querySelectorAll('div, [role="dialog"], [role="menu"], [class*="drawer"], [class*="sheet"], [class*="bottom"]'));
-              for (const container of containers) {
-                if (isChatElement(container)) continue;
-                const rect = container.getBoundingClientRect();
-                if (rect.width === 0 || rect.height === 0) continue;
-                if (rect.width > viewportWidth * 0.95 && rect.height > viewportHeight * 0.95) continue;
-
-                const isAtBottom = (rect.bottom >= viewportHeight - 50) && (rect.top > viewportHeight * 0.4);
-                const hasDrawerClass = /(drawer|sheet|bottom|dialog|popup|modal)/i.test(container.className || '');
-                const hasMenuRole = container.getAttribute('role') === 'menu' || container.getAttribute('role') === 'dialog';
-
-                if (isAtBottom && (hasDrawerClass || hasMenuRole || container.querySelectorAll('button, [role="button"], [role="menuitem"]').length > 0)) {
-                  const text = (container.textContent || '').toLowerCase();
-                  if (/quality|calidad|qualité|qualität|qualidade|qualità|качество|质量|品質|720|1080|160|360|480|auto|source/i.test(text)) {
-                    const items = Array.from(container.querySelectorAll('button, [role="menuitem"], [role="menuitemradio"], [role="button"], a, li, div, span'));
-                    return { node: container, items: items.filter(el => {
-                      const r = el.getBoundingClientRect();
-                      return r.width > 0 && r.height > 0 && el.textContent.trim().length > 0;
-                    }) };
-                  }
-                }
-              }
-
-              if (clickTarget) {
-                const targetRect = clickTarget.getBoundingClientRect();
-                let bestContainer = null;
-                let minDistance = Infinity;
-
-                const menuContainers = Array.from(document.querySelectorAll('[role="menu"], [class*="menu"], [class*="Menu"], [class*="popover"], [class*="Popover"], [class*="dropdown"], [class*="Dropdown"]'));
-                menuContainers.forEach(container => {
-                  if (isChatElement(container)) return;
-                  const rect = container.getBoundingClientRect();
-                  if (rect.width === 0 || rect.height === 0 || rect.width > playerRect.width * 0.8 || rect.height > playerRect.height * 0.8) return;
-                  if (container === clickTarget || clickTarget.contains(container)) return;
-
-                  const dx = (rect.left + rect.width / 2) - (targetRect.left + targetRect.width / 2);
-                  const dy = (rect.top + rect.height / 2) - (targetRect.top + targetRect.height / 2);
-                  const dist = Math.sqrt(dx * dx + dy * dy);
-
-                  if (dist < minDistance && dist < Math.max(playerRect.width, playerRect.height) * 0.6) {
-                    minDistance = dist;
-                    bestContainer = container;
-                  }
-                });
-
-                if (bestContainer) {
-                  const items = Array.from(bestContainer.querySelectorAll('button, [role="menuitem"], [role="menuitemradio"], [role="button"], a, li, div, span'));
-                  return { node: bestContainer, items: items.filter(el => {
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0 && el.textContent.trim().length > 0;
-                  }) };
-                }
-              }
-
-              const allVisible = Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="menuitemradio"], div, span'));
-              return { node: null, items: allVisible.filter(el => {
-                if (isChatElement(el)) return false;
-                if (clickTarget && (el === clickTarget || clickTarget.contains(el))) return false;
-                const rect = el.getBoundingClientRect();
-                if (rect.width === 0 || rect.height === 0) return false;
-
-                if (clickTarget) {
-                  const targetRect = clickTarget.getBoundingClientRect();
-                  const dx = (rect.left + rect.width / 2) - (targetRect.left + targetRect.width / 2);
-                  const dy = (rect.top + rect.height / 2) - (targetRect.top + targetRect.height / 2);
-                  if (Math.sqrt(dx * dx + dy * dy) > 400) return false;
-                }
-
-                const txt = el.textContent.toLowerCase().trim();
-                return /quality|calidad|qualité|qualität|qualidade|qualità|качество|质量|品質|720p|1080p|480p|360p|160p/i.test(txt);
-              }) };
-            };
-
-            const isContainerElement = (el) => !!el.querySelector('button, [role="button"], [role="menuitem"], [role="menuitemradio"]');
-
-            const isChecked = (el) => {
-              const on = (n) => !!n && (n.getAttribute('aria-checked') === 'true' || n.getAttribute('aria-selected') === 'true' || n.getAttribute('data-state') === 'checked');
-              if (on(el) || on(el.closest('[role="menuitemradio"], [role="option"]'))) return true;
-              const input = el.querySelector('input[type="radio"]');
-              return !!(input && input.checked);
-            };
-
-            // Ranks what the menu actually offers (see pickRendition): the old
-            // text match took the first row containing "auto" for Source, and
-            // had nothing to pick on a channel without the target rendition.
-            const pickFrom = (items) => {
-              const rows = items.filter(el => !isContainerElement(el));
-              const labels = rows.map(el => {
-                const txt = el.textContent.trim();
-                return txt.length < 12 ? txt : '';
-              });
-              const idx = pickRendition(labels, targetQuality);
-              if (idx < 0) return null;
-              const row = rows[idx];
-              const r = parseRendition(labels[idx]);
-              const checked = isChecked(row);
-              if (!checked) directClick(row);
-              return { label: labels[idx], height: targetQuality === 'source' || !r ? null : r.height, checked: checked };
-            };
-
-            // Whatever the loose match finds while the menu is still shut is
-            // page furniture (a control bar with "Auto" in it), visible either
-            // way, so it can never prove the menu is open.
-            const furniture = findActiveMenu(cog).node;
+            // Only the menu this cog opened: the element it names in
+            // aria-controls, or a menu-role element the click brought up. Never
+            // page text (the channel info under the player holds "auto", "160").
             const before = shownMenus();
+            const ownMenu = () => {
+              const id = (cog.getAttribute('aria-controls') || '').trim().split(/\\s+/)[0];
+              const named = id ? document.getElementById(id) : null;
+              if (isShown(named)) return named;
+              const fresh = shownMenus().filter(n => n.getAttribute('role') === 'menu' && before.indexOf(n) < 0);
+              return fresh[fresh.length - 1] || null;
+            };
+            // Rows that are a rendition and nothing else: "1080p60 / Login
+            // required" opens the login dialog over the stream when clicked.
+            const renditionRows = (menu) => Array.from(menu.querySelectorAll('[role="menuitemradio"]'))
+              .map(el => ({ el: el, label: el.textContent.trim() }))
+              .filter(r => /^\\d{3,4}p(\\d{2,3})?(\\s*\\((source|original)\\))?$/i.test(r.label));
+            let seen = null;
             directClick(cog);
-            await new Promise(r => setTimeout(r, 400));
-
-            const opened = [];
-            let picked = null;
             try {
-              const menu = findActiveMenu(cog);
-              opened.push(menu.node);
-              const menuItems = menu.items;
-
-              const hasResolutionsDirectly = menuItems.some(el => {
-                if (isContainerElement(el)) return false;
-                const txt = el.textContent.toLowerCase().trim();
-                if (txt.length >= 12) return false;
-                return /^(auto|source|\\d{3,4}p(\\d{2})?)$/i.test(txt) || (/\\d{3,4}/.test(txt) && (txt.includes('p') || txt.includes('auto') || txt.includes('source')));
-              });
-
-              if (hasResolutionsDirectly) {
-                picked = pickFrom(menuItems);
-              } else {
-                const qualityMenuItem = menuItems.find(el => {
-                  if (isContainerElement(el)) return false;
-                  const txt = el.textContent.toLowerCase().trim();
-                  if (txt.length >= 12) return false;
-                  return /quality|calidad|qualité|qualität|qualidade|qualità|качество|质量|品質/i.test(txt) && txt.length < 30;
-                });
-                if (qualityMenuItem) {
-                  directClick(qualityMenuItem);
-                  await new Promise(r => setTimeout(r, 400));
-                  const sub = findActiveMenu(qualityMenuItem);
-                  opened.push(sub.node);
-                  picked = pickFrom(sub.items);
-                } else {
-                  picked = pickFrom(menuItems);
+              seen = await waitFor(ownMenu, 3000);
+              if (!seen) return { fail: 'the settings menu did not open' };
+              let rows = renditionRows(seen);
+              if (!rows.length) {
+                // The rows are one level down, and replace the menu's content in
+                // place. Looked up once: the sub-view's "Back" row says Quality too.
+                const entry = Array.from(seen.querySelectorAll('[role="menuitem"]')).find(el => isQualityLabel(el.textContent));
+                if (entry) {
+                  directClick(entry);
+                  rows = await waitFor(() => {
+                    const m = ownMenu();
+                    if (m) seen = m;
+                    const r = m ? renditionRows(m) : [];
+                    return r.length ? r : null;
+                  }, 3000) || [];
                 }
               }
+              const idx = pickRendition(rows.map(r => r.label), targetQuality);
+              if (idx < 0) return { fail: 'no quality option fits ' + targetQuality };
+              const row = rows[idx];
+              const r = parseRendition(row.label);
+              const checked = row.el.getAttribute('aria-checked') === 'true' || row.el.getAttribute('data-state') === 'checked';
+              if (!checked) directClick(row.el);
+              return { picked: { label: row.label, height: targetQuality === 'source' || !r ? null : r.height, checked: checked } };
             } finally {
               await new Promise(r => setTimeout(r, 250));
-              const real = opened.filter(n => n && n !== furniture);
-              // The loose match can come back with nothing but furniture; a
-              // menu-role element the cog click brought up is then the
-              // concrete node to close.
-              const fresh = shownMenus().filter(n => before.indexOf(n) < 0);
-              await closeMenu(cog, real.slice().reverse().find(isShown) || real[real.length - 1] || fresh[fresh.length - 1] || null, directClick);
+              await closeMenu(cog, seen, directClick);
+              if (seen) window.__kickMenuNode = seen;
             }
-            return picked ? { picked: picked } : { fail: 'no quality option fits ' + targetQuality };
-          });
+          }, kickMenuStuck());
         }, 3000);
       } else if (window.location.host.includes('youtube.com')) {
         setInterval(() => {
           try {
             if (!window.__youtubeTheaterSet) {
               const tbtn = document.querySelector('.ytp-size-button');
-              if (tbtn) {
-                if (tbtn.title && tbtn.title.toLowerCase().includes('theater')) tbtn.click();
-                window.__youtubeTheaterSet = true;
-              }
+              // The page state, not the button's label. ytd-watch-flexy exists only
+              // once the page has hydrated, which waits until the cell is painted;
+              // seen on two ticks, so a saved theater preference has been applied.
+              const flexy = document.querySelector('ytd-watch-flexy');
+              window.__ytFlexyTicks = flexy ? (window.__ytFlexyTicks || 0) + 1 : 0;
+              const on = !!flexy && flexy.hasAttribute('theater');
+              const tstep = theaterStep(window.__ytTheaterState, { found: !!tbtn && window.__ytFlexyTicks >= 2, on: on, sig: 'off' });
+              window.__ytTheaterState = tstep.st;
+              if (tstep.action === 'click') tbtn.click();
+              else if (tstep.action !== 'idle') window.__youtubeTheaterSet = true;
             }
 
-            if (window.__autoQualityDisabled) return;
+            if (window.__autoQualityDisabled) {
+              // As runQuality does: re-enabled later, it caps again.
+              window.__qualitySet = null;
+              return;
+            }
+            const quality = window.__quality;
 
             try {
               const ytQuality = quality === '160p' ? 'tiny' : (quality === '360p' ? 'small' : (quality === '480p' ? 'large' : (quality === 'source' ? 'highres' : 'hd1080')));
@@ -860,6 +835,9 @@ export function qualityAndTheaterScript(quality) {
             const cog = document.querySelector('.ytp-settings-button');
             if (!cog) return;
             if (window.__qualitySet === quality) return;
+            // An ad's menu has no quality to pick, so it only stood open over the
+            // video, again and again. The first tick after the ad does it.
+            if (cog.closest('.ad-showing')) return;
 
             // One attempt at a time. Without this the 3s tick could reopen the
             // settings menu while a previous attempt was still walking it.
@@ -941,14 +919,19 @@ export function qualityAndTheaterScript(quality) {
   `;
 }
 
+// Ghost Mode hides the picture and nothing else. The sound is already off (the
+// webContents of a ghosted cell is muted, see applyAudio in multi-lurk.js), and
+// these must not touch v.muted: Chromium does not start a muted video in a page
+// nobody can see, so a ghosted cell that reloaded sat paused at 0 until it was
+// un-ghosted, and one already playing slipped behind live. Setting it back also
+// unmuted a player the user had muted on the page.
 export const ghostSuspendScript = `
   (function() {
     const v = document.querySelector('video');
     if (v) {
       v.style.visibility = 'hidden';
       v.style.pointerEvents = 'none';
-      v.muted = true;
-      console.log('[Ghost Mode] Video decoding suspended to save CPU.');
+      console.log('[Ghost Mode] Picture hidden to save CPU; the stream keeps running.');
     }
   })();
 `;
@@ -959,9 +942,232 @@ export const ghostResumeScript = `
     if (v) {
       v.style.visibility = 'visible';
       v.style.pointerEvents = 'auto';
-      v.muted = false;
-      console.log('[Ghost Mode] Video decoding resumed.');
+      console.log('[Ghost Mode] Picture shown again.');
     }
+  })();
+`;
+
+// What the player is doing right now, for watchPlayback in playback-watch.js.
+// Reads only: it clicks nothing and changes nothing, so it can run in every
+// cell every few seconds. The attributes are the platforms' own test hooks.
+// One that is renamed reads as "not there", which leaves the cell to the slow
+// rules (currentTime did not move) instead of breaking anything.
+export const playbackProbeScript = `
+  (function() {
+    // A prompt or an error the page keeps around hidden is not on screen.
+    const shown = function(sel) {
+      return Array.from(document.querySelectorAll(sel)).some(el => el.getClientRects().length > 0);
+    };
+    const ahead = function(v) {
+      for (let i = 0; i < v.buffered.length; i++) {
+        if (v.buffered.start(i) <= v.currentTime + 0.1 && v.buffered.end(i) >= v.currentTime) return v.buffered.end(i) - v.currentTime;
+      }
+      return 0;
+    };
+    const read = function(v) {
+      return { t: v.currentTime, rs: v.readyState, paused: v.paused, ended: v.ended, muted: v.muted, kept: v.__keptPlaying === true, ahead: ahead(v),
+        byHand: v.__pausedByHand === undefined ? null : v.__pausedByHand };
+    };
+    const videos = Array.from(document.querySelectorAll('video'));
+    // Kick keeps three more <video> elements around for ads.
+    const main = document.querySelector('#video-player, [data-a-target="video-player"] video, #movie_player video') || videos[0];
+    // The player's own word for its state: a player that froze still says
+    // 'playing', one the user paused says 'paused'.
+    let player = null;
+    const twitchButton = document.querySelector('[data-a-target="player-play-pause-button"]');
+    const yt = document.getElementById('movie_player');
+    if (twitchButton) player = twitchButton.getAttribute('data-a-player-state');
+    else if (yt && typeof yt.getPlayerState === 'function') {
+      player = { 0: 'ended', 1: 'playing', 2: 'paused', 3: 'buffering' }[yt.getPlayerState()] || null;
+      // -1 for as long as an ad runs, paused or not; the class still knows.
+      if (!player && yt.classList.contains('ad-showing') && yt.classList.contains('paused-mode')) player = 'paused';
+    }
+    return {
+      doc: performance.timeOrigin,
+      pageHidden: document.visibilityState === 'hidden',
+      // The page says so itself: while the focus is in a <webview>, the page
+      // around it has none (document.hasFocus() is false there).
+      focused: document.hasFocus(),
+      idleMs: window.__userActedAt ? Date.now() - window.__userActedAt : null,
+      movedByHand: window.__movedByHand === true,
+      // They pressed Play on a page in the tray, and it did not start. Twitch's
+      // video can count as going all the same, with nothing to play (measured in
+      // six of nine); its button still says 'paused' then.
+      playAsked: document.visibilityState === 'hidden' && !!main && (main.paused || player === 'paused') && !!window.__playAskedAt && Date.now() - window.__playAskedAt > 3000,
+      videos: videos.map(read),
+      main: main ? read(main) : null,
+      player: player,
+      gate: shown('[data-a-target="player-overlay-content-gate"]'),
+      prompt: shown('[data-testid="mature"]') || shown('[data-a-target="content-classification-gate-overlay"]'),
+      ytError: shown('.ytp-error'),
+    };
+  })();
+`;
+
+// Notes what the user does to the player and to the page, because neither can be
+// asked afterwards. A pause by hand and a player that gave up in the middle of a
+// quality switch look the same on Twitch and Kick: both sites drop the media, so
+// the video stands paused at 0 (measured), and Kick's player does not say which
+// it is. What tells them apart is the click. Chromium remembers one, or a key,
+// for 5 s (navigator.userActivation.isActive), and a click made by a script or a
+// pause by the page itself does not count.
+//
+// Main puts it in every cell and pop-out at dom-ready (noteUser in
+// main/popout-watch.js), so a pause before the first look is known.
+// The probe above hands it on as `byHand`, `movedByHand` and `idleMs`.
+export const noteUserScript = `
+  (function() {
+    if (window.__userNoted) return;
+    window.__userNoted = true;
+    const byHand = function() { return !!navigator.userActivation && navigator.userActivation.isActive; };
+    // Chromium stops a page as it goes out of sight, and a click from just
+    // before that still counts then. One that counts later was a media key,
+    // which works on a page in the tray as well.
+    const hidden = function() { return document.visibilityState === 'hidden'; };
+    let hiddenAt = hidden() ? Date.now() : 0;
+    document.addEventListener('visibilitychange', function() {
+      hiddenAt = hidden() ? Date.now() : 0;
+      window.__playAskedAt = 0;
+    }, true);
+    const justHidden = function() { return hidden() && (!hiddenAt || Date.now() - hiddenAt <= 5000); };
+    // Play on a media key while the page is in the tray: Twitch starts, with
+    // nothing to play, and often stops itself again within a millisecond; Kick
+    // does nothing at all until the page is seen (measured). That is no pause of
+    // theirs, and the watch loads the stream again for them (playAsked above).
+    window.__playAskedAt = 0;
+    const playAsked = function() { window.__playAskedAt = hidden() && !justHidden() ? Date.now() : 0; };
+    // Media events do not bubble; on the way down the document sees them all.
+    document.addEventListener('pause', function(e) {
+      const v = e.target;
+      // One that is going again already only changed its quality.
+      if (v.tagName !== 'VIDEO' || !v.paused) return;
+      const stoppedItself = Date.now() - window.__playAskedAt < 1000;
+      if (!stoppedItself) window.__playAskedAt = 0;
+      // Whatever was clicked just before: a player at the very end of what it has
+      // ran dry and stopped itself (one the user stops has seconds left, or has
+      // dropped everything).
+      const b = v.buffered;
+      const dry = b.length > 0 && v.currentTime >= 0.5 && b.end(b.length - 1) - v.currentTime < 0.5;
+      v.__pausedByHand = byHand() && !dry && !v.ended && !justHidden() && !stoppedItself;
+      v.__pausedAt = Date.now();
+    }, true);
+    document.addEventListener('play', function(e) {
+      if (e.target.tagName !== 'VIDEO') return;
+      e.target.__pausedByHand = false;
+      if (byHand()) playAsked();
+    }, true);
+    // Kick sends no event for that key, so its handler for it says when. Only
+    // there: it takes the place of one of the browser's own functions. (Pause
+    // pressed after it, before the stream is back, cannot be known: Chromium
+    // keeps that key to itself while the player stands still.)
+    const session = navigator.mediaSession;
+    if (/(^|\\.)kick\\.com$/.test(location.hostname) && session && session.setActionHandler) {
+      const set = session.setActionHandler;
+      session.setActionHandler = function(type, fn) {
+        return set.call(session, type, type !== 'play' || typeof fn !== 'function' ? fn : function(details) {
+          document.querySelectorAll('video').forEach(function(v) { v.__pausedByHand = false; });
+          playAsked();
+          return fn.call(this, details);
+        });
+      };
+    }
+    // Play clicked while the network is down: both sites try for some 12 s and
+    // drop the media again, without a 'play' event (measured). That one died; it
+    // is not paused any more. The pause itself drops the media too, but its click
+    // came before it.
+    document.addEventListener('emptied', function(e) {
+      const v = e.target;
+      if (v.__pausedByHand && window.__userActedAt > v.__pausedAt && Date.now() - window.__userActedAt < 30000) v.__pausedByHand = false;
+    }, true);
+
+    // The focus alone says little: it stays in a page for hours after a click on
+    // its volume. Opening the page counts as the first act.
+    const act = function(e) { if (e.isTrusted) window.__userActedAt = Date.now(); };
+    window.__userActedAt = Date.now();
+    ['pointerdown', 'keydown', 'wheel'].forEach(function(type) {
+      document.addEventListener(type, act, { capture: true, passive: true });
+    });
+
+    // Whether the user opened the page this tab is on, or YouTube went on to the
+    // next video by itself. A page that is not opened in this document takes the
+    // answer along.
+    const KEY = '__movedByHand';
+    try {
+      window.__movedByHand = sessionStorage.getItem(KEY) === '1';
+      sessionStorage.removeItem(KEY);
+    } catch(e) {}
+    if (!window.navigation) return;
+    navigation.addEventListener('navigate', function(e) {
+      // A page that rewrites its own address, or is loaded again, goes nowhere.
+      if (e.navigationType === 'replace' || e.navigationType === 'reload') return;
+      const hand = byHand();
+      if (e.destination.sameDocument) window.__movedByHand = hand;
+      else if (hand) try { sessionStorage.setItem(KEY, '1'); } catch(err) {}
+    });
+  })();
+`;
+
+// Keeps a stream whose player is muted on its own page playing in the tray.
+// Chromium stops a video that has been muted from its start as soon as its page
+// goes out of sight, and Kick's and Twitch's players then drop the stream and
+// cannot be started from out there: such a cell stood still until the watch
+// loaded it again, minutes later. One that has had sound, for however short a
+// moment, plays on (measured on both).
+//
+// So every muted video gets that moment as it starts to play: before the window
+// can go anywhere, and again for the ones an ad break or a new player brings.
+// The mute is back before the page hears of it (volumechange is sent later), so
+// the user's own mute stays as it was. At a volume nobody can hear, because the
+// speaker button may be on; not at 0, which Chromium does not count.
+export const keepMutedPlayingScript = `
+  (function() {
+    if (window.__mutedKeeper) return;
+    window.__mutedKeeper = true;
+    const keep = function(v) {
+      if (v.tagName !== 'VIDEO' || !v.muted || v.paused || v.__keptPlaying) return;
+      const volume = v.volume;
+      v.volume = 0.0001;
+      v.muted = false;
+      v.muted = true;
+      v.volume = volume;
+      v.__keptPlaying = true;
+      // Where a page needs a click before it may have sound, that stops it.
+      if (v.paused) { const going = v.play(); if (going) going.catch(function() {}); }
+    };
+    // Media events do not bubble; on the way down the document sees them all.
+    document.addEventListener('playing', function(e) { keep(e.target); }, true);
+    document.querySelectorAll('video').forEach(keep);
+  })();
+`;
+
+// The id of the video a YouTube page's own player has and is not done with, else
+// ''. Asked before a new broadcast is loaded into a cell (refreshStreamTab in
+// multi-lurk.js). main/youtube-player.js asks pop-outs with the same script, and
+// a test holds the two together.
+export const playingVideoScript = `
+  (function() {
+    // The miniplayer goes on playing while the page shows something else.
+    if (!/^\\/(watch$|live\\/|(@|c\\/|channel\\/|user\\/)[^/]+\\/live\\/?$)/.test(location.pathname)) return '';
+    const player = document.getElementById('movie_player');
+    const video = player && player.querySelector('video');
+    // Nothing loaded: a countdown to the broadcast, an error, or a page that
+    // came up in the tray and never fetches the stream.
+    if (!video || video.readyState < 1 || video.ended) return '';
+    if (typeof player.getVideoData !== 'function' || player.getPlayerState() === 0) return '';
+    const data = player.getVideoData();
+    return (data && data.video_id) || '';
+  })();
+`;
+
+// Starts a player Chromium refused to start because it is muted and out of
+// sight. Only ever run while the app itself silences the cell.
+export const startPlaybackScript = `
+  (function() {
+    const v = document.querySelector('#video-player, [data-a-target="video-player"] video, #movie_player video') || document.querySelector('video');
+    if (!v || !v.paused) return;
+    v.muted = false;
+    const started = v.play();
+    if (started) started.catch(function() {});
   })();
 `;
 

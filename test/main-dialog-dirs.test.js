@@ -10,8 +10,12 @@ const os = require('os');
 const path = require('path');
 const { existingDir, firstExistingDir, extensionPickerDir } = require('../main/dialog-dirs');
 
+const madeDirs = [];
+test.after(() => { for (const d of madeDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
 function tree() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sl-dialog-dirs-'));
+  madeDirs.push(root);
   const exts = path.join(root, 'my-extensions');
   fs.mkdirSync(path.join(exts, 'ublock'), { recursive: true });
   fs.mkdirSync(path.join(exts, 'other'), { recursive: true });

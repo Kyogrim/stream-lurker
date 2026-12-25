@@ -6,6 +6,7 @@
 
 const SL = window.SLConnector;
 const deps = { fetch: window.fetch.bind(window), crypto: window.crypto };
+const store = { ...deps, storage: chrome.storage.local };
 
 const codeInput = document.getElementById('code');
 const dot = document.getElementById('dot');
@@ -20,6 +21,7 @@ let verified = false;
 let busy = false;
 let checkSeq = 0;
 let checkTimer = null;
+let settleTimer = null;
 let codeSaved = Promise.resolve(); // the worker reads the code from storage
 
 function setResult(msg, kind) {
@@ -63,7 +65,19 @@ async function refreshConnection() {
   try { app = await SL.findApp({ ...deps, code }); } catch (e) { app = { status: 'not-found' }; }
   if (seq !== checkSeq) return; // a newer check (the code changed) owns the status line
   applyConnection(app);
-  if (app.status === 'verified') resyncIfFixed(code).catch(() => {});
+  if (app.status !== 'verified') return;
+  settlePending();
+  resyncIfFixed(code).catch(() => {});
+}
+
+// A Connect whose popup closed before the app answered (see startConnect in
+// connector.js). While the app still works on it, it is asked again.
+async function settlePending() {
+  clearTimeout(settleTimer);
+  if (busy) return;
+  let running = [];
+  try { running = await SL.settleConnects(store); } catch (e) { /* the worker asks too */ }
+  if (running.length) settleTimer = setTimeout(settlePending, 2000);
 }
 
 // A stored auto-sync failure that this check shows is fixed (the right code
@@ -97,16 +111,22 @@ async function connect(platform) {
     setResult(`Reading ${name} cookies…`, null);
     const cookies = await SL.collectCookies(platform, chrome.cookies);
     if (!cookies.length) { setResult(`No ${name} cookies found. Open ${name} and log in there first.`, 'err'); return; }
-    const r = await SL.postImport({ ...deps, port: app.port, code: pairingCode, platform, cookies });
+    await codeSaved;
+    if ((await SL.settleConnects(store)).includes(platform)) {
+      setResult(`Stream Lurker is still checking the ${name} sign-in you sent a moment ago. The result shows below.`, null);
+      return;
+    }
+    const connectId = await SL.startConnect(store, platform);
+    // Missing while the browser still holds the manifest of connector 1.0 or
+    // 1.1, whose files the app has replaced. The next popup asks, then.
+    if (chrome.alarms) chrome.alarms.create(SL.CONNECT_ALARM, { delayInMinutes: 1 });
+    setResult(`Stream Lurker is signing in to ${name}… You can close this popup.`, null);
+    const r = await SL.postImport({ ...deps, port: app.port, code: pairingCode, platform, cookies, connectId });
+    await SL.finishConnect(store, platform, connectId, r, { shown: true });
     if (r.success) {
-      setResult(`✓ ${name} connected${r.username ? ' as ' + r.username : ''}${r.cookiesSet != null ? ` (${r.cookiesSet} cookies)` : ''}.`, 'ok');
-      // Keep this one refreshed from now on: a one-off snapshot goes stale as
-      // the platform rotates its tokens. A manual connect also lifts an in-app
-      // sign-out, so the worker may push it again.
-      await SL.updatePlatform(chrome.storage.local, platform, {
-        connected: true,
-        result: { kind: 'ok', cookiesSet: r.cookiesSet, at: Date.now() },
-      });
+      const who = `${r.username ? ' as ' + r.username : ''}${r.cookiesSet != null ? ` (${r.cookiesSet} cookies)` : ''}`;
+      if (r.verified === false) setResult(`${name} connected${who}, but not confirmed yet: Stream Lurker could not see it signed in. Check Platform Logins in the app in a while.`, null);
+      else setResult(`✓ ${name} connected${who}.`, 'ok');
     } else if (r.httpStatus === 403) {
       setResult(r.error || 'The app rejected the pairing code. Paste the current one from Stream Lurker.', 'err');
     } else {
@@ -117,13 +137,14 @@ async function connect(platform) {
   } finally {
     busy = false;
     updateButtons();
+    settlePending();
   }
 }
 
 // ── Auto-sync panel ──────────────────────────────────────────────────────────
 async function renderSync() {
   const state = await chrome.storage.local.get({
-    connectedPlatforms: [], lastResync: null, lastResyncStatus: '', lastResyncResults: {},
+    connectedPlatforms: [], lastResync: null, lastResyncStatus: '', lastResyncResults: {}, pendingConnects: {},
   });
   const view = SL.describeSync(state, Date.now());
   if (!syncNowBtn.dataset.running) {
@@ -148,7 +169,7 @@ async function renderSync() {
       stop.textContent = 'Stop';
       stop.title = `Stop auto-syncing ${row.name} from this browser. This does not sign you out of the app.`;
       stop.addEventListener('click', () => {
-        SL.updatePlatform(chrome.storage.local, row.platform, { connected: false, result: null });
+        SL.updatePlatform(chrome.storage.local, row.platform, { connected: false, result: null, pending: null });
       });
       el.append(stop);
     }

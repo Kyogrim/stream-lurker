@@ -6,7 +6,9 @@ const assert = require('node:assert/strict');
 const {
   placeholderName, isPlaceholderName, sameAccountName, hasKickSessionToken, youtubeAuthFingerprint,
   isNewYouTubeSignIn, youtubeRenameDecision, createAccountEpochs, createSyncTickets,
+  createManualImports, MANUAL_IMPORT_MAX_MS,
 } = require('../main/account-state');
+const { createClock } = require('./main-auth-fakes');
 const { kickNameToStore } = require('../main/kick-user');
 
 const ck = (name, value = 'v', domain = 'kick.com') => ({ name, value, domain });
@@ -136,11 +138,12 @@ test('F53 item 4: signed out and reconnected by hand while a re-sync ran still s
   assert.equal(r.refused, true);
 });
 
-test('F53 item 4: manual imports, other platforms and undisturbed re-syncs go through', async () => {
+test('F53 item 4: other platforms and undisturbed imports go through', async () => {
   const tickets = createSyncTickets();
   const blocked = new Set();
   const signOut = () => { blocked.add('twitch'); tickets.bump('twitch'); };
-  assert.equal((await simulatedImport({ tickets, blocked, auto: false, during: { resolve: signOut } })).ok, true, 'a click is the user deciding');
+  blocked.add('twitch'); // signed out before
+  assert.equal((await simulatedImport({ tickets, blocked, auto: false })).ok, true, 'a click is the user deciding');
   blocked.clear();
   const kick = await simulatedImport({ tickets, blocked, auto: true, platform: 'kick', during: { resolve: signOut } });
   assert.equal(kick.ok, true, 'a Twitch sign-out does not touch Kick');
@@ -163,7 +166,7 @@ test('r2-7 regression: a re-sync already running when a paste writes is ended, e
 
 test('r2-7 regression: a re-sync that arrives while a paste runs writes nothing', async () => {
   const tickets = createSyncTickets();
-  const blocked = new Set(['youtube']); // youtubePastesRunning > 0
+  const blocked = new Set(['youtube']); // manualImports.onTrial('youtube')
   const r = await simulatedImport({ tickets, blocked, auto: true, platform: 'youtube' });
   assert.equal(r.refused, true);
   assert.deepEqual(r.cookies, []);
@@ -187,7 +190,7 @@ test('r4-2: a ticket that has said no never says yes again, even once the block 
   const isBlocked = (p) => blocked.has(p);
   const ticket = tickets.take('youtube', { auto: true, isBlocked });
   assert.equal(ticket.valid(), true);
-  blocked.add('youtube'); // a paste starts (youtubePastesRunning > 0)
+  blocked.add('youtube'); // a paste starts (manualImports.onTrial('youtube'))
   assert.equal(ticket.valid(), false, 'the re-sync stops at its next cookie');
   blocked.delete('youtube'); // and fails before it ends anything for good
   assert.equal(ticket.valid(), false, 'so the stopped re-sync undoes instead of saving');
@@ -213,6 +216,95 @@ test('r4-2 regression: a re-sync stopped mid-write by a block that then lifts is
   blocked.delete('youtube');
   assert.deepEqual(written, ['SID', 'HSID']);
   assert.equal(ticket.valid(), false, 'ticket.undo(), not the account save');
+});
+
+test('a Sign Out while a sign-in by hand is still checked ends it, like it ends a re-sync', async () => {
+  for (const at of ['resolve', 'write']) {
+    const tickets = createSyncTickets();
+    const blocked = new Set();
+    const signOut = () => { blocked.add('twitch'); tickets.bump('twitch'); };
+    const r = await simulatedImport({ tickets, blocked, auto: false, during: { [at]: signOut } });
+    assert.equal(r.ok, undefined, at);
+    assert.deepEqual([r.cookies, r.account], [[], {}], at);
+  }
+});
+
+test('claim(): one import takes the platform over, every other one running for it ends', () => {
+  const tickets = createSyncTickets();
+  const isBlocked = () => false;
+  const sync = tickets.take('kick', { auto: true, isBlocked });
+  const click = tickets.take('kick', { auto: false, isBlocked });
+  const elsewhere = tickets.take('youtube', { auto: true, isBlocked });
+  click.claim();
+  assert.deepEqual([sync.valid(), click.valid(), elsewhere.valid()], [false, true, true]);
+  tickets.bump('kick'); // a Sign Out after it
+  assert.equal(click.valid(), false);
+  click.claim();
+  assert.equal(click.valid(), false, 'one that has said no does not get back in by claiming');
+});
+
+test('createManualImports: one sign-in by hand at a time per platform, on trial only once it claims the jar', () => {
+  const clock = createClock();
+  const manual = createManualImports({ timers: clock });
+  const first = manual.begin('youtube');
+  assert.equal(manual.begin('youtube'), null, 'a second one is turned away');
+  assert.equal(manual.onTrial('youtube'), false, 'nothing written yet');
+  assert.deepEqual([manual.running('youtube'), manual.running('kick')], [true, false]);
+  const kick = manual.begin('kick');
+  assert.ok(kick, 'other platforms do not wait');
+  first.claim();
+  assert.equal(manual.onTrial('youtube'), true);
+  assert.equal(manual.onTrial('kick'), false);
+  assert.equal(manual.takenFrom('youtube', first), false, 'its own cookies');
+  assert.equal(manual.takenFrom('youtube', null), true, 'as a re-sync sees it');
+  first.end();
+  assert.equal(manual.onTrial('youtube'), false);
+  assert.equal(first.current, false);
+  const second = manual.begin('youtube');
+  assert.ok(second);
+  first.end(); // twice does no harm to the next one
+  assert.equal(second.current, true);
+  second.end();
+  kick.end();
+  assert.equal(clock.pending(), 0, 'no timer left behind');
+});
+
+test('createManualImports: one that never ends lets go after a while, and says which platform', async () => {
+  const clock = createClock();
+  const abandoned = [];
+  const manual = createManualImports({ timers: clock, onAbandoned: (p) => abandoned.push(p) });
+  const lost = manual.begin('kick');
+  lost.claim();
+  await clock.advance(MANUAL_IMPORT_MAX_MS - 1);
+  assert.equal(manual.begin('kick'), null);
+  assert.deepEqual(abandoned, []);
+  await clock.advance(1);
+  assert.deepEqual(abandoned, ['kick']);
+  assert.equal(manual.running('kick'), false);
+  assert.equal(manual.onTrial('kick'), false);
+  const next = manual.begin('kick');
+  next.claim();
+  assert.equal(manual.takenFrom('kick', lost), true, 'the lost one must not clean up over it');
+  lost.end();
+  assert.equal(next.current, true);
+  next.end();
+  assert.equal(clock.pending(), 0);
+});
+
+test('createManualImports: a PC that sleeps through a check does not use up its time', async () => {
+  // Timers that were due while it slept all fire once, late: a wall clock would
+  // say the time is over, although the check had only seconds to run.
+  const fire = [];
+  const timers = { setTimeout: (fn) => { fire.push(fn); return fn; }, clearTimeout: () => {} };
+  let lost = 0;
+  const manual = createManualImports({ timers, maxMs: 60000, stepMs: 15000, onAbandoned: () => { lost++; } });
+  manual.begin('youtube');
+  fire.shift()(); // hours later
+  assert.equal(lost, 0);
+  assert.equal(manual.begin('youtube'), null, 'still its turn');
+  for (let i = 0; i < 3; i++) fire.shift()();
+  assert.equal(lost, 1, 'and still bounded');
+  assert.equal(fire.length, 0);
 });
 
 // r2-6: refreshPlaceholderAccountNames snapshots Kick before its cookie read.

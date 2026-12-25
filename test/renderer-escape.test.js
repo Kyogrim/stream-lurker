@@ -95,6 +95,14 @@ test('streamWebviewSrc: platform URLs only, whatever the username holds', async 
   assert.equal(streamWebviewSrc('unknown', 'x'), '');
 });
 
+test('10: a Kick cell opens the address the scan found the channel at', async () => {
+  const { streamWebviewSrc } = await load('src/stream-webview.js');
+  assert.equal(streamWebviewSrc('kick', 'UnderGames_Kick', { resolvedUrl: 'https://kick.com/undergames-kick' }), 'https://kick.com/undergames-kick');
+  assert.equal(streamWebviewSrc('kick', 'zullyy_cs'), 'https://kick.com/zullyy_cs');
+  assert.equal(streamWebviewSrc('kick', 'zullyy_cs', { resolvedUrl: '' }), 'https://kick.com/zullyy_cs');
+  assert.equal(streamWebviewSrc('kick', 'x', { resolvedUrl: 'https://kick.com.evil.example/x' }), '');
+});
+
 test('parseSavedClips keeps clip objects with an id and drops the rest', async () => {
   const { parseSavedClips } = await load('src/clips.js');
   assert.deepEqual(parseSavedClips(null), []);
