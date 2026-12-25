@@ -1056,19 +1056,17 @@ export const noteUserScript = `
       e.target.__pausedByHand = false;
       if (byHand()) playAsked();
     }, true);
-    // Kick sends no event for that key, so its handler for it says when. The one
-    // for Pause too, for a player that stands still already: they changed their
-    // mind before the stream was back. Only there: it takes the place of one of
-    // the browser's own functions.
+    // Kick sends no event for that key, so its handler for it says when. Only
+    // there: it takes the place of one of the browser's own functions. (Pause
+    // pressed after it, before the stream is back, cannot be known: Chromium
+    // keeps that key to itself while the player stands still.)
     const session = navigator.mediaSession;
     if (/(^|\\.)kick\\.com$/.test(location.hostname) && session && session.setActionHandler) {
       const set = session.setActionHandler;
       session.setActionHandler = function(type, fn) {
-        return set.call(session, type, (type !== 'play' && type !== 'pause') || typeof fn !== 'function' ? fn : function(details) {
-          const stop = type === 'pause';
-          document.querySelectorAll('video').forEach(function(v) { v.__pausedByHand = stop && v.paused; });
-          if (stop) window.__playAskedAt = 0;
-          else playAsked();
+        return set.call(session, type, type !== 'play' || typeof fn !== 'function' ? fn : function(details) {
+          document.querySelectorAll('video').forEach(function(v) { v.__pausedByHand = false; });
+          playAsked();
           return fn.call(this, details);
         });
       };
