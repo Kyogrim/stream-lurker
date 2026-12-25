@@ -8,6 +8,9 @@
 //   70      the follows list moves between Add and Monitored
 //   62      a Save button says when nothing reached the disk
 //   stats#1 Lurk Stats follows the platform switches at once
+//   pages D2 a new default quality is handed to the streams already open
+//   config D4, D5 a message is not hidden by the timer of the one before it,
+//           and the follows list says when a channel is not on disk
 // Runs the real src/settings.js, streamers.js and renderer.js on the fake DOM.
 // Run: node --test test/renderer-list-changes.test.js
 
@@ -68,7 +71,8 @@ function page() {
     <div id="follows-list-container"><div class="no-follows-message">${HINT}</div></div>`;
   for (const p of PLATFORMS) doc.add('input', `${p}-enabled-toggle`);
   for (const id of ['twitch-client-id', 'twitch-client-secret']) doc.add('input', id).value = '';
-  for (const id of ['save-general-settings', 'save-twitch-settings', 'import-config-btn']) doc.add('button', id);
+  doc.add('select', 'quality-select');
+  for (const id of ['save-general-settings', 'save-twitch-settings', 'export-config-btn', 'import-config-btn']) doc.add('button', id);
   doc.add('div', 'general-settings-success', 'success-msg hidden').textContent = 'Settings saved!';
   doc.add('div', 'twitch-settings-success', 'success-msg hidden').textContent = 'Twitch API keys saved!';
   doc.add('div', 'config-transfer-msg', 'success-msg hidden');
@@ -290,6 +294,73 @@ test('62: a Save button says why nothing reached the disk, and its own text agai
     // Anything but an explicit saved: false is an answer from before it existed.
     for (const answer of [true, {}, undefined]) { await click(answer); assert.equal(el.textContent, okText, String(answer)); }
   }
+});
+
+test('config D4: a message is not hidden by the timer of the one before it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const doc = start(cfg(S('twitch:alpha')));
+  const msg = doc.getElementById('config-transfer-msg');
+  api.exportConfig = async () => ({ success: true, filePath: 'x.json' });
+  api.importConfig = async () => ({ success: true, config: cfg(S('twitch:newone')), streamers: 1, skipped: 0, saveError: 'the disk is full' });
+  await doc.getElementById('export-config-btn').dispatch('click');
+  assert.equal(msg.textContent, 'Settings exported.');
+  t.mock.timers.tick(4500);
+  await importButton(doc);
+  t.mock.timers.tick(4500); // the export's 5 s are over
+  assert.ok(!msg.classList.contains('hidden'), 'the import message is still there to be read');
+  assert.match(msg.textContent, /not saved to disk yet: the disk is full/);
+  t.mock.timers.tick(500);
+  assert.ok(msg.classList.contains('hidden'));
+});
+
+test('config D5: the follows list says when an added channel is not on disk', async () => {
+  const doc = start(cfg(S('twitch:alpha')));
+  state.followsCache.twitch = ['zed', 'yan'];
+  follows.renderFollowsList();
+  const add = () => doc.querySelectorAll('.follows-sync-item button').find(b => /Add to Lurk/.test(b.textContent)).dispatch('click');
+  api.addStreamer = async (platform, username) => ({ success: true, streamers: [...state.currentConfig.streamers, ...S(`${platform}:${username}`)], saveError: 'the disk is full' });
+  await add();
+  assert.equal(logs.children.at(-1).textContent, '[System] Added streamer: zed from TWITCH follows, but not saved to disk yet: the disk is full.');
+  assert.deepEqual(state.currentConfig.streamers.map(s => s.username), ['alpha', 'zed'], 'on the page as in main');
+  api.addStreamer = async (platform, username) => ({ success: true, streamers: [...state.currentConfig.streamers, ...S(`${platform}:${username}`)] });
+  await add();
+  assert.equal(logs.children.at(-1).textContent, '[System] Added streamer: yan from TWITCH follows.');
+});
+
+test('pages D2: saving a new default quality, or importing one, hands it to the streams already open', async (t) => {
+  const { createStreamTab, closeAllStreamTabs } = await load('src/multi-lurk.js');
+  globalThis.CSS = { escape: s => String(s) };
+  const doc = start(cfg([], { defaultQuality: '160p' }));
+  doc.add('div', 'active-lurk-tabs');
+  doc.add('div', 'multi-lurk-grid', 'multi-lurk-grid');
+  t.after(() => closeAllStreamTabs());
+  createStreamTab('kick', 'open1');
+  const wv = doc.querySelector('webview');
+  const ran = [];
+  Object.assign(wv, { getURL: () => 'https://kick.com/open1', setAudioMuted() {}, executeJavaScript: async code => { ran.push(code); } });
+  await wv.dispatch('dom-ready');
+  ran.length = 0;
+  api.saveConfig = async () => ({ saved: true });
+  const save = async (q) => {
+    doc.getElementById('quality-select').value = q;
+    await doc.getElementById('save-general-settings').dispatch('click');
+    return ran.splice(0);
+  };
+  assert.deepEqual(await save('160p'), [], 'not changed: the player is left alone');
+  assert.deepEqual(await save('source'), ['window.__quality = "source";']);
+  assert.equal(state.currentConfig.defaultQuality, 'source');
+  assert.deepEqual(await save('source'), []);
+  // In effect although it is not on disk yet.
+  api.saveConfig = async () => ({ saved: false, error: 'the disk is full' });
+  assert.deepEqual(await save('360p'), ['window.__quality = "360p";']);
+  const imported = async (extra) => {
+    api.importConfig = async () => ({ success: true, config: cfg([], extra), streamers: 0, skipped: 0 });
+    await importButton(doc);
+    return ran.splice(0);
+  };
+  assert.deepEqual(await imported({ defaultQuality: '360p' }), []);
+  assert.deepEqual(await imported({ defaultQuality: '480p' }), ['window.__quality = "480p";']);
+  assert.deepEqual(await imported({}), ['window.__quality = "160p";'], 'a backup from before the setting existed');
 });
 
 test('68/70/33: the add form refuses a platform that is off, redraws the follows list, and says when the channel is not on disk', async (t) => {

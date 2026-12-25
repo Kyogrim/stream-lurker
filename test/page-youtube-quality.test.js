@@ -5,8 +5,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { makePage } = require('./page-fake-dom');
 
-let qualityAndTheaterScript;
-test.before(async () => { ({ qualityAndTheaterScript } = await import('../src/inject.js')); });
+let qualityAndTheaterScript, setQualityScript, autoQualityScript;
+test.before(async () => { ({ qualityAndTheaterScript, setQualityScript, autoQualityScript } = await import('../src/inject.js')); });
 
 const REAL_MENU = ['1080p Premium', '1080p60 HD', '720p60', '480p', '360p', '240p', '144p', 'Auto (720p)'];
 
@@ -21,6 +21,7 @@ function youtubePage({ options = REAL_MENU, theater = false, deadTheater = false
   const menu = player.appendChild(doc.el('div', { class: 'ytp-popup ytp-settings-menu' }, '', { left: 900, top: 200, width: 300, height: 400 }));
   menu.style.display = 'none';
   let current = 'Auto (720p)';
+  let opens = 0;
   const showMain = () => {
     menu.textContent = '';
     menu.appendChild(doc.el('div', { class: 'ytp-menuitem' }, 'Playback speedNormal'));
@@ -34,7 +35,7 @@ function youtubePage({ options = REAL_MENU, theater = false, deadTheater = false
     });
   };
   cog.addEventListener('click', () => {
-    if (menu.style.display === 'none') { showMain(); menu.style.display = ''; } else { menu.style.display = 'none'; }
+    if (menu.style.display === 'none') { opens++; showMain(); menu.style.display = ''; } else { menu.style.display = 'none'; }
   });
   // As on the live page since the title moved to data-tooltip-title.
   const size = player.appendChild(doc.el('button', { class: 'ytp-size-button ytp-button', title: '', 'data-tooltip-title': 'Theater mode (t)' }, '', { left: 1100, top: 680, width: 40, height: 40 }));
@@ -51,6 +52,8 @@ function youtubePage({ options = REAL_MENU, theater = false, deadTheater = false
     get theaterClicks() { return size.counts.click || 0; },
     hydrate() { doc.body.appendChild(flexy); },
     get selected() { return current; },
+    get opens() { return opens; },
+    select(label) { current = label; },
     get menuOpen() { return menu.style.display !== 'none'; },
     start(q) { page.run(qualityAndTheaterScript(q)); },
   };
@@ -82,6 +85,68 @@ test('Source falls back to Auto only when no row carries a resolution', async ()
   p.start('source');
   await p.clock.advance(10_000);
   assert.equal(p.selected, 'Auto');
+});
+
+test('a new default quality reaches a playing stream; the same one again does not touch it', async () => {
+  const p = youtubePage({ theater: true });
+  p.start('160p');
+  await p.clock.advance(60_000);
+  for (const [quality, picked, saved] of [['source', '1080p60 HD', 'highres'], ['360p', '360p', 'small'], ['160p', '144p', 'tiny']]) {
+    p.run(setQualityScript(quality));
+    await p.clock.advance(60_000);
+    assert.equal(p.selected, picked, quality);
+    assert.equal(JSON.parse(p.store.get('yt-player-quality')).data, saved);
+  }
+  assert.equal(p.opens, 4);
+  p.select('480p'); // by hand
+  p.run(setQualityScript('160p'));
+  await p.clock.advance(60_000);
+  assert.equal(p.selected, '480p');
+  assert.equal(p.opens, 4);
+});
+
+test('a quality saved while the menu is being walked is picked right after it', async () => {
+  const p = youtubePage({ theater: true });
+  p.start('160p');
+  await p.clock.advance(3100); // the settings menu is open, the row not clicked yet
+  assert.equal(p.menuOpen, true);
+  p.run(setQualityScript('source'));
+  await p.clock.advance(30_000);
+  assert.equal(p.selected, '1080p60 HD');
+  assert.equal(p.menuOpen, false);
+});
+
+test('auto quality off leaves the stream alone, and on again caps it, at the quality saved meanwhile', async () => {
+  const p = youtubePage({ theater: true });
+  p.start('160p');
+  await p.clock.advance(10_000);
+  p.run(autoQualityScript(false));
+  p.select('480p'); // by hand
+  p.run(setQualityScript('360p'));
+  await p.clock.advance(5 * 60_000);
+  assert.equal(p.selected, '480p');
+  assert.equal(p.opens, 1);
+  p.run(autoQualityScript(true));
+  await p.clock.advance(10_000);
+  assert.equal(p.selected, '360p');
+  // Off and on between two ticks, and with the quality the page already set.
+  p.select('480p');
+  p.run(autoQualityScript(false));
+  p.run(autoQualityScript(true));
+  await p.clock.advance(20_000);
+  assert.equal(p.selected, '360p');
+});
+
+test('the page starts over by itself after a tick with auto quality off, as Twitch and Kick do', async () => {
+  const p = youtubePage({ theater: true });
+  p.start('160p');
+  await p.clock.advance(10_000);
+  p.ctx.__autoQualityDisabled = true;
+  await p.clock.advance(6000);
+  p.select('480p');
+  p.ctx.__autoQualityDisabled = false;
+  await p.clock.advance(20_000);
+  assert.equal(p.selected, '144p');
 });
 
 // Finding 17: the button's title is empty now, so the old test on it never

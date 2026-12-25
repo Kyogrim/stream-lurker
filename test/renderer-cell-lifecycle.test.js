@@ -12,6 +12,8 @@
 //   F88  main closing a stream doesn't move a user off a static tab
 //   F49  a dashed username's sidebar tab shows its own cell
 //   G1.4 the quality script is injected on exact platform hosts only
+//   pages D2/D3  a new default quality reaches the streams already open, and
+//        the auto quality button starts the pick over
 // Run: node --test test/renderer-cell-lifecycle.test.js
 
 'use strict';
@@ -736,6 +738,70 @@ test('G1.4: the quality script goes into exact platform hosts only', async (t) =
 });
 
 // ── F42 ─────────────────────────────────────────────────────────────────────
+
+// ── A new default quality ───────────────────────────────────────────────────
+
+const qualityCalls = wv => wv.log.filter(e => e[0] === 'exec' && /^window\.__quality = /.test(e[1])).map(e => e[1]);
+
+test('pages D2: a new default quality goes to every open page that was given another one, and only then', async () => {
+  reset();
+  const cells = [openCell('twitch', 'one'), openCell('kick', 'two'), openCell('youtube', 'three')];
+  const off = openCell('twitch', 'byhand');
+  await off.cell.querySelector('.quality-toggle-btn').dispatch('click');
+  const loading = openCell('twitch', 'loading');
+  const elsewhere = openCell('youtube', 'consent', 'https://consent.youtube.example/');
+  const dead = openCell('kick', 'dead');
+  for (const { wv } of [...cells, off, elsewhere, dead]) await wv.dispatch('dom-ready');
+  await dead.wv.dispatch('render-process-gone', { details: { reason: 'crashed' } });
+  // Ghosted and popped-out copies are open streams like any other.
+  await cells[1].cell.querySelector('.ghost-mode-btn').dispatch('click');
+  cells[2].cell.dataset.poppedOut = 'true';
+  const all = [...cells, off, loading, elsewhere, dead];
+  const sent = () => all.map(({ wv }) => { const c = qualityCalls(wv); wv.log.length = 0; return c.length ? c.join() : '-'; });
+  sent();
+
+  // Saved with the same quality: no page is called at all.
+  ml.applyDefaultQuality();
+  assert.ok(all.every(({ wv }) => wv.log.length === 0));
+
+  consoleEl.children = [];
+  state.currentConfig.defaultQuality = 'source';
+  // Between dom-ready and the end of the load Electron holds the call; a page
+  // that got the old quality at dom-ready must not be passed over.
+  cells[0].wv.isLoadingMainFrame = () => true;
+  ml.applyDefaultQuality();
+  const set = 'window.__quality = "source";';
+  assert.deepEqual(sent(), [set, set, set, set, '-', '-', '-']);
+  assert.deepEqual(logs(), ['[Quality] Default quality is now Source. Switching 3 open streams to it.'], 'the one switched off is not counted');
+  ml.applyDefaultQuality();
+  assert.deepEqual(sent(), ['-', '-', '-', '-', '-', '-', '-'], 'once');
+
+  // The others get the current one with their next page.
+  for (const { wv } of [loading, dead]) {
+    await wv.dispatch('dom-ready');
+    assert.ok(wv.log.some(e => e[0] === 'exec' && e[1].includes('window.__quality = "source";')));
+  }
+  // Being put back in the document: the call throws, and the others still get theirs.
+  cells[0].wv.executeJavaScript = () => { throw new Error('The WebView must be attached to the DOM'); };
+  state.currentConfig.defaultQuality = '360p';
+  sent();
+  ml.applyDefaultQuality();
+  assert.equal(sent()[1], 'window.__quality = "360p";');
+});
+
+test('pages D3: the auto quality button starts the pick over, however short it was off', async () => {
+  reset();
+  const { cell, wv } = openCell('youtube', '@chan', 'https://www.youtube.com/@chan/live');
+  await wv.dispatch('dom-ready');
+  wv.log.length = 0;
+  const btn = cell.querySelector('.quality-toggle-btn');
+  await btn.dispatch('click');
+  await btn.dispatch('click');
+  assert.deepEqual(wv.log.map(e => e[1]), [inject.autoQualityScript(false), inject.autoQualityScript(true)]);
+  assert.match(inject.autoQualityScript(true), /__qualitySet = null.*__autoQualityDisabled = false/);
+  assert.equal(cell.dataset.autoQualityDisabled, 'false');
+  assert.deepEqual(state.currentConfig.disabledAutoQuality, {});
+});
 
 test('F42 policy: theaterKeyDecision', async () => {
   const { theaterKeyDecision, ALT_T_PER_PAGE } = await load('src/theater-key.js');

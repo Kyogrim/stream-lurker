@@ -5,8 +5,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { makePage } = require('./page-fake-dom');
 
-let qualityAndTheaterScript;
-test.before(async () => { ({ qualityAndTheaterScript } = await import('../src/inject.js')); });
+let qualityAndTheaterScript, setQualityScript, autoQualityScript;
+test.before(async () => { ({ qualityAndTheaterScript, setQualityScript, autoQualityScript } = await import('../src/inject.js')); });
 
 // A Kick player: settings cog opening a bottom-right menu of rendition rows,
 // and a theater button. Options model the page:
@@ -257,14 +257,16 @@ test('a grid relayout right after a theater click that did nothing is not taken 
 //   Clicking Quality refills the same menu node with a Back row (which also
 //   says Quality) and the renditions; the top one asks for a login.
 // - A closed menu leaves the page when its closing animation ends, which takes
-//   a painted page, and the cog does nothing while it is still there.
+//   a painted page, and the cog does nothing while it is still there. It goes by
+//   the animationend event, and takes one from a script as well.
 // - The theater button reads the same on and off; [data-theatre] has the state.
 // Options:
 //   painted     false for a cell nobody is looking at
 //   decoding    false: no new frames, and videoHeight keeps its old value
 //   failFirst   the first menu opens without a Quality row
 //   theaterBtn  false for a player that has none
-function liveKickPage({ painted = true, decoding = true, failFirst = false, theaterBtn = true, height = 720 } = {}) {
+//   deafMenu    the closed menu ignores an animationend event from a script
+function liveKickPage({ painted = true, decoding = true, failFirst = false, theaterBtn = true, deafMenu = false, height = 720 } = {}) {
   const page = makePage({ host: 'kick.com', pathname: '/streamer' });
   const { doc, clock } = page;
   const stats = { opens: 0, moves: 0, theaterClicks: 0, logins: 0, backs: 0, infoClicks: 0, picks: [] };
@@ -312,6 +314,12 @@ function liveKickPage({ painted = true, decoding = true, failFirst = false, thea
   const openMenu = (cog) => {
     stats.opens++;
     menu = player.appendChild(doc.el('div', { role: 'menu', id: 'kick-menu-1', 'data-state': 'open' }, '', { left: 700, top: 190, width: 200, height: 200 }));
+    menu.style.animationName = 'slideDownAndFade';
+    menu.addEventListener('animationend', (ev) => {
+      if (deafMenu || ev.animationName !== 'slideDownAndFade' || menu.getAttribute('data-state') !== 'closed') return;
+      menu.remove();
+      menu = null;
+    });
     cog.setAttribute('aria-controls', 'kick-menu-1');
     cog.setAttribute('aria-expanded', 'true');
     if (!(failFirst && stats.opens === 1)) {
@@ -356,6 +364,7 @@ function liveKickPage({ painted = true, decoding = true, failFirst = false, thea
     get theaterOn() { return main.getAttribute('data-theatre') === 'true'; },
     get attempts() { return page.ctx.__qualityState ? page.ctx.__qualityState.attempts : 0; },
     paint() { painted = true; },
+    setQuality(label) { current = label; setHeight = Number(/\d+/.exec(label)[0]); },
     decode() { decoding = true; },
     start(quality) { page.run(qualityAndTheaterScript(quality)); },
   };
@@ -384,7 +393,7 @@ test('finding 13: Source signed out takes 720p60 and never opens the login dialo
 });
 
 test('inject#1: no attempt is spent while a closed menu cannot leave the page, and the next one works', async () => {
-  const p = liveKickPage({ painted: false, failFirst: true });
+  const p = liveKickPage({ painted: false, failFirst: true, deafMenu: true });
   p.start('160p');
   await p.clock.advance(60 * 60_000);
   assert.equal(p.attempts, 1, 'an hour in the background costs one attempt');
@@ -396,6 +405,46 @@ test('inject#1: no attempt is spent while a closed menu cannot leave the page, a
   assert.equal(p.selected, '160p');
   await p.clock.advance(5000);
   assert.match(p.logText('[Kick Quality]').at(-1), /Quality set to 160p on \/streamer/);
+});
+
+test('a closed menu left behind in a background cell is let go, so the next attempt does not wait for the user', async () => {
+  const p = liveKickPage({ painted: false, failFirst: true });
+  p.start('160p');
+  await p.clock.advance(60_000);
+  assert.equal(p.selected, '160p');
+  assert.equal(p.attempts, 2);
+  assert.equal(p.stats.opens, 2);
+});
+
+test('a new default quality reaches a playing stream, each time with one walk through the menu', async () => {
+  // Saved with the Settings tab in front, so the cell is not painted either.
+  for (const painted of [true, false]) {
+    const p = liveKickPage({ painted });
+    p.start('160p');
+    await p.clock.advance(60_000);
+    for (const [quality, picked] of [['source', '720p60'], ['360p', '360p'], ['160p', '160p']]) {
+      p.run(setQualityScript(quality));
+      await p.clock.advance(60_000);
+      assert.equal(p.selected, picked, `${quality}, painted: ${painted}`);
+    }
+    assert.deepEqual(p.stats.picks, ['160p', '720p60', '360p', '160p']);
+    assert.equal(p.stats.opens, 4);
+    // The same quality again is no reason to touch the player.
+    p.run(setQualityScript('160p'));
+    await p.clock.advance(60_000);
+    assert.equal(p.stats.opens, 4);
+  }
+});
+
+test('auto quality off and on between two ticks caps a hand-picked stream again', async () => {
+  const p = liveKickPage();
+  p.start('160p');
+  await p.clock.advance(60_000);
+  p.setQuality('480p');
+  p.run(autoQualityScript(false));
+  p.run(autoQualityScript(true));
+  await p.clock.advance(10_000);
+  assert.equal(p.selected, '160p');
 });
 
 test('cells#3: a background cell that stopped decoding is not reported as a pick that failed', async () => {
