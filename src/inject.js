@@ -60,11 +60,14 @@ export function isQualityLabel(text) {
 
 // Per-channel attempt budget for the menu-driven quality pickers (Twitch,
 // Kick). st is the previous state or null; obs is { key, quality, now,
-// videoHeight }. Keyed on the pathname, not the document: raids and in-page
-// channel switches keep the document, and a document-wide latch would skip
-// the next channel. Once a channel resolves or gives up, videoHeight is
-// ignored: ads and stream restarts report other heights and must not restart
-// the menu loop. Returns { st, action: idle|attempt|resolved|gaveup, log }.
+// videoHeight, decoding, menuStuck }. Keyed on the pathname, not the document:
+// raids and in-page channel switches keep the document, and a document-wide
+// latch would skip the next channel. Once a channel resolves or gives up,
+// videoHeight is ignored: ads and stream restarts report other heights and must
+// not restart the menu loop. decoding false means the video produced no frame
+// since the last tick, so videoHeight says nothing about a pick just made.
+// menuStuck true means the settings menu cannot open now, so a try would only
+// burn budget. Returns { st, action: idle|attempt|resolved|gaveup, log }.
 export function qualityStep(st, obs) {
   // Wait before attempt 2, 3, ...: four quick tries, then minutes apart so a
   // long pre-roll ad cannot use up the whole budget, then give up (~18 min).
@@ -89,6 +92,12 @@ export function qualityStep(st, obs) {
       st.resolved = true;
       return { st: st, action: 'resolved', log: 'Quality set to ' + p.label + ' on ' + st.key + '.' };
     }
+    // A cell nobody is looking at stops decoding and keeps reporting the old
+    // height: the wait for the new one starts when frames come in again.
+    if (obs.decoding === false) {
+      st.pending = Object.assign({}, p, { at: obs.now });
+      return { st: st, action: 'idle', log: '' };
+    }
     if (obs.now - p.at < VERIFY_MS) return { st: st, action: 'idle', log: '' };
     st.pending = null;
     st.lastFail = 'the player stayed at ' + obs.videoHeight + 'p after picking ' + p.label;
@@ -103,6 +112,7 @@ export function qualityStep(st, obs) {
       log: 'Giving up on ' + st.quality + ' for ' + st.key + ' after ' + st.attempts + ' attempts (' + (st.lastFail || 'no reason recorded') + ').' };
   }
   if (st.attempts > 0 && obs.now - st.lastAt < RETRY_MS[st.attempts - 1]) return { st: st, action: 'idle', log: log };
+  if (obs.menuStuck) return { st: st, action: 'idle', log: log };
   st.attempts += 1;
   st.lastAt = obs.now;
   return { st: st, action: 'attempt', log: log };
@@ -285,10 +295,20 @@ export function qualityAndTheaterScript(quality) {
         return true;
       };
 
+      // Whether the video produced a frame since the last tick (see
+      // qualityStep). A player that swapped its <video> counts from the next one.
+      const decodedSinceLastTick = (video) => {
+        if (!video || !video.getVideoPlaybackQuality) return true;
+        const last = window.__qualityFrames;
+        const total = video.getVideoPlaybackQuality().totalVideoFrames;
+        window.__qualityFrames = { video: video, total: total };
+        return !!last && last.video === video && total > last.total;
+      };
+
       // One attempt budget per channel for Twitch and Kick: resolve once, or
       // give up after a few failed rounds, instead of reopening the settings
       // menu every 15s for the life of the cell. Logs only on state changes.
-      const runQuality = async (tag, walk) => {
+      const runQuality = async (tag, walk, menuStuck) => {
         if (window.__autoQualityDisabled) {
           // Re-enabling auto quality later should cap again from scratch.
           window.__qualityState = null;
@@ -298,7 +318,8 @@ export function qualityAndTheaterScript(quality) {
         const video = document.querySelector('video');
         const step = qualityStep(window.__qualityState, {
           key: window.location.pathname, quality: quality, now: Date.now(),
-          videoHeight: video ? video.videoHeight : 0
+          videoHeight: video ? video.videoHeight : 0,
+          decoding: decodedSinceLastTick(video), menuStuck: !!menuStuck
         });
         window.__qualityState = step.st;
         if (step.log) console.log('[' + tag + '] ' + step.log);
@@ -522,16 +543,56 @@ export function qualityAndTheaterScript(quality) {
           } catch(e){}
         }, 3000);
       } else if (window.location.host.includes('kick.com')) {
-        setInterval(() => {
+        // Kick takes a closed menu out of the page when its closing animation
+        // ends, and will not open it again before that. In a cell that is not
+        // being painted (app in the tray, another tab in front) the animation
+        // never runs, so our own last menu is still there, closed.
+        const kickMenuStuck = () => {
+          const menu = window.__kickMenuNode;
+          return !!menu && menu.isConnected && menu.getAttribute('data-state') === 'closed';
+        };
+
+        // Kick puts the player's controls in the page when the mouse moves over
+        // it, and takes them out again after 3 s. Resolves to the player's box.
+        const showControls = async (player) => {
+          const playerContainer = player.parentElement.closest('[id*="player"], [class*="player"], [class*="Player"]') || player.parentElement;
+          const rect = playerContainer.getBoundingClientRect();
+          const centerX = Math.round(rect.left + rect.width / 2) || 100;
+          const centerY = Math.round(rect.top + rect.height / 2) || 100;
+          ['mouseenter', 'mouseover', 'mousemove'].forEach(type => {
+            const ev = new MouseEvent(type, { view: window, bubbles: true, cancelable: true, clientX: centerX, clientY: centerY });
+            playerContainer.dispatchEvent(ev);
+            player.dispatchEvent(ev);
+          });
+          await sleep(100);
+          return playerContainer;
+        };
+
+        const findTheaterButton = () => document.querySelector('button[data-testid="video-player-theatre-mode"], button[aria-label*="theater" i], button[title*="theater" i], button[aria-label*="theatre" i], button[title*="theatre" i]');
+
+        // Ticks that may bring the controls up to look for the theater button. A
+        // player that has none would otherwise hold them over the stream for good.
+        const MAX_THEATER_LOOKS = 20;
+
+        setInterval(async () => {
           try {
             const tstate = window.__kickTheaterState;
-            if (!tstate || !tstate.done) {
-              const tbtn = document.querySelector('button[aria-label*="theater" i], button[title*="theater" i], button[aria-label*="theatre" i], button[title*="theatre" i]');
+            // Not during a quality attempt: a click beside its menu closes it.
+            if ((!tstate || !tstate.done) && !window.__qualityBusy) {
+              // The page's own state: the button reads the same on and off.
+              const inTheater = !!document.querySelector('[data-theatre="true"]');
+              let tbtn = findTheaterButton();
+              const video = document.querySelector('video');
+              if (!tbtn && !inTheater && video && video.videoHeight > 0 && (window.__kickTheaterLooks || 0) < MAX_THEATER_LOOKS) {
+                window.__kickTheaterLooks = (window.__kickTheaterLooks || 0) + 1;
+                await showControls(video);
+                tbtn = findTheaterButton();
+              }
               const tlabel = tbtn ? ((tbtn.getAttribute('aria-label') || '') + ' ' + (tbtn.getAttribute('title') || '')).toLowerCase() : '';
               const ticon = tbtn ? tbtn.querySelector('path') : null;
               const tstep = theaterStep(tstate, {
-                found: !!tbtn,
-                on: !!tbtn && (tbtn.getAttribute('aria-pressed') === 'true' || /exit|leave|normal|default|close|quit|disable/.test(tlabel)),
+                found: !!tbtn || inTheater,
+                on: inTheater || !!tbtn && (tbtn.getAttribute('aria-pressed') === 'true' || /exit|leave|normal|default|close|quit|disable/.test(tlabel)),
                 // What a real toggle changes on the button: label, pressed
                 // state, icon. Not the video's width: the grid relays out
                 // whenever another cell opens, and that confirmed clicks that
@@ -546,21 +607,7 @@ export function qualityAndTheaterScript(quality) {
 
           runQuality('Kick Quality', async (st, player) => {
             const targetQuality = quality;
-
-            const playerContainer = player.parentElement.closest('[id*="player"], [class*="player"], [class*="Player"]') || player.parentElement;
-
-            if (playerContainer) {
-              const rect = playerContainer.getBoundingClientRect();
-              const centerX = Math.round(rect.left + rect.width / 2) || 100;
-              const centerY = Math.round(rect.top + rect.height / 2) || 100;
-              ['mouseenter', 'mouseover', 'mousemove'].forEach(type => {
-                const ev = new MouseEvent(type, { view: window, bubbles: true, cancelable: true, clientX: centerX, clientY: centerY });
-                playerContainer.dispatchEvent(ev);
-                player.dispatchEvent(ev);
-              });
-            }
-
-            await new Promise(r => setTimeout(r, 100));
+            const playerContainer = await showControls(player);
 
             const findSettingsCog = () => {
               if (!playerContainer) return null;
@@ -674,176 +721,71 @@ export function qualityAndTheaterScript(quality) {
 
             if (!cog) return { fail: 'settings button not found' };
 
-            // Returns the visible rows and the menu element they came from, so
-            // closing can check that exact element instead of re-running this
-            // loose match, whose last fallback hits ordinary text near the cog.
-            const findActiveMenu = (clickTarget) => {
-              const playerRect = player.getBoundingClientRect();
-              const viewportHeight = window.innerHeight;
-              const viewportWidth = window.innerWidth;
-
-              const containers = Array.from(document.querySelectorAll('div, [role="dialog"], [role="menu"], [class*="drawer"], [class*="sheet"], [class*="bottom"]'));
-              for (const container of containers) {
-                if (isChatElement(container)) continue;
-                const rect = container.getBoundingClientRect();
-                if (rect.width === 0 || rect.height === 0) continue;
-                if (rect.width > viewportWidth * 0.95 && rect.height > viewportHeight * 0.95) continue;
-
-                const isAtBottom = (rect.bottom >= viewportHeight - 50) && (rect.top > viewportHeight * 0.4);
-                const hasDrawerClass = /(drawer|sheet|bottom|dialog|popup|modal)/i.test(container.className || '');
-                const hasMenuRole = container.getAttribute('role') === 'menu' || container.getAttribute('role') === 'dialog';
-
-                if (isAtBottom && (hasDrawerClass || hasMenuRole || container.querySelectorAll('button, [role="button"], [role="menuitem"]').length > 0)) {
-                  const text = (container.textContent || '').toLowerCase();
-                  if (/quality|calidad|qualité|qualität|qualidade|qualità|качество|质量|品質|720|1080|160|360|480|auto|source/i.test(text)) {
-                    const items = Array.from(container.querySelectorAll('button, [role="menuitem"], [role="menuitemradio"], [role="button"], a, li, div, span'));
-                    return { node: container, items: items.filter(el => {
-                      const r = el.getBoundingClientRect();
-                      return r.width > 0 && r.height > 0 && el.textContent.trim().length > 0;
-                    }) };
-                  }
-                }
-              }
-
-              if (clickTarget) {
-                const targetRect = clickTarget.getBoundingClientRect();
-                let bestContainer = null;
-                let minDistance = Infinity;
-
-                const menuContainers = Array.from(document.querySelectorAll('[role="menu"], [class*="menu"], [class*="Menu"], [class*="popover"], [class*="Popover"], [class*="dropdown"], [class*="Dropdown"]'));
-                menuContainers.forEach(container => {
-                  if (isChatElement(container)) return;
-                  const rect = container.getBoundingClientRect();
-                  if (rect.width === 0 || rect.height === 0 || rect.width > playerRect.width * 0.8 || rect.height > playerRect.height * 0.8) return;
-                  if (container === clickTarget || clickTarget.contains(container)) return;
-
-                  const dx = (rect.left + rect.width / 2) - (targetRect.left + targetRect.width / 2);
-                  const dy = (rect.top + rect.height / 2) - (targetRect.top + targetRect.height / 2);
-                  const dist = Math.sqrt(dx * dx + dy * dy);
-
-                  if (dist < minDistance && dist < Math.max(playerRect.width, playerRect.height) * 0.6) {
-                    minDistance = dist;
-                    bestContainer = container;
-                  }
-                });
-
-                if (bestContainer) {
-                  const items = Array.from(bestContainer.querySelectorAll('button, [role="menuitem"], [role="menuitemradio"], [role="button"], a, li, div, span'));
-                  return { node: bestContainer, items: items.filter(el => {
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0 && el.textContent.trim().length > 0;
-                  }) };
-                }
-              }
-
-              const allVisible = Array.from(document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="menuitemradio"], div, span'));
-              return { node: null, items: allVisible.filter(el => {
-                if (isChatElement(el)) return false;
-                if (clickTarget && (el === clickTarget || clickTarget.contains(el))) return false;
-                const rect = el.getBoundingClientRect();
-                if (rect.width === 0 || rect.height === 0) return false;
-
-                if (clickTarget) {
-                  const targetRect = clickTarget.getBoundingClientRect();
-                  const dx = (rect.left + rect.width / 2) - (targetRect.left + targetRect.width / 2);
-                  const dy = (rect.top + rect.height / 2) - (targetRect.top + targetRect.height / 2);
-                  if (Math.sqrt(dx * dx + dy * dy) > 400) return false;
-                }
-
-                const txt = el.textContent.toLowerCase().trim();
-                return /quality|calidad|qualité|qualität|qualidade|qualità|качество|质量|品質|720p|1080p|480p|360p|160p/i.test(txt);
-              }) };
-            };
-
-            const isContainerElement = (el) => !!el.querySelector('button, [role="button"], [role="menuitem"], [role="menuitemradio"]');
-
-            const isChecked = (el) => {
-              const on = (n) => !!n && (n.getAttribute('aria-checked') === 'true' || n.getAttribute('aria-selected') === 'true' || n.getAttribute('data-state') === 'checked');
-              if (on(el) || on(el.closest('[role="menuitemradio"], [role="option"]'))) return true;
-              const input = el.querySelector('input[type="radio"]');
-              return !!(input && input.checked);
-            };
-
-            // Ranks what the menu actually offers (see pickRendition): the old
-            // text match took the first row containing "auto" for Source, and
-            // had nothing to pick on a channel without the target rendition.
-            const pickFrom = (items) => {
-              const rows = items.filter(el => !isContainerElement(el));
-              const labels = rows.map(el => {
-                const txt = el.textContent.trim();
-                return txt.length < 12 ? txt : '';
-              });
-              const idx = pickRendition(labels, targetQuality);
-              if (idx < 0) return null;
-              const row = rows[idx];
-              const r = parseRendition(labels[idx]);
-              const checked = isChecked(row);
-              if (!checked) directClick(row);
-              return { label: labels[idx], height: targetQuality === 'source' || !r ? null : r.height, checked: checked };
-            };
-
-            // Whatever the loose match finds while the menu is still shut is
-            // page furniture (a control bar with "Auto" in it), visible either
-            // way, so it can never prove the menu is open.
-            const furniture = findActiveMenu(cog).node;
+            // Only the menu this cog opened: the element it names in
+            // aria-controls, or a menu-role element the click brought up. Never
+            // page text (the channel info under the player holds "auto", "160").
             const before = shownMenus();
+            const ownMenu = () => {
+              const id = (cog.getAttribute('aria-controls') || '').trim().split(/\\s+/)[0];
+              const named = id ? document.getElementById(id) : null;
+              if (isShown(named)) return named;
+              const fresh = shownMenus().filter(n => n.getAttribute('role') === 'menu' && before.indexOf(n) < 0);
+              return fresh[fresh.length - 1] || null;
+            };
+            // Rows that are a rendition and nothing else: "1080p60 / Login
+            // required" opens the login dialog over the stream when clicked.
+            const renditionRows = (menu) => Array.from(menu.querySelectorAll('[role="menuitemradio"]'))
+              .map(el => ({ el: el, label: el.textContent.trim() }))
+              .filter(r => /^\\d{3,4}p(\\d{2,3})?(\\s*\\((source|original)\\))?$/i.test(r.label));
+            let seen = null;
             directClick(cog);
-            await new Promise(r => setTimeout(r, 400));
-
-            const opened = [];
-            let picked = null;
             try {
-              const menu = findActiveMenu(cog);
-              opened.push(menu.node);
-              const menuItems = menu.items;
-
-              const hasResolutionsDirectly = menuItems.some(el => {
-                if (isContainerElement(el)) return false;
-                const txt = el.textContent.toLowerCase().trim();
-                if (txt.length >= 12) return false;
-                return /^(auto|source|\\d{3,4}p(\\d{2})?)$/i.test(txt) || (/\\d{3,4}/.test(txt) && (txt.includes('p') || txt.includes('auto') || txt.includes('source')));
-              });
-
-              if (hasResolutionsDirectly) {
-                picked = pickFrom(menuItems);
-              } else {
-                const qualityMenuItem = menuItems.find(el => {
-                  if (isContainerElement(el)) return false;
-                  const txt = el.textContent.toLowerCase().trim();
-                  if (txt.length >= 12) return false;
-                  return /quality|calidad|qualité|qualität|qualidade|qualità|качество|质量|品質/i.test(txt) && txt.length < 30;
-                });
-                if (qualityMenuItem) {
-                  directClick(qualityMenuItem);
-                  await new Promise(r => setTimeout(r, 400));
-                  const sub = findActiveMenu(qualityMenuItem);
-                  opened.push(sub.node);
-                  picked = pickFrom(sub.items);
-                } else {
-                  picked = pickFrom(menuItems);
+              seen = await waitFor(ownMenu, 3000);
+              if (!seen) return { fail: 'the settings menu did not open' };
+              let rows = renditionRows(seen);
+              if (!rows.length) {
+                // The rows are one level down, and replace the menu's content in
+                // place. Looked up once: the sub-view's "Back" row says Quality too.
+                const entry = Array.from(seen.querySelectorAll('[role="menuitem"]')).find(el => isQualityLabel(el.textContent));
+                if (entry) {
+                  directClick(entry);
+                  rows = await waitFor(() => {
+                    const m = ownMenu();
+                    if (m) seen = m;
+                    const r = m ? renditionRows(m) : [];
+                    return r.length ? r : null;
+                  }, 3000) || [];
                 }
               }
+              const idx = pickRendition(rows.map(r => r.label), targetQuality);
+              if (idx < 0) return { fail: 'no quality option fits ' + targetQuality };
+              const row = rows[idx];
+              const r = parseRendition(row.label);
+              const checked = row.el.getAttribute('aria-checked') === 'true' || row.el.getAttribute('data-state') === 'checked';
+              if (!checked) directClick(row.el);
+              return { picked: { label: row.label, height: targetQuality === 'source' || !r ? null : r.height, checked: checked } };
             } finally {
               await new Promise(r => setTimeout(r, 250));
-              const real = opened.filter(n => n && n !== furniture);
-              // The loose match can come back with nothing but furniture; a
-              // menu-role element the cog click brought up is then the
-              // concrete node to close.
-              const fresh = shownMenus().filter(n => before.indexOf(n) < 0);
-              await closeMenu(cog, real.slice().reverse().find(isShown) || real[real.length - 1] || fresh[fresh.length - 1] || null, directClick);
+              await closeMenu(cog, seen, directClick);
+              if (seen) window.__kickMenuNode = seen;
             }
-            return picked ? { picked: picked } : { fail: 'no quality option fits ' + targetQuality };
-          });
+          }, kickMenuStuck());
         }, 3000);
       } else if (window.location.host.includes('youtube.com')) {
         setInterval(() => {
           try {
             if (!window.__youtubeTheaterSet) {
               const tbtn = document.querySelector('.ytp-size-button');
-              if (tbtn) {
-                if (tbtn.title && tbtn.title.toLowerCase().includes('theater')) tbtn.click();
-                window.__youtubeTheaterSet = true;
-              }
+              // The page state, not the button's label. ytd-watch-flexy exists only
+              // once the page has hydrated, which waits until the cell is painted;
+              // seen on two ticks, so a saved theater preference has been applied.
+              const flexy = document.querySelector('ytd-watch-flexy');
+              window.__ytFlexyTicks = flexy ? (window.__ytFlexyTicks || 0) + 1 : 0;
+              const on = !!flexy && flexy.hasAttribute('theater');
+              const tstep = theaterStep(window.__ytTheaterState, { found: !!tbtn && window.__ytFlexyTicks >= 2, on: on, sig: 'off' });
+              window.__ytTheaterState = tstep.st;
+              if (tstep.action === 'click') tbtn.click();
+              else if (tstep.action !== 'idle') window.__youtubeTheaterSet = true;
             }
 
             if (window.__autoQualityDisabled) return;

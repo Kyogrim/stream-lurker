@@ -28,7 +28,7 @@ const { createFatalReporter, createLoadGuard, formatConsoleMessage } = require('
 const { loadConfigFromDisk, readConfigFileResult, saveConfigFile, writeFileDurably, replaceFileDurably } = require('./main/config-store');
 const { syncLoginItem } = require('./main/login-item');
 const { createAlertKeeper, createPendingOpens } = require('./main/live-alerts');
-const { spoofedChromeVersion, normalizeUserAgent, applyClientHints } = require('./main/ua-spoof');
+const { spoofedChromeVersion, normalizeUserAgent, applyClientHints, cellUserAgent } = require('./main/ua-spoof');
 const { createDashboardHealth } = require('./main/dashboard-health');
 const { sessionLengthMs, capLongestSessions } = require('./main/session-stats');
 const { existingDir, extensionPickerDir } = require('./main/dialog-dirs');
@@ -214,7 +214,7 @@ const logs = [];
 // Sec-CH-UA headers and the preload's navigator.userAgentData must agree, or
 // bot detection flags the mismatch as "browser not supported" (see
 // ua-spoof.js). Every persist:default window, login included, uses
-// normalizedUserAgent.
+// normalizedUserAgent, except YouTube cells and pop-outs (cellUserAgent).
 const SPOOF_CHROME = spoofedChromeVersion(process.versions.chrome);
 
 let normalizedUserAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${SPOOF_CHROME.full} Safari/537.36`;
@@ -785,6 +785,9 @@ app.on('web-contents-created', (event, contents) => {
       e.preventDefault();
       addLog(`[Security] Refused to attach a <webview>: ${verdict.reason}.`);
     }
+    // Set here, not after attach: the first request already carries it, and it
+    // survives reload() and loadURL(). Whatever the markup asked for is dropped.
+    params.useragent = cellUserAgent(params.src, normalizedUserAgent, app.getVersion());
     // No DevTools on the signed-in platform pages in a shipped build.
     if (app.isPackaged) webPreferences.devTools = false;
   });
@@ -1864,6 +1867,9 @@ app.whenReady().then(async () => {
   normalizedUserAgent = normalizeUserAgent(rawUA, SPOOF_CHROME.full);
   addLog(`[System] Electron User-Agent: ${rawUA}`);
   addLog(`[System] Spoofed User-Agent for embedded browser: ${normalizedUserAgent}`);
+  // Before any window exists. Cross-site frames and workers read this one, not
+  // the session's, and otherwise report the raw string logged above.
+  app.userAgentFallback = normalizedUserAgent;
   session.defaultSession.setUserAgent(normalizedUserAgent);
   session.fromPartition('persist:default').setUserAgent(normalizedUserAgent);
 
@@ -1888,7 +1894,7 @@ app.whenReady().then(async () => {
   // Spoof Sec-CH-UA client hints on ALL requests (not just Twitch) so Kick,
   // YouTube/Google and Rumble don't see the real Electron brand or a different
   // Chrome version. These must match navigator.userAgentData from the stealth
-  // preload.
+  // preload. Requests from YouTube cells name the app and are left alone.
   session.fromPartition('persist:default').webRequest.onBeforeSendHeaders(
     { urls: ['*://*/*'] },
     (details, callback) => {
@@ -3533,7 +3539,6 @@ ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
     return true;
   }
 
-  const ses = session.fromPartition('persist:default');
   const win = new BrowserWindow({
     width: 640,
     height: 360,
@@ -3552,7 +3557,7 @@ ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
   // Keep the "name · PLATFORM" label: this window has no address bar, so the
   // title is the only thing telling the user what they are looking at.
   win.on('page-title-updated', (e) => e.preventDefault());
-  win.webContents.setUserAgent(ses.getUserAgent());
+  win.webContents.setUserAgent(cellUserAgent(streamWatchUrl(platform, username), normalizedUserAgent, app.getVersion()));
   // `url` comes from the renderer (the cell's current page). Only a platform
   // page may be loaded into an always-on-top window on the logged-in session.
   win.loadURL(isPlatformUrl(url) ? url : streamWatchUrl(platform, username));
