@@ -131,7 +131,7 @@ test('findings 15 and 42: a live stream still has to be playing, and one call bo
   // The dashboard's word counts only for a cell main knows to be open.
   const report = block("ipcMain.handle('report-playback'");
   assert.match(report, /playbackCredit\.report\(reports, Date\.now\(\), \(key\) => activeWindows\.has\(key\)\)/);
-  assert.match(report, /r\.state === 'login'\)\) onTwitchLoginPage\(\)/);
+  assert.match(report, /r\.state === 'login'\)\) checkTwitchSessionHealth\(\{ reason: 'login-page' \}\)/);
 });
 
 test('issue-2: a scan that throws counts as a finished scan that confirmed nothing', () => {

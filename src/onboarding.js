@@ -45,6 +45,7 @@ const STEPS = [
 ];
 
 let stepIndex = 0;
+let focusBefore = null; // what had the focus when the guide opened
 
 function overlayEl() { return document.getElementById('onboarding-overlay'); }
 
@@ -68,7 +69,7 @@ function render() {
     <div class="ob-icon">
       <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${step.icon}</svg>
     </div>
-    <h2 class="ob-title">${escapeHtml(step.title)}</h2>
+    <h2 class="ob-title" id="ob-title">${escapeHtml(step.title)}</h2>
     <p class="ob-body">${step.body}</p>
     ${step.action ? `<button class="ob-action" data-tab="${escapeHtml(step.action.tab)}">${escapeHtml(step.action.label)}</button>` : ''}
     <div class="ob-foot">
@@ -81,10 +82,23 @@ function render() {
   `;
 }
 
+function focusNext() { overlayEl()?.querySelector('.ob-next')?.focus(); }
+
+// The app behind the guide. inert while the guide is open, or Tab walks the
+// dashboard it covers. Only closeOnboarding turns it back on, and every way
+// out of the guide goes through that: an app left inert takes no input at all.
+function setAppInert(on) {
+  const app = document.querySelector('.app-container');
+  if (app) app.inert = on;
+}
+
 export function closeOnboarding() {
   const overlay = overlayEl();
   if (overlay) overlay.classList.remove('open');
   document.removeEventListener('keydown', onKeydown);
+  setAppInert(false);
+  if (focusBefore?.isConnected) focusBefore.focus();
+  focusBefore = null;
 }
 
 function onKeydown(e) {
@@ -97,17 +111,18 @@ export function openOnboarding() {
     overlay = document.createElement('div');
     overlay.id = 'onboarding-overlay';
     overlay.className = 'ob-overlay';
-    overlay.innerHTML = '<div class="ob-modal" role="dialog" aria-modal="true" aria-label="Setup guide"></div>';
+    overlay.innerHTML = '<div class="ob-modal" role="dialog" aria-modal="true" aria-labelledby="ob-title" aria-live="polite" tabindex="-1"></div>';
     document.body.appendChild(overlay);
 
-    // Delegated — the modal body is rebuilt on every step.
+    // Delegated: the modal body is rebuilt on every step, which drops the
+    // focus along with the button that had it.
     overlay.addEventListener('click', (e) => {
       if (e.target.closest('.ob-next')) {
-        if (stepIndex < STEPS.length - 1) { stepIndex++; render(); }
+        if (stepIndex < STEPS.length - 1) { stepIndex++; render(); focusNext(); }
         else { markComplete(); closeOnboarding(); appendLogMessage('[Setup] Setup guide complete. Happy lurking!'); }
         return;
       }
-      if (e.target.closest('.ob-back')) { stepIndex--; render(); return; }
+      if (e.target.closest('.ob-back')) { stepIndex--; render(); focusNext(); return; }
       if (e.target.closest('.ob-skip')) {
         markComplete();
         closeOnboarding();
@@ -125,9 +140,12 @@ export function openOnboarding() {
     });
   }
 
+  focusBefore = document.activeElement;
   stepIndex = 0;
   render();
   overlay.classList.add('open');
+  setAppInert(true);
+  focusNext();
   document.addEventListener('keydown', onKeydown);
 }
 

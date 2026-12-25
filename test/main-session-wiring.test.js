@@ -191,6 +191,24 @@ test('24: a disabled platform is not checked, and notifications can be off', asy
   assert.deepEqual(quiet.notes, []);
 });
 
+test('22: the dashboard reporting a cell on the login page is what starts that check', async () => {
+  const lab = await twitchLab(() => ({ status: 401 }));
+  await lab.invoke('report-playback', [{ key: 'twitch:chan', state: 'login' }]);
+  await lab.clock.advance(MIN);
+  assert.equal(lab.twitchAsked, 0, 'not an open cell');
+  await lab.invoke('update-active-tabs', ['twitch:chan']);
+  await lab.invoke('report-playback', [{ key: 'twitch:chan', state: 'playing' }]);
+  await lab.clock.advance(MIN);
+  assert.equal(lab.twitchAsked, 0);
+  // The dashboard repeats itself every 15 s for as long as the cell sits there.
+  for (let i = 0; i < 8; i++) {
+    await lab.invoke('report-playback', [{ key: 'twitch:chan', state: 'login' }]);
+    await lab.clock.advance(15 * 1000);
+  }
+  assert.deepEqual([lab.twitchAsked, lab.expired('twitch')], [1, 1]);
+  assert.deepEqual(titles(lab), ['Twitch session expired']);
+});
+
 test('22: a cell stuck on the Twitch login page has a dead session ended at once, at most one check per 10 minutes', async () => {
   // The page deletes a dead token itself, so there may be no cookie left.
   for (const cookieLeft of [true, false]) {

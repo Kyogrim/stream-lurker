@@ -241,8 +241,9 @@ export function renderCalendar() {
 
     if (!isAuto) {
       const delBtn = eventCard.querySelector('.delete-event-btn');
-      eventCard.addEventListener('mouseenter', () => { delBtn.style.opacity = '1'; });
-      eventCard.addEventListener('mouseleave', () => { delBtn.style.opacity = '0'; });
+      delBtn.setAttribute('aria-label', `Remove ${view.streamer} ${view.time}`);
+      for (const on of ['mouseenter', 'focusin']) eventCard.addEventListener(on, () => { delBtn.style.opacity = '1'; });
+      for (const off of ['mouseleave', 'focusout']) eventCard.addEventListener(off, () => { delBtn.style.opacity = '0'; });
       delBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         state.currentConfig.calendarEvents = state.currentConfig.calendarEvents.filter(event => event.id !== ev.id);

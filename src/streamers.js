@@ -205,7 +205,7 @@ function renderPlatformGroup(platformKey, list) {
   `;
   groupHeader.innerHTML = `
     <span style="color: ${accentColor}; font-weight: 700;">${escapeHtml(platformName.toUpperCase())} CHANNELS</span>
-    <span style="font-size: 0.75rem; opacity: 0.6;">${escapeHtml(list.length)} Monitored</span>
+    <span style="font-size: 0.75rem;">${escapeHtml(list.length)} Monitored</span>
   `;
   host.appendChild(groupHeader);
 

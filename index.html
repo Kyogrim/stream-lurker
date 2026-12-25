@@ -136,7 +136,7 @@
           <div class="lurk-control-toggle">
             <span class="toggle-label">Auto-Open Active Streams</span>
             <label class="switch">
-              <input type="checkbox" id="auto-open-toggle" checked>
+              <input type="checkbox" id="auto-open-toggle" aria-label="Auto-Open Active Streams" checked>
               <span class="slider"></span>
             </label>
           </div>
@@ -513,7 +513,7 @@
                 </button>
               </div>
             </div>
-            <div class="days-columns" style="display: grid; grid-template-columns: repeat(7, 1fr); gap: 12px; flex-grow: 1; overflow-x: auto; overflow-y: hidden; min-width: 800px; padding-bottom: 10px;">
+            <div class="days-columns" style="display: grid; grid-template-columns: repeat(7, minmax(110px, 1fr)); gap: 12px; flex-grow: 1; overflow-x: auto; overflow-y: hidden; min-width: 0; padding-bottom: 10px;">
               <!-- Dynamically populated rolling calendar columns -->
             </div>
           </div>
@@ -523,7 +523,7 @@
             <h3 style="font-size: 1.15rem; font-weight: 700; border-bottom: 1px solid var(--panel-border); padding-bottom: 12px; margin-bottom: 8px;">Add Manual Event</h3>
             <form id="add-event-form" class="form-container" style="display: flex; flex-direction: column; gap: 16px;">
               <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
-                <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Streamer Username</label>
+                <label for="event-streamer" style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Streamer Username</label>
                 <input type="text" id="event-streamer" placeholder="e.g. ninja" required autocomplete="off" style="
                   background-color: var(--panel-glass);
                   border: 1px solid var(--panel-border);
@@ -536,7 +536,7 @@
                 ">
               </div>
               <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
-                <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Platform</label>
+                <label for="event-platform" style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Platform</label>
                 <select id="event-platform" style="
                   background-color: var(--panel-glass);
                   border: 1px solid var(--panel-border);
@@ -556,7 +556,7 @@
                 </select>
               </div>
               <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
-                <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Day of Week</label>
+                <label for="event-day" style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Day of Week</label>
                 <select id="event-day" style="
                   background-color: var(--panel-glass);
                   border: 1px solid var(--panel-border);
@@ -579,7 +579,7 @@
                 </select>
               </div>
               <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
-                <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Start Time</label>
+                <label for="event-time" style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Start Time</label>
                 <input type="time" id="event-time" required style="
                   background-color: var(--panel-glass);
                   border: 1px solid var(--panel-border);
@@ -593,7 +593,7 @@
                 ">
               </div>
               <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
-                <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Title / Category (Optional)</label>
+                <label for="event-title" style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary);">Title / Category (Optional)</label>
                 <input type="text" id="event-title" placeholder="e.g. Sub Sunday" autocomplete="off" style="
                   background-color: var(--panel-glass);
                   border: 1px solid var(--panel-border);
@@ -680,7 +680,7 @@
           <p>Discover trending clips from your monitored Twitch streamers and save your favorites.</p>
         </div>
 
-        <div class="clips-layout-grid" style="display: grid; grid-template-columns: 320px 1fr; gap: 24px;">
+        <div class="clips-layout-grid" style="display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 24px;">
           <!-- Left Panel: Settings and Saved Clips -->
           <div class="glass-panel clips-sidebar" style="display: flex; flex-direction: column; gap: 16px;">
             <h3 style="margin-top: 12px;">Saved Clips</h3>
@@ -694,10 +694,10 @@
 
           <!-- Right Panel: Trending / Latest Clips Grid -->
           <div class="glass-panel clips-main-panel">
-            <div class="clips-header-row" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--panel-border); padding-bottom: 12px; margin-bottom: 16px;">
+            <div class="clips-header-row" style="display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--panel-border); padding-bottom: 12px; margin-bottom: 16px;">
               <h3 style="margin: 0; font-size: 1.15rem; font-weight: 700;">Discover Clips</h3>
-              <div style="display: flex; gap: 10px; align-items: center;">
-                <select id="clips-filter-select" style="
+              <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+                <select id="clips-filter-select" aria-label="Which clips to show" style="
                   background-color: var(--panel-glass);
                   border: 1px solid var(--panel-border);
                   color: var(--text-primary);
@@ -719,7 +719,7 @@
               </div>
             </div>
             
-            <div id="trending-clips-grid" class="clips-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px;">
+            <div id="trending-clips-grid" class="clips-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 16px;">
               <div class="no-clips-message" style="grid-column: 1 / -1; text-align: center; padding: 40px; color: var(--text-muted);">
                 <p>Click Refresh to fetch trending clips from your monitored streamers.</p>
               </div>
@@ -753,21 +753,21 @@
                 <div class="platform-toggle-cell">
                   <span class="toggle-label" style="font-size: 0.85rem;">Twitch</span>
                   <label class="switch">
-                    <input type="checkbox" id="twitch-enabled-toggle" checked>
+                    <input type="checkbox" id="twitch-enabled-toggle" aria-label="Twitch" checked>
                     <span class="slider"></span>
                   </label>
                 </div>
                 <div class="platform-toggle-cell">
                   <span class="toggle-label" style="font-size: 0.85rem;">Kick</span>
                   <label class="switch">
-                    <input type="checkbox" id="kick-enabled-toggle" checked>
+                    <input type="checkbox" id="kick-enabled-toggle" aria-label="Kick" checked>
                     <span class="slider"></span>
                   </label>
                 </div>
                 <div class="platform-toggle-cell">
                   <span class="toggle-label" style="font-size: 0.85rem;">YouTube</span>
                   <label class="switch">
-                    <input type="checkbox" id="youtube-enabled-toggle" checked>
+                    <input type="checkbox" id="youtube-enabled-toggle" aria-label="YouTube" checked>
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -777,7 +777,7 @@
                     <span style="font-size: 0.6rem; font-weight: 700; text-transform: uppercase; white-space: nowrap; letter-spacing: 0.05em; color: var(--cyan-color); background: var(--cyan-glow); border: 1px solid var(--cyan-color); padding: 1px 6px; border-radius: 10px;">Coming Soon</span>
                   </span>
                   <label class="switch" title="Rumble support is coming soon" style="cursor: not-allowed;">
-                    <input type="checkbox" id="rumble-enabled-toggle" disabled>
+                    <input type="checkbox" id="rumble-enabled-toggle" aria-label="Rumble, coming soon" disabled>
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -826,7 +826,7 @@
                     <span style="font-size: 0.75rem; color: var(--text-muted);">Automatically clicks and claims standard channel points chests inside Twitch streams.</span>
                   </div>
                   <label class="switch" style="flex-shrink: 0;">
-                    <input type="checkbox" id="auto-claim-points-toggle" checked>
+                    <input type="checkbox" id="auto-claim-points-toggle" aria-label="Twitch Emote &amp; Channel Points Claimer" checked>
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -837,7 +837,7 @@
                     <span style="font-size: 0.75rem; color: var(--text-muted);">Desktop alert when a monitored streamer goes live — works whether or not auto-open is on. Click the alert to start watching.</span>
                   </div>
                   <label class="switch" style="flex-shrink: 0;">
-                    <input type="checkbox" id="notifications-toggle" checked>
+                    <input type="checkbox" id="notifications-toggle" aria-label="Go-Live Notifications" checked>
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -876,7 +876,7 @@
                     <span style="font-size: 0.75rem; color: var(--text-muted);">Start Stream Lurker automatically when you sign in, so the scanner is always running.</span>
                   </div>
                   <label class="switch" style="flex-shrink: 0;">
-                    <input type="checkbox" id="launch-on-startup-toggle">
+                    <input type="checkbox" id="launch-on-startup-toggle" aria-label="Launch on Windows Startup">
                     <span class="slider"></span>
                   </label>
                 </div>
@@ -887,7 +887,7 @@
                     <span style="font-size: 0.75rem; color: var(--text-muted);">Launch straight to the system tray without opening the dashboard window.</span>
                   </div>
                   <label class="switch" style="flex-shrink: 0;">
-                    <input type="checkbox" id="start-minimized-toggle">
+                    <input type="checkbox" id="start-minimized-toggle" aria-label="Start Minimised to Tray">
                     <span class="slider"></span>
                   </label>
                 </div>

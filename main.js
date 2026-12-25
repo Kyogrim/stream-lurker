@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, Menu, nativeImage, shell, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, Menu, nativeImage, shell, protocol, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -69,6 +69,7 @@ const { createScheduleSync, shouldStoreSchedule } = require('./main/schedule-syn
 const { HANG_GRACE_MS, watchForHang } = require('./main/hang-watch');
 const { dashboardRequest } = require('./main/dashboard-window');
 const { describeUpdateError, updateErrorLogLine } = require('./main/update-error');
+const { fitWindow } = require('./main/window-size');
 
 // One process per profile. Two Electron processes sharing a profile race the
 // cookie store (a real one was wiped this way) and overwrite each other's
@@ -1064,10 +1065,7 @@ function appIconPath() {
 // Create Main Dashboard Window
 function createMainWindow() {
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
-    minWidth: 1000,
-    minHeight: 700,
+    ...fitWindow(screen.getPrimaryDisplay().workArea),
     frame: true,
     titleBarStyle: 'default',
     backgroundColor: '#09090b',
@@ -3819,18 +3817,14 @@ ipcMain.handle('update-active-tabs', (event, tabsList) => {
   return true;
 });
 
-// HOOK (accounts): a Twitch cell has been sitting on Twitch's login page, so
-// the session the app holds may be dead. Called on every such report; the check
-// wired in here has to limit itself. Until then it only says so, once.
-let twitchLoginPageLogged = false;
-function onTwitchLoginPage() { if (!twitchLoginPageLogged) { twitchLoginPageLogged = true; addLog('[Auth] Twitch asked a stream to sign in. If this keeps happening, connect Twitch again on the Logins tab.'); } }
-
 // What each open cell's player is doing, sent by the dashboard every 15 s (see
 // src/playback-watch.js). playback-credit.js drops anything that is not an
 // open cell or not a state it knows.
 ipcMain.handle('report-playback', (event, reports) => {
   const taken = playbackCredit.report(reports, Date.now(), (key) => activeWindows.has(key));
-  if (taken.some(r => r.state === 'login')) onTwitchLoginPage();
+  // Twitch sends a cell there when it refuses the session the app holds. The
+  // check limits itself, so every such report may ask for it.
+  if (taken.some(r => r.state === 'login')) checkTwitchSessionHealth({ reason: 'login-page' });
   return true;
 });
 
