@@ -81,6 +81,7 @@ manual lurk plans (Kick has no schedule to sync).
 | **Browser extensions** | Load unpacked Chromium extensions (7TV, …) into the stream containers. Ad blockers load but cannot block ads here: the app's own request handling on the stream session takes precedence. |
 | **Clips** | Browse trending clips from the Twitch streamers you monitor. |
 | **Backup & transfer** | Export your streamers, history and settings to a file — or import them on another PC. |
+| **Live-status file** | After every scan, who's live is written to `live-status.json` for other programs on your PC (overlays, Stream Deck, companion apps). See Notes. |
 | **Runs in the tray** | Optionally launches with Windows and starts straight to the tray, so the scanner is always going. |
 | **In-app updates** | **System Settings → Check for Updates** finds, downloads and installs a new version when you ask. The app does not check on its own. |
 
@@ -206,6 +207,32 @@ First launch walks you through it, and you can reopen the guide any time from
 - **When a player dies.** A stream whose player stops is loaded again by itself, and its watch time
   pauses until it plays. A stream waiting on an age or content prompt gets an amber frame and
   "Needs a click" (a "!" in a small cell); the app never answers it for you.
+- **Live-status file.** After every scan the app replaces
+  `%APPDATA%/stream-lurker/live-status.json` with who's live, for other programs on this PC to
+  read. It never leaves the PC and opens no port. Version 1 holds `app` (`"stream-lurker"`),
+  `version` (1), `scannedAt`, `scanIntervalSeconds` and `live`: your monitored channels that
+  are live, in your list's order, each with `platform`, `username`, `url` (the channel's page),
+  `title`, `category`, `viewers`, `liveSince` (UTC), `videoId` (the YouTube video, `""`
+  elsewhere), `unconfirmed` and `confirmedAt`. `unchecked` lists the channels this scan couldn't
+  check and had nothing to carry for, channels added while it ran, and the channels of a platform
+  you switched off: they may or may not be live (right after the PC wakes, before the network is
+  back, every check can fail; that isn't "nobody live").
+  - `unconfirmed: true` means this scan couldn't check that channel (a network error, the
+    platform refusing), so the entry is the last confirmed one; `confirmedAt` says when that
+    was. As in the app, a failed check doesn't end a stream, but after twice the interval plus
+    a minute without a confirmation the channel is left out.
+  - For a link, use `url`, not the name: a Kick channel's address can differ from its name.
+    Usernames pass the same checks as when you add a channel; a YouTube one may or may not start
+    with `@`. Titles and categories are the platform's own text: escape them before showing them
+    as HTML.
+  - Treat a list older than twice `scanIntervalSeconds` plus five minutes as stale: the app is
+    closed, the PC slept, or scanning stopped. A long list scans slower, so allow more if yours
+    is long. The file stays when the app quits, and isn't written while your settings file
+    can't be read.
+  - Each update is a rename (a file watcher sees a rename, not a change). Read the file whole
+    and close it: on Windows an open file can't be replaced, and the app retries for about a
+    second before skipping that update. After a power cut it can be empty; treat a file you
+    can't parse as no information. Details are in `main/live-status.js`.
 - Rumble support is scaffolded but disabled — it's not usable yet.
 - Not affiliated with Twitch, Kick, YouTube, or Rumble. Use it in line with each platform's
   terms of service.

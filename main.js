@@ -69,6 +69,7 @@ const {
 const { clipDownloadUrl, clipPageUrl, clipFileName } = require('./main/clip-download');
 const { createScheduleSync, shouldStoreSchedule } = require('./main/schedule-sync');
 const { HANG_GRACE_MS, watchForHang } = require('./main/hang-watch');
+const { LIVE_STATUS_FILE, createLiveStatusWriter } = require('./main/live-status');
 const { dashboardRequest, presentNewWindow } = require('./main/dashboard-window');
 const { createQuitSave } = require('./main/quit-save');
 const { describeUpdateError, updateErrorLogLine } = require('./main/update-error');
@@ -236,6 +237,12 @@ const loggedMissingLogins = new Set();
 const playbackCredit = createPlaybackCredit();
 // The last scan's statuses, for a dashboard that (re)loads between scans.
 let lastScanResults = [];
+// Who is live, written for other programs on this PC after every scan
+// (see live-status.js).
+const liveStatusWriter = createLiveStatusWriter({
+  filePath: path.join(app.getPath('userData'), LIVE_STATUS_FILE),
+  log: (text) => addLog(text),
+});
 
 let pollIntervalId = null;
 let countdownTimerId = null;
@@ -1850,6 +1857,15 @@ async function doScan() {
   // otherwise show every card as 'Checking...' until the next one.
   const shown = dashboardResults(results, config.streamers, activeWindows);
   lastScanResults = shown;
+  // Never throws: a locked or full disk must not stop the scan. Not while
+  // the settings file is unreadable: this session scans an empty list, which
+  // says nothing about who is live, so the old file is left to go stale.
+  if (!configWriteLocked) {
+    liveStatusWriter.publish({
+      results, streamers: config.streamers, scannedAt: Date.now(), intervalMs: scanIntervalMs(config),
+      isOff: (platform) => config[`${platform}Enabled`] === false,
+    });
+  }
 
   // Send status update to UI
   if (mainWindow && !mainWindow.isDestroyed()) {

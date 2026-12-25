@@ -5,9 +5,10 @@
 // Run: npm test
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { createLab, MIN } = require('./main-session-lab');
+const { createLab, MIN, PROFILE } = require('./main-session-lab');
 const { deferred } = require('./main-auth-fakes');
 const popoutWatch = require(path.join(process.env.SL_LAB_ROOT || path.join(__dirname, '..'), 'main', 'popout-watch'));
 
@@ -114,6 +115,56 @@ function popout(answer, page = {}) {
   };
   return win;
 }
+
+test('a scan writes who is live for other programs: the list as it is now, and nothing about a platform that is off', async () => {
+  const file = path.join(PROFILE, 'live-status.json');
+  const read = () => {
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual([s.scannedAt, s.scanIntervalSeconds], [new Date(Date.UTC(2026, 11, 25) + lab.clock.now).toISOString(), 180]);
+    return { live: s.live.map((e) => [e.platform, e.username, e.liveSince]), unchecked: s.unchecked.map((c) => c.username), entries: s.live };
+  };
+  const youtube = deferred();
+  const answers = {
+    [`${KICK}kk`]: kickAnswer('kk', 'kk'), [`${KICK}left`]: kickAnswer('left', 'left'), [YOUTUBE]: youtubeAnswer(VIDEO_A),
+  };
+  const lab = scanLab({ config: { ...ONE_EACH, streamers: [...ONE_EACH.streamers, { platform: 'kick', username: 'left' }] }, answers });
+  await lab.scan();
+  const first = read();
+  assert.deepEqual(first.live, [['kick', 'kk', '2026-12-24T22:00:00.000Z'], ['youtube', '@chan', ''], ['kick', 'left', '2026-12-24T22:00:00.000Z']]);
+  assert.deepEqual(first.unchecked, []);
+  // A check that fails carries the last answer.
+  answers[`${KICK}kk`] = 500;
+  await lab.clock.advance(3 * MIN);
+  await lab.scan();
+  assert.deepEqual(read().entries.map((e) => [e.username, e.unconfirmed]), [['kk', true], ['@chan', false], ['left', false]]);
+  assert.equal(read().entries[0].confirmedAt, first.entries[0].confirmedAt);
+  // At another address than its name, and a channel added while the scan ran.
+  answers[`${KICK}kk`] = 404;
+  answers[`${KICK}under_score`] = 404;
+  answers[`${KICK}under-score`] = kickAnswer('Under_Score', 'under-score');
+  lab.main.config = { ...lab.main.config, streamers: [{ platform: 'kick', username: 'Under_Score' }] };
+  const running = lab.main.doScan();
+  lab.main.config = { ...lab.main.config, streamers: [...lab.main.config.streamers, { platform: 'twitch', username: 'added' }] };
+  await lab.settle(running);
+  assert.deepEqual(read().entries.map((e) => [e.username, e.url]), [['Under_Score', 'https://kick.com/under-score']]);
+  assert.deepEqual(read().unchecked, ['added']);
+  answers[`${KICK}kk`] = kickAnswer('kk', 'kk');
+  // Still open in the grid, so still scanned, but not on the list any more.
+  lab.open('kick:left');
+  lab.main.config = { ...lab.main.config, streamers: ONE_EACH.streamers };
+  await lab.scan();
+  assert.deepEqual(read().live.map((e) => e[1]), ['kk', '@chan']);
+  // Switched off while a scan runs, and from then on.
+  answers[YOUTUBE] = () => youtube.promise;
+  const scan = lab.main.doScan();
+  await lab.clock.flush();
+  lab.main.config = { ...lab.main.config, kickEnabled: false };
+  youtube.resolve(youtubeAnswer(VIDEO_A));
+  await lab.settle(scan);
+  assert.deepEqual([read().live.map((e) => e[1]), read().unchecked], [['@chan'], ['kk']]);
+  await lab.scan();
+  assert.deepEqual([read().live.map((e) => e[1]), read().unchecked], [['@chan'], ['kk']]);
+});
 
 test('scan#1/#2: a pop-out follows its channel to a new broadcast, unless it plays it already', async () => {
   let id = VIDEO_A;

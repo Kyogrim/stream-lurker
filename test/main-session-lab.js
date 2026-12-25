@@ -16,9 +16,10 @@ const { EventEmitter } = require('events');
 const { createClock } = require('./main-auth-fakes');
 
 const ROOT = process.env.SL_LAB_ROOT || path.join(__dirname, '..');
-// main.js makes this folder when it saves; the saves themselves are faked.
+// main.js makes this folder when it saves (the saves themselves are faked), and
+// a scan leaves its live-status.json there.
 const PROFILE = path.join(os.tmpdir(), `sl-lab-${process.pid}`);
-process.on('exit', () => { try { fs.rmdirSync(PROFILE); } catch { /* never made */ } });
+process.on('exit', () => { try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* held open */ } });
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const EPOCH = Date.UTC(2026, 11, 25);
@@ -277,4 +278,4 @@ const twitchCookies = (token) => [{ name: 'auth-token', value: token, domain: '.
 const YT_LIVE = { cfgReady: true, loggedIn: true, hasAvatar: true, hasSignIn: false, name: '@me', nameSource: 'ytcfg' };
 const YT_DEAD = { cfgReady: true, loggedIn: false, hasAvatar: false, hasSignIn: true, name: null, nameSource: null };
 
-module.exports = { createLab, googleCookies, kickCookies, twitchCookies, YT_LIVE, YT_DEAD, MIN, HOUR };
+module.exports = { createLab, googleCookies, kickCookies, twitchCookies, YT_LIVE, YT_DEAD, MIN, HOUR, PROFILE };
