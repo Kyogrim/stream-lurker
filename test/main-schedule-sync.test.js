@@ -224,6 +224,24 @@ test('G4.5: one streamer failing keeps its old events; the others are replaced',
   assert.ok(logs.some(l => /YouTube schedules failed for 1 of 1 streamer: Chan \(YouTube sent its cookie consent page\)/.test(l)), logs.join('\n'));
 });
 
+test('config#2: what is stored goes by the channels and the calendar as they are once the answers are in', async () => {
+  const answers = { 'twitch:both': 500, 'twitch:gone': twitchBody('gone', [seg('gone-new')]), 'twitch:kept': twitchBody('kept', [seg('kept-new')]), 'youtube:@lost': 503 };
+  const asked = { twitch: ['both', 'gone', 'kept'], youtube: ['@lost'], previous: [stored('twitch', 'both', 'both-before'), stored('youtube', 'lost', 'lost-before')] };
+  // Imported while the requests were out: "gone" and "@lost" are off the list,
+  // "new" is on it, and it comes with a calendar of its own.
+  const latest = {
+    twitch: ['Kept', 'BOTH', 'new'], youtube: ['fresh'],
+    previous: ['both', 'kept', 'new', 'nobody'].map(u => stored('twitch', u, `${u}-imported`)).concat(stored('youtube', '@Fresh', 'fresh-imported')),
+  };
+  const result = await syncWith(answers).syncSchedules({ ...asked, current: () => latest, now: NOW });
+  assert.deepEqual(result.events.map(e => e.id).sort(), ['both-imported', 'fresh-imported', 'kept-new', 'new-imported']);
+  assert.equal(shouldStoreSchedule(result), true);
+  // Nothing changed meanwhile: as without it.
+  const same = await syncWith(answers).syncSchedules({ ...asked, current: () => asked, now: NOW });
+  assert.deepEqual(same.events, (await syncWith(answers).syncSchedules({ ...asked, now: NOW })).events);
+  assert.deepEqual(same.events.map(e => e.id).sort(), ['both-before', 'gone-new', 'kept-new', 'lost-before']);
+});
+
 test('G4.5: a GQL 200 with errors is a failure; an unknown user or no segments is a real empty schedule', async () => {
   const previous = [stored('twitch', 'errs', 'e-old'), stored('twitch', 'renamed', 'n-old'), stored('twitch', 'quiet', 'q-old')];
   const sync = syncWith({

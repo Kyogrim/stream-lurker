@@ -164,14 +164,26 @@ function carriedEvent(ev) {
   return out;
 }
 
+const keysOf = (channels) => new Set(channels.map(c => streamerKey(c.platform, c.username)));
+
 // The list to store: new events for every streamer that answered, previous
 // events for every one that failed, within the calendar's week.
-function mergeSchedules({ fresh = [], failed = [], previous = [], now = new Date() } = {}) {
-  const failedKeys = new Set(failed.map(f => streamerKey(f.platform, f.username)));
-  const kept = (Array.isArray(previous) ? previous : [])
-    .map(carriedEvent)
-    .filter(ev => ev && failedKeys.has(streamerKey(ev.platform, ev.streamer)));
-  return [...fresh, ...kept].filter(ev => inCalendarWindow(ev, now));
+//
+// A sync takes seconds, and a backup imported meanwhile replaces the channels
+// and their calendar. Given the channels it `asked` and the ones `listed` now
+// ([{ platform, username }]), only listed ones are kept, and one that was never
+// asked keeps what is stored for it.
+function mergeSchedules({ fresh = [], failed = [], previous = [], asked = [], listed = null, now = new Date() } = {}) {
+  const failedKeys = keysOf(failed);
+  const askedKeys = keysOf(asked);
+  const listedKeys = listed && keysOf(listed);
+  const kept = (Array.isArray(previous) ? previous : []).map(carriedEvent).filter((ev) => {
+    if (!ev) return false;
+    const key = streamerKey(ev.platform, ev.streamer);
+    return failedKeys.has(key) || (!!listedKeys && !askedKeys.has(key));
+  });
+  return [...fresh, ...kept].filter(ev => inCalendarWindow(ev, now)
+    && (!listedKeys || listedKeys.has(streamerKey(ev.platform, ev.streamer))));
 }
 
 // A sync where every fetch failed learned nothing: store nothing. One with no
@@ -269,8 +281,10 @@ function createScheduleSync({ fetch, userAgent, clientId, runParallel, log = () 
   // Resolves { events, failed, ok }: events is the list to store (see
   // mergeSchedules), failed names each streamer whose fetch failed as
   // "platform:username", ok counts the fetches that answered. `previous` is
-  // the stored list; nothing here writes it (see shouldStoreSchedule).
-  async function syncSchedules({ twitch = [], youtube = [], kick = [], previous = [], now = () => new Date() } = {}) {
+  // the stored list; nothing here writes it (see shouldStoreSchedule). `current`
+  // is asked for the channels and the stored list once the last answer is in:
+  // { twitch, youtube, kick, previous }, whatever changed in the meantime.
+  async function syncSchedules({ twitch = [], youtube = [], kick = [], previous = [], current = null, now = () => new Date() } = {}) {
     log('[Calendar] Syncing platform calendars for Twitch and YouTube streams...');
     // Read once: a sync that runs over midnight must ask every channel for the
     // same week, and keep that week when it merges.
@@ -287,7 +301,12 @@ function createScheduleSync({ fetch, userAgent, clientId, runParallel, log = () 
     const fresh = results.flatMap(r => r.events);
     const failures = results.flatMap(r => r.failures);
     const ok = results.reduce((n, r) => n + r.ok, 0);
-    const events = mergeSchedules({ fresh, failed: failures, previous, now: startedAt });
+    const channels = (lists) => ['twitch', 'youtube', 'kick']
+      .flatMap(platform => (lists[platform] || []).map(username => ({ platform, username })));
+    const latest = current ? current() : { twitch, youtube, kick, previous };
+    const events = mergeSchedules({
+      fresh, failed: failures, previous: latest.previous, asked: channels({ twitch, youtube, kick }), listed: channels(latest), now: startedAt,
+    });
     const result = { events, failed: failures.map(f => `${f.platform}:${f.username}`), ok };
     if (!shouldStoreSchedule(result)) {
       log(`[Calendar] Sync failed for all ${failures.length} streamer${failures.length === 1 ? '' : 's'}, kept previous schedule.`);

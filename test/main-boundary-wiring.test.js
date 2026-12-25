@@ -353,7 +353,9 @@ test('F79/F80: the calendar sync runs through schedule-sync, bounded and deadlin
 
 test('G4.5/F97: main stores the merged schedule itself, and never after a sync where every fetch failed', () => {
   const sync = block("ipcMain.handle('sync-platform-schedules'");
-  assert.match(sync, /previous: config\.syncedCalendarEvents,/);
+  // Read again once the answers are in (played out in main-scan-lab.test.js).
+  assert.match(sync, /const current = \(\) => \(\{[^}]*previous: config\.syncedCalendarEvents,\s*\}\);/);
+  assert.match(sync, /syncSchedules\(\{ \.\.\.current\(\), current \}\)/);
   assert.match(sync, /const saved = shouldStoreSchedule\(result\);\s*if \(saved\) \{\s*config\.syncedCalendarEvents = result\.events;\s*saveConfig\(\);\s*\}/);
   assert.match(sync, /return \{ \.\.\.result, saved \};/);
   // The dashboard reads exactly this shape (src/calendar.js readScheduleSync).

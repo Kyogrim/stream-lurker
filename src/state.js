@@ -31,8 +31,8 @@ export function streamKeyOf(s) {
 
 // The last scan's results that are about the monitored list as it is now: a
 // channel removed, imported away or switched off since then is left out.
-// state.currentStatuses keeps them until the next scan, because an open cell
-// of a removed channel still reads its viewers and uptime there.
+// state.currentStatuses has more: an open cell of a removed channel still reads
+// its viewers, uptime and address there, and every scan covers it.
 export function visibleStatuses() {
   const monitored = new Set(monitoredStreamers().map(streamKeyOf));
   return state.currentStatuses.filter(s => isPlatformEnabled(s.platform) && monitored.has(streamKeyOf(s)));

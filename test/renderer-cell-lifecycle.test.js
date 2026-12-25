@@ -983,6 +983,89 @@ test('8: a refresh loads the channel address, never the page the cell is on', ()
   ml.refreshStreamTab('youtube', '@gone');
 });
 
+// The page's answer to "which video are you on": a value, or a function that
+// returns a promise.
+function onVideo(wv, answer) {
+  const run = wv.executeJavaScript;
+  wv.asked = 0;
+  wv.executeJavaScript = (code) => {
+    if (code !== inject.playingVideoScript) return run(code);
+    wv.asked++;
+    return typeof answer === 'function' ? answer() : Promise.resolve(answer);
+  };
+}
+
+test('scan#2: a cell that is on the new broadcast already is left alone', async () => {
+  reset();
+  // The playback watch loaded the channel again when the old one ended.
+  const { wv } = openCell('youtube', '@chan', LIVE);
+  onVideo(wv, 'BBBBBBBBBBB');
+  await ml.refreshStreamTab('youtube', '@Chan', 'BBBBBBBBBBB');
+  assert.deepEqual([wv.asked, loadsOf(wv), count(wv, 'reload')], [1, [], 0]);
+  assert.match(logs().at(-1), /@Chan \(YOUTUBE\) is already on that broadcast\./, 'main has just logged that it is being loaded');
+  // In the tray too, where a load takes the page out of the document.
+  doc.visibilityState = 'hidden';
+  const src = wv.getAttribute('src');
+  wv.setAttribute('src', 'https://www.youtube.com/unchanged');
+  await ml.refreshStreamTab('youtube', '@chan', 'BBBBBBBBBBB');
+  assert.equal(wv.getAttribute('src'), 'https://www.youtube.com/unchanged');
+  await ml.refreshStreamTab('youtube', '@chan', 'CCCCCCCCCCC');
+  assert.equal(wv.getAttribute('src'), src, 'the next broadcast is loaded there');
+});
+
+test('scan#2: any other answer, or none, and the channel is loaded once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const answers = {
+    'the old broadcast': 'AAAAAAAAAAA', 'nothing it can name': '', 'not a YouTube page': undefined,
+    'navigated away': () => Promise.reject(new Error('Script failed to execute')),
+    'not attached': () => { throw new Error('The WebView must be attached to the DOM'); },
+  };
+  for (const [what, answer] of Object.entries(answers)) {
+    reset();
+    const { wv } = openCell('youtube', '@chan', LIVE);
+    onVideo(wv, answer);
+    await ml.refreshStreamTab('youtube', '@chan', 'BBBBBBBBBBB');
+    assert.deepEqual([wv.asked, loadsOf(wv)], [1, [LIVE]], what);
+  }
+  // Not asked at all while it could not answer: loading, or down.
+  for (const state of ['loading', 'crashed']) {
+    reset();
+    const { cell, wv } = openCell('youtube', '@chan', LIVE);
+    onVideo(wv, 'BBBBBBBBBBB');
+    if (state === 'loading') wv.isLoadingMainFrame = () => true;
+    else cell.dataset.crashed = 'true';
+    await ml.refreshStreamTab('youtube', '@chan', 'BBBBBBBBBBB');
+    assert.deepEqual([wv.asked, loadsOf(wv)], [0, [LIVE]], state);
+  }
+  // Hung: loaded after five seconds, and a late answer changes nothing.
+  reset();
+  const { wv } = openCell('youtube', '@chan', LIVE);
+  let late;
+  onVideo(wv, () => new Promise((resolve) => { late = resolve; }));
+  const refresh = ml.refreshStreamTab('youtube', '@chan', 'BBBBBBBBBBB');
+  t.mock.timers.tick(4999);
+  await Promise.resolve();
+  assert.deepEqual(loadsOf(wv), []);
+  t.mock.timers.tick(1);
+  await refresh;
+  late('BBBBBBBBBBB');
+  await Promise.resolve();
+  assert.deepEqual(loadsOf(wv), [LIVE]);
+});
+
+test('scan#2: a cell closed while its page was being asked is not loaded', async () => {
+  reset();
+  const { wv } = openCell('youtube', '@chan', LIVE);
+  let answer;
+  onVideo(wv, () => new Promise((resolve) => { answer = resolve; }));
+  const refresh = ml.refreshStreamTab('youtube', '@chan', 'BBBBBBBBBBB');
+  ml.removeStreamTab('youtube', '@chan');
+  const again = openCell('youtube', '@chan', LIVE).wv; // opened again at once: a page of its own
+  answer('AAAAAAAAAAA');
+  await refresh;
+  assert.deepEqual([loadsOf(wv), loadsOf(again)], [[], []]);
+});
+
 test('8: a refreshed cell gets its mute, ghost mode and quality back', async () => {
   reset();
   const { cell, wv } = openCell('youtube', '@chan', LIVE);
@@ -1021,6 +1104,48 @@ test('10: the chat button of a Kick cell uses the address the scan found', async
   const plain = openCell('kick', 'plain').cell;
   await plain.querySelector('.chat-popout-btn').dispatch('click');
   assert.deepEqual(callsOf('openExternal'), [['openExternal', 'https://kick.com/foo-bar'], ['openExternal', 'https://kick.com/plain']]);
+});
+
+test('scan#3: a Kick cell keeps its address when the scan has no good answer for it any more', async () => {
+  const SLUG = 'https://kick.com/foo-bar';
+  const status = (extra) => ({ platform: 'kick', username: 'Foo_Bar', isLive: false, ...extra });
+  const without = {
+    'no status (off the list)': [],
+    'a failed check that had to start over from the name': [status({ error: 'Status 404', resolvedUrl: 'https://kick.com/foo_bar' })],
+    'the platform switched off': [status({ skipped: true })],
+  };
+  for (const [what, statuses] of Object.entries(without)) {
+    // Learned when it was opened, or from a later scan.
+    for (const late of [false, true]) {
+      reset();
+      const known = [status({ isLive: true, resolvedUrl: SLUG })];
+      if (!late) state.currentStatuses = known;
+      const { wv } = openCell('kick', 'Foo_Bar', SLUG);
+      if (late) {
+        state.currentStatuses = known;
+        await ml.pollPlayback();
+      }
+      state.currentStatuses = statuses;
+      const reload = doc.getElementById('grid-cell-kick-foo_bar').querySelector('.reload-btn');
+      await reload.dispatch('click');
+      assert.deepEqual([count(wv, 'reload'), loadsOf(wv)], [1, []], `${what}: the page it is on`);
+      wv.url = 'https://kick.com/raided';
+      await reload.dispatch('click');
+      assert.deepEqual(loadsOf(wv), [SLUG], `${what}: back to the channel`);
+      doc.visibilityState = 'hidden';
+      ml.reloadAllStreamContainers();
+      assert.equal(wv.getAttribute('src'), SLUG, `${what}: in the tray`);
+      await doc.getElementById('grid-cell-kick-foo_bar').querySelector('.chat-popout-btn').dispatch('click');
+      assert.deepEqual(callsOf('openExternal'), [['openExternal', SLUG]], what);
+    }
+  }
+  // A newer good answer still wins.
+  reset();
+  state.currentStatuses = [status({ isLive: true, resolvedUrl: SLUG })];
+  const { cell, wv } = openCell('kick', 'Foo_Bar', SLUG);
+  state.currentStatuses = [status({ isLive: true, resolvedUrl: 'https://kick.com/foo_bar' })];
+  await cell.querySelector('.reload-btn').dispatch('click');
+  assert.deepEqual(loadsOf(wv), ['https://kick.com/foo_bar']);
 });
 
 // ── Playback watch (rules in renderer-playback-watch.test.js) ───────────────

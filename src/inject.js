@@ -958,6 +958,25 @@ export const playbackProbeScript = `
   })();
 `;
 
+// The id of the video a YouTube page's own player has and is not done with, else
+// ''. Asked before a new broadcast is loaded into a cell (refreshStreamTab in
+// multi-lurk.js). main/youtube-player.js asks pop-outs with the same script, and
+// a test holds the two together.
+export const playingVideoScript = `
+  (function() {
+    // The miniplayer goes on playing while the page shows something else.
+    if (!/^\\/(watch$|live\\/|(@|c\\/|channel\\/|user\\/)[^/]+\\/live\\/?$)/.test(location.pathname)) return '';
+    const player = document.getElementById('movie_player');
+    const video = player && player.querySelector('video');
+    // Nothing loaded: a countdown to the broadcast, an error, or a page that
+    // came up in the tray and never fetches the stream.
+    if (!video || video.readyState < 1 || video.ended) return '';
+    if (typeof player.getVideoData !== 'function' || player.getPlayerState() === 0) return '';
+    const data = player.getVideoData();
+    return (data && data.video_id) || '';
+  })();
+`;
+
 // Starts a player Chromium refused to start because it is muted and out of
 // sight. Only ever run while the app itself silences the cell.
 export const startPlaybackScript = `

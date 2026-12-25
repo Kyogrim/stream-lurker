@@ -137,6 +137,21 @@ test('60: removing a channel takes its card, the counts and its Live Now row at 
   assert.match(doc.getElementById('streams-grid').textContent, /No streamers added yet/);
 });
 
+test('scan#3: the status of an open cell that left the list reaches its header, and no list or count', () => {
+  // A real scan sends it from now on (dashboardResults in main/scan-planner.js).
+  const doc = start(cfg(S('twitch:alpha', 'kick:bravo'), { watchTime: { streamers: { 'twitch:alpha': 60 }, platforms: { twitch: 60 }, daily: {} } }), [live('twitch:alpha'), off('kick:bravo')]);
+  leaderboard.renderLeaderboard();
+  const before = { ...shown(doc), stats: doc.getElementById('leaderboard-panel').innerHTML };
+  assert.match(before.stats, /alpha/);
+  state.currentStatuses = [live('twitch:alpha'), off('kick:bravo'), live('kick:gone')];
+  state.activeContainers = ['kick:gone'];
+  dashboard.renderStreamsGrid();
+  dashboard.updateStats();
+  liveNow.renderLiveNow();
+  leaderboard.renderLeaderboard();
+  assert.deepEqual({ ...shown(doc), stats: doc.getElementById('leaderboard-panel').innerHTML }, before);
+});
+
 test('60: a channel no scan has covered yet is "Checking...", among the others and by priority', () => {
   const doc = start(cfg(S('twitch:quiet', 'twitch:fresh', 'twitch:on', 'kick:last')), [off('twitch:quiet'), live('twitch:on'), off('kick:last')]);
   assert.deepEqual(shown(doc).cards, ['on LIVE', 'quiet OFFLINE', 'fresh Checking...', 'last OFFLINE']);
