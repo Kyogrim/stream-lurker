@@ -15,7 +15,7 @@
 // merged list itself, and a sync where every fetch failed stores nothing.
 
 const { SCAN_REQUEST_TIMEOUT_MS, fetchTextWithDeadline, parseJsonBody } = require('./scan-fetch');
-const { extractYtVideoTitle } = require('./youtube-live');
+const { extractYtVideoTitle, youtubePageRequest, youtubePageProblem } = require('./youtube-live');
 
 const SCHEDULE_CONCURRENCY = 3;
 const SCHEDULE_BATCH_DELAY_MS = 300;
@@ -235,16 +235,13 @@ function createScheduleSync({ fetch, userAgent, clientId, runParallel, log = () 
       const name = String(username);
       const url = `https://www.youtube.com/${name.startsWith('@') ? name : `@${name}`}/live`;
       // The page is over 1 MB, so it gets the scanner's doubled deadline.
-      const response = await fetchTextWithDeadline(fetch, url, {
-        headers: { 'User-Agent': ua(), 'Accept-Language': 'en-US,en;q=0.9' },
-      }, 2 * timeoutMs);
+      const response = await fetchTextWithDeadline(fetch, url, youtubePageRequest(ua()), 2 * timeoutMs);
       if (!response.ok) return { events: null, error: `HTTP ${response.status}` };
       // Only a channel page can say "nothing scheduled". A consent
       // interstitial or an error page answers 200 too, and has no event
       // either.
-      if (!/ytInitialData|ytInitialPlayerResponse/.test(response.text)) {
-        return { events: null, error: 'not a YouTube channel page' };
-      }
+      const problem = youtubePageProblem(response.text);
+      if (problem) return { events: null, error: problem };
       return { events: parseYoutubeSchedule(response.text, username) };
     } catch (e) {
       return { events: null, error: failureText(e) };

@@ -115,9 +115,9 @@ function createStreamLiveness() {
       return now - e.firstOfflineAt >= offlineMinSpanMs(intervalMs);
     },
 
-    // Whether this minute of an open cell counts as watch time. A key the
-    // scanner knows nothing about (opened by hand, not monitored, or removed
-    // from the list while open) is credited as before. `transition` is
+    // Whether this minute of an open cell counts as watch time. A key no scan
+    // has reported on yet is credited; every open cell is covered by the next
+    // one, on the list or not (scanTargets, scan-planner.js). `transition` is
     // 'paused' or 'resumed' on the minute the answer changes, for the log.
     credit(key, now, intervalMs) {
       const e = entries.get(key);
@@ -143,9 +143,9 @@ function createStreamLiveness() {
       entries.delete(key);
     },
 
-    // Drops keys the latest scan did not cover (no longer monitored), so a
-    // cell left open for a removed streamer is not starved of credit by an
-    // entry that can never be refreshed.
+    // Drops keys the latest scan did not cover (off the list, with no open
+    // cell), so what was known before a streamer was removed does not count
+    // against a cell opened after they are added back.
     retain(keys) {
       for (const key of entries.keys()) {
         if (!keys.has(key)) entries.delete(key);

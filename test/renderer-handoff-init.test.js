@@ -288,6 +288,13 @@ test('r2-11: streams main opens or closes while the dashboard boots are all acco
   // After the restore, stream events sync at once again.
   listeners.onOpenStreamTab({ platform: 'twitch', username: 'Next' });
   assert.deepEqual(syncs().at(-1), ['kick:beta', 'twitch:alpha', 'twitch:late', 'twitch:next']);
+  // A refresh reaches its own cell and leaves the open list alone (finding 8).
+  const loads = {};
+  for (const id of cells()) doc.getElementById(id).querySelector('webview').loadURL = (u) => { (loads[id] ||= []).push(u); return Promise.resolve(); };
+  const syncCount = syncs().length;
+  listeners.onRefreshStreamTab({ platform: 'twitch', username: 'late' });
+  assert.deepEqual(loads, { 'grid-cell-twitch-late': ['https://www.twitch.tv/late'] });
+  assert.equal(syncs().length, syncCount);
   listeners.onCloseStreamTab({ platform: 'kick', username: 'beta' });
   assert.deepEqual(syncs().at(-1), ['twitch:alpha', 'twitch:late', 'twitch:next']);
   listeners.onCloseAllStreamTabs();

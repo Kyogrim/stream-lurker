@@ -142,7 +142,8 @@ export function streamUrl(platform, username, status) {
   const u = username.toLowerCase();
   switch (platform.toLowerCase()) {
     case 'twitch': return `https://www.twitch.tv/${u}`;
-    case 'kick': return `https://kick.com/${u}`;
+    // Kick's URL name can differ from the name it shows (main/kick-scan.js).
+    case 'kick': return status?.resolvedUrl || `https://kick.com/${u}`;
     case 'youtube': return `https://www.youtube.com/${u.startsWith('@') ? u : '@' + u}/live`;
     case 'rumble': return status?.resolvedUrl || `https://rumble.com/c/${u}`;
     default: return '';

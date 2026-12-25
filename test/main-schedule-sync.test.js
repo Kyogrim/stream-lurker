@@ -173,7 +173,7 @@ test('F81: no title, a bad escape, or a title only far past videoDetails falls b
 });
 
 test('F81: the scanner\'s live title uses the same decoding', () => {
-  const html = `<link rel="canonical" href="https://www.youtube.com/watch?v=abcdefghijk"><script>{"videoDetails":{"videoId":"abcdefghijk","title":"Tom \\u0026 Jerry \\"live\\" {24/7}","isLiveContent":true},"viewCount":"12"}</script>`;
+  const html = `<link rel="canonical" href="https://www.youtube.com/watch?v=abcdefghijk"><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abcdefghijk","title":"Tom \\u0026 Jerry \\"live\\" {24/7}","isLiveContent":true},"viewCount":"12"}</script>`;
   assert.equal(parseYoutubeLivePage(html).title, 'Tom & Jerry "live" {24/7}');
 });
 
@@ -221,7 +221,7 @@ test('G4.5: one streamer failing keeps its old events; the others are replaced',
   assert.equal(shouldStoreSchedule(result), true);
   assert.deepEqual(result.events.map(e => e.id).sort(), ['a-new', 'b-old', 'c-old']);
   assert.ok(logs.some(l => /Sync failed for 2 streamers, kept previous schedule for them\./.test(l)), logs.join('\n'));
-  assert.ok(logs.some(l => /YouTube schedules failed for 1 of 1 streamer: Chan \(not a YouTube channel page\)/.test(l)), logs.join('\n'));
+  assert.ok(logs.some(l => /YouTube schedules failed for 1 of 1 streamer: Chan \(YouTube sent its cookie consent page\)/.test(l)), logs.join('\n'));
 });
 
 test('G4.5: a GQL 200 with errors is a failure; an unknown user or no segments is a real empty schedule', async () => {
@@ -248,6 +248,26 @@ test('G4.5: a YouTube channel page with nothing scheduled is empty; a consent or
   const result = await sync.syncSchedules({ youtube: ['empty', 'consent', 'up'], previous, now: NOW });
   assert.deepEqual(result.failed, ['youtube:consent']);
   assert.deepEqual(result.events.map(e => e.id).sort(), ['c-old', `yt-up-${SOON_SEC}`]);
+});
+
+test('6: the YouTube request answers the cookie question, so an EU address gets the channel page', async () => {
+  // As YouTube treats a request from the EU: the page itself only with an
+  // answered SOCS cookie, which reaches it from the header only when the
+  // stored cookies are left out.
+  const inits = [];
+  const sync = createScheduleSync({
+    fetch: async (url, init) => {
+      inits.push(init);
+      const answered = init.credentials === 'omit' && /SOCS=CAE=/.test((init.headers || {}).Cookie || '');
+      return response(200, answered ? ytUpcoming(SOON_SEC) : CONSENT_PAGE);
+    },
+    userAgent: () => 'UA', clientId: 'cid', runParallel, log: () => {}, timeoutMs: 50,
+  });
+  const result = await sync.syncSchedules({ youtube: ['up'], now: NOW });
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.events.map(e => e.id), [`yt-up-${SOON_SEC}`]);
+  assert.equal(inits.length, 1);
+  assert.equal(inits[0].headers['User-Agent'], 'UA');
 });
 
 test('G4.5: with no Twitch or YouTube streamers left, the sync stores an empty list', async () => {
