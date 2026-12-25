@@ -483,6 +483,29 @@ test('audit-32: a press and its release are one click, so a polling ad gets one 
   ]), ['https://ad.example/1']);
 });
 
+test('audit-32: a tap is one gesture too, although it ends in a touchEnd and then a gestureTap', () => {
+  // The order Chromium sends; the gestureTap waits for a possible second tap,
+  // or for a page that is busy.
+  for (const tapAt of [1090, 1400, 3000]) {
+    assert.deepEqual(playInputs([
+      [1000, 'touchStart'], [1080, 'touchEnd'], [1085, 'https://ad.example/1'], [tapAt, 'gestureTap'],
+      [tapAt + 5, 'https://ad.example/2'], [tapAt + 1000, 'https://ad.example/3'], [tapAt + 2100, 'https://ad.example/4'], [tapAt + 4000, 'https://ad.example/5'],
+    ]), ['https://ad.example/1'], `gestureTap at ${tapAt}`);
+  }
+  // The next tap counts, and so does a click after one.
+  assert.deepEqual(playInputs([
+    [1000, 'touchEnd'], [1005, 'https://ad.example/1'], [1010, 'gestureTap'],
+    [4000, 'touchEnd'], [4010, 'gestureTap'], [4012, 'https://chat.example/2'],
+    [7000, 'touchEnd'], [7005, 'gestureTap'], [7010, 'https://chat.example/3'],
+    [10000, 'mouseDown'], [10090, 'mouseUp'], [10092, 'https://chat.example/4'],
+  ]), ['https://ad.example/1', 'https://chat.example/2', 'https://chat.example/3', 'https://chat.example/4']);
+  // Taps that come without a touchEnd are each a gesture of their own.
+  assert.deepEqual(playInputs([
+    [1000, 'gestureTap'], [1005, 'https://chat.example/1'], [4000, 'gestureTap'], [4005, 'https://chat.example/2'],
+    [7000, 'mouseDown'], [7005, 'https://chat.example/3'], [10000, 'gestureTap'], [10005, 'https://chat.example/4'],
+  ]), ['https://chat.example/1', 'https://chat.example/2', 'https://chat.example/3', 'https://chat.example/4']);
+});
+
 test('audit-32: a spent press costs the user nothing: links, a second click and Enter still open', () => {
   assert.deepEqual(playInputs([
     [1000, 'mouseDown'], [1090, 'mouseUp'], [1092, 'https://chat.example/link'],
