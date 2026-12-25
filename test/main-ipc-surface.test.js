@@ -256,7 +256,7 @@ test('G1.4: a pop-out is a stream surface, keeps its label, and loads only a pla
   // No address bar: the "name · PLATFORM" title is the only cue to what it shows.
   assert.match(pop, /win\.on\('page-title-updated', \(e\) => e\.preventDefault\(\)\);/);
   // `url` comes from the renderer.
-  assert.match(pop, /win\.loadURL\(isPlatformUrl\(url\) \? url : streamWatchUrl\(platform, username\)\);/);
+  assert.match(pop, /const channelUrl = streamWatchUrl\(platform, username\);\s*const page = isPlatformUrl\(url\) \? url : channelUrl;\s*win\.loadURL\(page\);/);
   assert.equal((pop.match(/\.loadURL\(/g) || []).length, 1, 'no other load in the handler');
 });
 

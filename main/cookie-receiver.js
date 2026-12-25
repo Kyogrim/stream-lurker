@@ -170,6 +170,8 @@ function autoSyncRefusalFor(reason) {
 //   isSignedOut(platform)   auto re-sync is refused for it (C1 SIGNED_OUT); a
 //                           string is the error to send, anything else truthy
 //                           sends SIGNED_OUT_ERROR
+//   isChecking(platform)    a manual import for it is still running; one the app
+//                           has given up on never gets an outcome
 //   onManualImport(platform, result)  after a manual import succeeded
 //   onAutoAttempt({ platform, ok, error, status })  after every automatic
 //                           re-sync that got past the pairing code, platform
@@ -179,6 +181,7 @@ function autoSyncRefusalFor(reason) {
 function createReceiverHandler(deps) {
   const { getPort, getPairingCode, guard, importers, log = () => {} } = deps;
   const isSignedOut = deps.isSignedOut || (() => false);
+  const isChecking = deps.isChecking || (() => true);
   const onManualImport = deps.onManualImport || (() => {});
   const onAutoAttempt = deps.onAutoAttempt || (() => {});
   const onCodeRejected = deps.onCodeRejected || (() => {});
@@ -276,7 +279,13 @@ function createReceiverHandler(deps) {
       guard.succeed();
 
       const connectId = typeof payload.connectId === 'string' && NONCE.test(payload.connectId) ? payload.connectId.toLowerCase() : '';
-      if (asking) return send(200, clicks.get(connectId) || { state: 'unknown' });
+      if (asking) {
+        const { platform: asked, ...outcome } = clicks.get(connectId) || { state: 'unknown' };
+        // 'running' for good would keep the platform out of every re-sync and
+        // turn down every click until the app is restarted.
+        if (outcome.state === 'running' && !isChecking(asked)) return send(200, { state: 'unknown' });
+        return send(200, outcome);
+      }
 
       const platform = String(payload.platform || '').toLowerCase();
       const cookies = Array.isArray(payload.cookies) ? payload.cookies : [];
@@ -301,7 +310,7 @@ function createReceiverHandler(deps) {
       }
 
       if (!auto) clickId = connectId;
-      noteClick(clickId, { state: 'running' });
+      noteClick(clickId, { state: 'running', platform });
       let result;
       try {
         result = await importers[platform](cookies, { auto });

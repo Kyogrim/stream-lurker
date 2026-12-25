@@ -181,7 +181,7 @@ class FakeEl {
 
 // close(): the popup is gone, as after a click anywhere else in the browser.
 // Its page is torn down, so nothing it waits for ever comes back to it.
-function loadPopup({ storage, net, cookies }) {
+function loadPopup({ storage, net, cookies, noAlarms = false }) {
   let closed = false;
   const alarms = [];
   const never = new Promise(() => {});
@@ -214,7 +214,7 @@ function loadPopup({ storage, net, cookies }) {
         onChanged: { addListener: (fn) => storage.listeners.push((...args) => { if (!closed) fn(...args); }) },
       },
       cookies,
-      alarms: { create: (name, info) => { alarms.push({ name, info }); } },
+      ...(!noAlarms && { alarms: { create: (name, info) => { alarms.push({ name, info }); } } }),
       runtime: { sendMessage: async (msg) => bg.handler(msg) },
     },
   };
@@ -575,6 +575,18 @@ test('a Connect that works after its popup closed is auto-synced from then on', 
   const pass = await sendMessage(bg.listeners, { type: 'resync-now' });
   assert.equal(pass.results.youtube.kind, 'ok');
   assert.deepEqual(net.imports.map((i) => !!i.body.auto), [false, true]);
+});
+
+test('a popup under the manifest of connector 1.0 or 1.1, which had no alarms permission, still connects', async () => {
+  // The app replaces the files at once; the browser keeps the manifest it read
+  // until it restarts or the extension is reloaded.
+  const storage = makeStorage({ pairingCode: CODE });
+  const net = makeLoopback({ 47100: { kind: 'app', code: CODE } });
+  const p = loadPopup({ storage, net, cookies: makeCookieJar(YT_COOKIES), noAlarms: true });
+  await waitFor(() => !p.btn('youtube').disabled, 'verified status');
+  p.btn('youtube').click();
+  await waitFor(() => /connected/.test(p.byId.result.textContent), 'the answer');
+  assert.deepEqual([net.imports.length, storage.data.connectedPlatforms, storage.data.pendingConnects], [1, ['youtube'], {}]);
 });
 
 test('a Connect that is refused after its popup closed turns nothing on, and the next popup says why', async () => {

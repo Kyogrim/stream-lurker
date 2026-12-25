@@ -466,7 +466,8 @@ test('8-D1: a new dashboard is shown or hidden by presentNewWindow, never just l
 test('5-D1: every pop-out is watched for a dead player, and counts for its stream only while open', () => {
   const pop = block("ipcMain.handle('popout-stream'");
   assert.ok(before(pop, 'popoutWindows.set(key, win);', 'keepPopoutPlaying(win, key, {'));
-  assert.match(pop, /openedOn: isPlatformUrl\(url\) \? url : streamWatchUrl\(platform, username\)/, 'the address it was loaded on');
+  assert.match(pop, /const page = isPlatformUrl\(url\) \? url : channelUrl;/);
+  assert.ok(before(pop, 'win.loadURL(page);', 'openedOn: theirs === true ? channelUrl : page, theirs: theirs === true'), 'the address it was loaded on, unless that is the user\'s own');
   const closed = pop.slice(pop.indexOf("win.on('closed'"));
   assert.match(closed, /playbackCredit\.forget\(key, 'popout'\);/);
   const keep = block('function keepPopoutPlaying(');

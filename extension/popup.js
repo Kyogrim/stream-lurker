@@ -117,7 +117,9 @@ async function connect(platform) {
       return;
     }
     const connectId = await SL.startConnect(store, platform);
-    chrome.alarms.create(SL.CONNECT_ALARM, { delayInMinutes: 1 });
+    // Missing while the browser still holds the manifest of connector 1.0 or
+    // 1.1, whose files the app has replaced. The next popup asks, then.
+    if (chrome.alarms) chrome.alarms.create(SL.CONNECT_ALARM, { delayInMinutes: 1 });
     setResult(`Stream Lurker is signing in to ${name}… You can close this popup.`, null);
     const r = await SL.postImport({ ...deps, port: app.port, code: pairingCode, platform, cookies, connectId });
     await SL.finishConnect(store, platform, connectId, r, { shown: true });

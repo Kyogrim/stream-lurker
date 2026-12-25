@@ -1627,6 +1627,38 @@ test('1-D2: a new broadcast is loaded at once where the user only clicked in the
   }
 });
 
+test('1-D2: a user back on the channel\'s page after another video gets the new broadcast at once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { wv } = openCell('youtube', '@chan', LIVE);
+  await watchFor(t, 60000, playing(wv));
+  onVideo(wv, 'AAAAAAAAAAA');
+  clickIn(wv);
+  let s = 500;
+  const at = (url, movedByHand) => () => { wv.url = url; s += 13; wv.sample = atWork(player({ t: s }, { movedByHand })); };
+  await watchFor(t, 60000, at('https://www.youtube.com/watch?v=USERSCHOICE', true));
+  await watchFor(t, 60000, at(LIVE, true));
+  await ml.refreshStreamTab('youtube', '@chan', 'BBBBBBBBBBB');
+  assert.deepEqual(loadsOf(wv), [LIVE], 'although they are still in the page');
+});
+
+test('1-D1: the pop-out button says whether the page is one the user went to', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  for (const [what, url, movedByHand, theirs] of [
+    ['the channel', LIVE, false, false],
+    ['a video they picked', 'https://www.youtube.com/watch?v=USERSCHOICE', true, true],
+    ['a video YouTube went on to', 'https://www.youtube.com/watch?v=nextUpNext1', false, false],
+  ]) {
+    reset();
+    api.calls.length = 0;
+    const { cell, wv } = openCell('youtube', '@chan', LIVE);
+    let s = 500;
+    await watchFor(t, 60000, () => { wv.url = url; s += 13; wv.sample = player({ t: s }, { movedByHand }); });
+    await cell.querySelector('.popout-btn').dispatch('click');
+    assert.deepEqual(callsOf('popoutStream'), [['popoutStream', 'youtube', '@chan', url, theirs]], what);
+  }
+});
+
 test('1-D2: a broadcast that waits is not loaded twice, nor into a cell that is gone', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
   const waiting = async () => {

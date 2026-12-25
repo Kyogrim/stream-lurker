@@ -191,11 +191,13 @@ First launch walks you through it, and you can reopen the guide any time from
   - **Stopping it.** Click **Stop** next to a platform in the popup's Auto-sync list, clear
     the pairing code to pause all syncing, or remove the extension. **New code** in Platform
     Logins makes the app reject the code the extension has saved.
-- **When a session ends.** Stream Lurker asks Twitch, YouTube and Kick whether your sessions
-  still work, shortly after launch and every 45 minutes. After two clear "signed out" answers it
-  shows the platform as disconnected and notifies you once. If your browser is signed in, the next
-  automatic re-sync connects it again. If a sign-in is already gone when the app starts, it tells you
-  then, at most once a week per platform.
+- **When a session ends.** Stream Lurker asks Twitch and YouTube whether your sessions still work,
+  shortly after launch and every 45 minutes. After two clear "signed out" answers it shows the
+  platform as disconnected and notifies you once. Kick's own page drops a session that has ended, so
+  the app notices that one while a Kick stream is open, or when it asks Kick during the extension's
+  re-sync (the first one after a start, then every 12 hours). If your browser is signed in, the next
+  automatic re-sync connects the platform again. If a sign-in is already gone when the app starts, it
+  tells you then, at most once a week per platform.
 - **When Connect is refused.** If YouTube or Kick does not accept the session from your browser,
   Connect says so and puts your previous session back. "Not confirmed yet" means the cookies were
   saved but the app could not see the platform accept them. Only one Connect per platform is checked at

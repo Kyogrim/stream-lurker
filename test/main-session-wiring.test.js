@@ -790,6 +790,40 @@ test('a re-sync that lands while the Kick window is open is not a sign-in made i
   assert.equal((await lab.extension('kick', kickCookies('new'), { auto: true })).success, true);
 });
 
+test('Re-authenticate opened while a Connect Kick is being refused leaves the extension\'s re-sync on', async () => {
+  const lab = await clickLab('kick');
+  const click = lab.extension('kick', kickCookies('dead'));
+  await lab.clock.advance(1500); // the dead one is in the jar, on trial
+  assert.ok(values(lab.jar).includes('.kick.com session_token=dead'));
+  const modal = lab.call('open-login-modal', { platform: 'kick' });
+  assert.equal((await click).success, false);
+  assert.equal((await lab.settle(modal)).success, true, 'on the session that was put back');
+  assert.equal(signedOutOf(lab, 'kick'), false);
+  assert.equal((await lab.extension('kick', kickCookies('old'), { auto: true })).httpStatus, 200);
+});
+
+test('a Connect that never ends in the app does not keep the platform out of re-syncs', async () => {
+  // Chromium's network service crashes under one cookie call: that one is lost.
+  const lab = await clickLab('youtube');
+  const code = lab.main.config.extensionPairingCode;
+  const ask = async (connectId) => (await lab.fetch('http://127.0.0.1:47100/import-result', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pairing-Code': code }, body: JSON.stringify({ connectId }),
+  })).json();
+  const { set } = lab.jar;
+  let lost = false;
+  lab.jar.set = (d) => { if (lost) return set(d); lost = true; return new Promise(() => {}); };
+  const id = 'f'.repeat(32);
+  lab.fetch('http://127.0.0.1:47100/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pairing-Code': code },
+    body: JSON.stringify({ platform: 'youtube', cookies: googleCookies('new'), connectId: id }),
+  }).catch(() => {});
+  await lab.clock.advance(60 * 1000);
+  assert.deepEqual(await ask(id), { state: 'running' });
+  await lab.clock.advance(3 * 60 * 1000);
+  assert.deepEqual(await ask(id), { state: 'unknown' });
+  assert.equal((await lab.extension('youtube', googleCookies('old'), { auto: true })).httpStatus, 200);
+});
+
 test('a new sign-in in the Kick window turns re-sync off, also when a session was there before it', async () => {
   // Kick's page drops the dead session as the window opens; then the user signs in.
   const lab = await clickLab('kick');
@@ -1048,8 +1082,10 @@ for (const platform of PLATFORMS) {
 // of 0.15 or later leaves in config.json, before the saved sessions are looked
 // at: loadDashboard runs first.
 test('the first launch after v0.14 clears a Kick account that never was one without announcing an expiry', async () => {
-  for (const [label, saved, told] of [
+  for (let [label, saved, told, restarted] of [
     ['v0.14, never signed in', { accounts: { kick: 'Kick User' } }, []],
+    ['the same, quit within seconds and started again', { accounts: { kick: 'Kick User' } }, [], true],
+    ['v0.14, a named account, started twice', { accounts: { kick: 'me' } }, ['Kick session expired'], true],
     ['v0.14, a named account', { accounts: { kick: 'me' } }, ['Kick session expired']],
     ['v0.15, a sign-in whose name was never found', { accounts: { kick: 'Kick User' }, dashboardStorageMigrated: true }, ['Kick session expired']],
   ]) {
@@ -1061,6 +1097,8 @@ test('the first launch after v0.14 clears a Kick account that never was one with
     });
     lab.main.loadConfig();
     lab.main.config.dashboardStorageMigrated = true;
+    // The first start may be over before it has looked at the account.
+    if (restarted) { saved = JSON.parse(JSON.stringify(lab.main.config)); lab.main.loadConfig(); }
     const [, visitor] = kickCookies('x');
     await lab.jar.set({ ...visitor, url: 'https://kick.com' });
     await lab.settle(lab.main.validateSavedSessions());
@@ -1070,5 +1108,28 @@ test('the first launch after v0.14 clears a Kick account that never was one with
     const log = lab.log.join('\n');
     assert.equal(/holds no Kick sign-in/.test(log), told.length === 0, label);
     assert.equal(/Session expired for KICK/.test(log), told.length > 0, label);
+    assert.equal('kickFrom014' in lab.main.config, false, `${label}: asked once`);
   }
+});
+
+test('a Kick account that works on the first launch after v0.14 is an ordinary one from then on', async () => {
+  const store = require('../main/config-store');
+  let saved = { accounts: {}, dashboardStorageMigrated: true, kickFrom014: true };
+  const lab = createLab({
+    kick: kickPage(() => true),
+    expose: ['loadConfig'],
+    modules: { './main/config-store': { ...store, loadConfigFromDisk: () => ({ status: 'loaded', data: saved }), saveConfigFile: () => ({}) } },
+  });
+  lab.main.loadConfig();
+  assert.equal('kickFrom014' in lab.main.config, false, 'signed out before it was looked at');
+  saved = { accounts: { kick: 'Kick User' } };
+  lab.main.loadConfig();
+  assert.equal(lab.main.config.kickFrom014, true);
+  for (const c of kickCookies('live')) await lab.jar.set({ ...c, url: 'https://kick.com' });
+  await lab.settle(lab.main.validateSavedSessions());
+  assert.equal('kickFrom014' in lab.main.config, false);
+  // Its real expiry, at a later launch, is one to hear about.
+  lab.jar.drop('session_token', 'kick.com');
+  await lab.settle(lab.main.validateSavedSessions());
+  assert.deepEqual(titles(lab), ['Kick session expired']);
 });

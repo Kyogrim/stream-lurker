@@ -45,6 +45,7 @@ async function startReceiver(overrides = {}) {
     guard: overrides.guard || createPairingGuard(),
     importers: overrides.importers || { twitch: importer('twitch'), youtube: importer('youtube'), kick: importer('kick') },
     isSignedOut: overrides.isSignedOut || ((p) => signedOut.has(p)),
+    ...(overrides.isChecking && { isChecking: overrides.isChecking }),
     onManualImport: overrides.onManualImport || ((p) => { manual.push(p); signedOut.delete(p); }),
     onAutoAttempt: (a) => autoAttempts.push(a),
     onCodeRejected: () => { codeRejections++; },
@@ -1028,6 +1029,28 @@ test('/import-result tells how a click went, by its id, once its popup is gone',
   assert.equal((await ask(id('a'), { 'X-Pairing-Code': CODE, Origin: 'https://evil.example' })).status, 403);
   assert.equal((await request(r.port, { path: '/import-result' })).status, 405);
   assert.equal((await request(r.port, { method: 'POST', path: '/import-result', headers: { 'Content-Type': 'text/plain' }, body: '{}' })).status, 415);
+});
+
+test('/import-result does not call a click running that the app has given up on', async (t) => {
+  const checking = new Set(['youtube']);
+  let finish;
+  const r = await startReceiver({
+    isChecking: (p) => checking.has(p),
+    importers: { youtube: () => new Promise((resolve) => { finish = resolve; }) },
+  });
+  t.after(r.close);
+  const post = (path, body) => request(r.port, { method: 'POST', path, headers: jsonHeaders({ 'X-Pairing-Code': CODE }), body });
+  const id = 'e'.repeat(32);
+  const ask = async () => (await post('/import-result', JSON.stringify({ connectId: id }))).json;
+  const click = post('/import', importBody({ platform: 'youtube', connectId: id }));
+  await until(() => finish);
+  assert.deepEqual(await ask(), { state: 'running' });
+  checking.clear();
+  assert.deepEqual(await ask(), { state: 'unknown' });
+  // Late, but an answer after all.
+  finish({ success: true, cookiesSet: 3 });
+  await click;
+  assert.deepEqual(await ask(), { state: 'done', httpStatus: 200, success: true, cookiesSet: 3 });
 });
 
 test('/import-result remembers a click that ended in an internal error, and only the last 50', async (t) => {

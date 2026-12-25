@@ -1016,6 +1016,13 @@ export const noteUserScript = `
     if (window.__userNoted) return;
     window.__userNoted = true;
     const byHand = function() { return !!navigator.userActivation && navigator.userActivation.isActive; };
+    // Chromium stops a page as it goes out of sight, and a click from just
+    // before that still counts then. One that counts later was a media key,
+    // which works on a page in the tray as well.
+    const hidden = function() { return document.visibilityState === 'hidden'; };
+    let hiddenAt = hidden() ? Date.now() : 0;
+    document.addEventListener('visibilitychange', function() { hiddenAt = hidden() ? Date.now() : 0; }, true);
+    const justHidden = function() { return hidden() && (!hiddenAt || Date.now() - hiddenAt <= 5000); };
     // Media events do not bubble; on the way down the document sees them all.
     document.addEventListener('pause', function(e) {
       const v = e.target;
@@ -1023,13 +1030,22 @@ export const noteUserScript = `
       if (v.tagName !== 'VIDEO' || !v.paused) return;
       // Whatever was clicked just before: a player at the very end of what it has
       // ran dry and stopped itself (one the user stops has seconds left, or has
-      // dropped everything), and a page out of sight is stopped by Chromium.
+      // dropped everything).
       const b = v.buffered;
       const dry = b.length > 0 && v.currentTime >= 0.5 && b.end(b.length - 1) - v.currentTime < 0.5;
-      v.__pausedByHand = byHand() && !dry && !v.ended && document.visibilityState !== 'hidden';
+      v.__pausedByHand = byHand() && !dry && !v.ended && !justHidden();
+      v.__pausedAt = Date.now();
     }, true);
     document.addEventListener('play', function(e) {
       if (e.target.tagName === 'VIDEO') e.target.__pausedByHand = false;
+    }, true);
+    // Play clicked while the network is down: both sites try for some 12 s and
+    // drop the media again, without a 'play' event (measured). That one died; it
+    // is not paused any more. The pause itself drops the media too, but its click
+    // came before it.
+    document.addEventListener('emptied', function(e) {
+      const v = e.target;
+      if (v.__pausedByHand && window.__userActedAt > v.__pausedAt && Date.now() - window.__userActedAt < 30000) v.__pausedByHand = false;
     }, true);
 
     // The focus alone says little: it stays in a page for hours after a click on

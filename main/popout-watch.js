@@ -47,7 +47,10 @@ function noteUser(contents, rules) {
 }
 
 //   win         the pop-out's BrowserWindow
-//   openedOn    the address it was opened on
+//   openedOn    the address it was opened on, or the channel's when that is a
+//               page the user had gone to in the cell
+//   theirs      whether it is such a page: then it is left alone until the
+//               channel's own is back
 //   channelUrl  () => the channel's own address
 //   rules       loadRules()
 //   isOnline    () => whether the PC has a network
@@ -55,7 +58,7 @@ function noteUser(contents, rules) {
 //               says something
 // Returns { look, stop, isUsers }. It stops by itself when the window closes.
 function watchPopout(win, {
-  platform, username, openedOn, channelUrl, rules, isOnline, report, log, timers = defaultTimers,
+  platform, username, openedOn, theirs = false, channelUrl, rules, isOnline, report, log, timers = defaultTimers,
 }) {
   const contents = win.webContents;
   const name = `${username} (${String(platform).toUpperCase()})`;
@@ -68,7 +71,7 @@ function watchPopout(win, {
   // The user stopped it. That player can die as well, and Twitch's calls itself
   // paused either way, but loading it again would start what they stopped.
   let pausedByUser = false;
-  let openedByUser = false;  // the page is one they went to, not the channel's
+  let openedByUser = theirs; // the page is one they went to, not the channel's
   let reloaded = false;      // and not seen playing since
 
   const isHome = (url) => {
@@ -130,7 +133,7 @@ function watchPopout(win, {
     st = next;
     // Not on 'playing' alone: a paused player that dies goes back to 0, which
     // reads as movement. And one they started again may never get to play: the
-    // page notes that click as well (byHand is false from then on).
+    // page then says that its pause is over (byHand is false from then on).
     if (state === 'user-paused') pausedByUser = true;
     else if (state === 'playing' && !(sample.main && sample.main.paused)) pausedByUser = false;
     else if (sample && sample.main && sample.main.byHand === false) pausedByUser = false;

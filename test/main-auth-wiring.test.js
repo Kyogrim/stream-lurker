@@ -93,7 +93,7 @@ test('F34: an expiry leaves a marker, and a launch asks YouTube before it connec
 
 test('issue-16: the login modal counts a YouTube cookie hit only for a session that is new since it opened', () => {
   const modal = section(/ipcMain\.handle\('open-login-modal'/);
-  const atOpen = modal.indexOf('const sessionAtOpen = readSessionId(p).catch(() => undefined);');
+  const atOpen = modal.indexOf('let sessionAtOpen = manualImports.onTrial(p) ? null : readSessionId(p).catch(() => undefined);');
   assert.ok(atOpen > 0 && atOpen < modal.indexOf('loginWin.loadURL(loginUrl'), 'read before the page loads');
   assert.match(section(/async function readSessionId\(/), /if \(platform === 'youtube'\) return youtubeAuthFingerprint\(await readYouTubeAuthCookies\(\)\);/);
   const detect = modal.slice(modal.indexOf('async function detectLogin('));

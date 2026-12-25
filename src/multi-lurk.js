@@ -931,7 +931,8 @@ function bindCellActions(cell, platform, username) {
     e.stopPropagation();
     let url = '';
     try { url = webview.getURL() || ''; } catch (err) { /* webview not ready */ }
-    window.api.popoutStream(platform, username, url);
+    // Whether that is a page they went to in the cell: it stays theirs out there.
+    window.api.popoutStream(platform, username, url, life.openedByUser === true);
     const note = cell.dataset.ghostMode === 'true' ? '' : ' (grid copy hidden to save CPU)';
     setCellPoppedOut(platform, username, true);
     appendLogMessage(`[Pop-out] Opened ${username} (${platform.toUpperCase()}) in a floating window${note}.`);

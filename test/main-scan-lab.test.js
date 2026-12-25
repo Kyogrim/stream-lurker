@@ -164,7 +164,7 @@ test('scan#1/#2: a pop-out follows its channel to a new broadcast, unless it pla
 // A main.js whose dashboard has popped out @Chan's stream: the whole way from the
 // button to main/popout-watch.js. `page` is { url, sample }: where its window is
 // and what the page in it answers the probe with.
-async function popoutLab(page) {
+async function popoutLab(page, opened = { url: YOUTUBE }) {
   const rules = await popoutWatch.loadRules();
   const video = { id: VIDEO_A };
   const wins = [];
@@ -195,7 +195,7 @@ async function popoutLab(page) {
     } },
   });
   await lab.open('youtube:@chan');
-  await lab.invoke('popout-stream', { platform: 'youtube', username: '@Chan', url: YOUTUBE });
+  await lab.invoke('popout-stream', { platform: 'youtube', username: '@Chan', ...opened });
   return { lab, video, win: wins[0] };
 }
 const popoutSample = (video, extra) => {
@@ -222,6 +222,28 @@ test('1-D1: a new broadcast is not loaded over a pop-out the user paused or took
     await lab.clock.advance(6000);
     assert.deepEqual(win.loads, Array(loads).fill(YOUTUBE), what);
     assert.equal(lab.log.some((l) => /@Chan \(YOUTUBE\) was paused or taken to another page/.test(l)), !loads, what);
+  }
+});
+
+test('1-D1: popped out from a cell on a video the user had picked, that video stays too', async () => {
+  const other = 'https://www.youtube.com/watch?v=USERSCHOICE';
+  for (const [what, opened, loads] of [
+    ['their video', { url: other, theirs: true }, []],
+    // YouTube went on to it by itself.
+    ['not theirs', { url: other, theirs: false }, [YOUTUBE]],
+    // Nothing the dashboard says makes the channel's own page anybody's.
+    ['the channel', { url: YOUTUBE, theirs: true }, [YOUTUBE]],
+    ['no page of a platform', { url: 'https://example.com/', theirs: true }, [YOUTUBE]],
+  ]) {
+    const page = { url: opened.url === other ? other : YOUTUBE, sample: popoutSample() };
+    const { lab, video, win } = await popoutLab(page, opened);
+    assert.deepEqual(win.loads, [page.url], what);
+    await lab.scan();
+    win.loads.length = 0;
+    video.id = VIDEO_B;
+    await lab.scan();
+    await lab.clock.advance(6000);
+    assert.deepEqual(win.loads, loads, what);
   }
 });
 

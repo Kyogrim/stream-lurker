@@ -207,6 +207,7 @@ function createManualImports({
       return hold;
     },
     onTrial,
+    running: (platform) => running.has(platform),
     // Whether an import other than `hold`'s now has its cookies in the jar.
     takenFrom: (platform, hold) => onTrial(platform) && running.get(platform) !== hold,
   };

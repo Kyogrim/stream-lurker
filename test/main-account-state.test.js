@@ -249,6 +249,7 @@ test('createManualImports: one sign-in by hand at a time per platform, on trial 
   const first = manual.begin('youtube');
   assert.equal(manual.begin('youtube'), null, 'a second one is turned away');
   assert.equal(manual.onTrial('youtube'), false, 'nothing written yet');
+  assert.deepEqual([manual.running('youtube'), manual.running('kick')], [true, false]);
   const kick = manual.begin('kick');
   assert.ok(kick, 'other platforms do not wait');
   first.claim();
@@ -279,6 +280,7 @@ test('createManualImports: one that never ends lets go after a while, and says w
   assert.deepEqual(abandoned, []);
   await clock.advance(1);
   assert.deepEqual(abandoned, ['kick']);
+  assert.equal(manual.running('kick'), false);
   assert.equal(manual.onTrial('kick'), false);
   const next = manual.begin('kick');
   next.claim();

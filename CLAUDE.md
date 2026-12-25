@@ -472,14 +472,17 @@ the background, so a release reaches only the users who click, whenever they cli
   an ad: at 15 s a break of 15 s ads read as a frozen player. The dashboard watches the cells, the grid
   copy of a popped-out stream included; main watches the pop-out windows (`main/popout-watch.js`). A
   pop-out the user paused or took to another page is never loaded again, not for a new broadcast
-  either. Minutes count while either copy plays.
+  either, and that goes for a page the user had gone to in the cell before popping it out (`theirs`).
+  Minutes count while either copy plays.
 - **"The user paused it" is never read from the player alone.** On Twitch and Kick a paused player, a
   starved one and one in the middle of a quality switch look the same (`currentTime` 0, nothing
   buffered). Only the click tells: `noteUserScript` (`src/inject.js`) notes a pause or a page change
   that came within 5 s of a real click or key (`navigator.userActivation`), and the probe hands it on
-  as `byHand`, `movedByHand` and `idleMs`. Main puts that script in every cell and pop-out at
-  `dom-ready` through `contents.mainFrame` (`noteUser` in `main/popout-watch.js`), because
-  `webContents.executeJavaScript` and `webview.executeJavaScript` wait until the page has stopped
+  as `byHand`, `movedByHand` and `idleMs`. A media key counts too, in the tray as well, but not in
+  the first 5 s out of sight, when Chromium stops pages itself. The pause is over at Play, even when
+  the network is down and the player never gets to play (`emptied`). Main puts that script in every
+  cell and pop-out at `dom-ready` through `contents.mainFrame` (`noteUser` in
+  `main/popout-watch.js`), because `webContents.executeJavaScript` and `webview.executeJavaScript` wait until the page has stopped
   loading: 10 to 13 s after `dom-ready` on Kick and Twitch, which can play after 4 s.
 - **The user is at work in a cell** when its webview is the active element of a window on screen and
   the page saw a click, key or scroll in the last 10 minutes (`userThere` in `src/multi-lurk.js`).
@@ -533,15 +536,16 @@ the background, so a release reaches only the users who click, whenever they cli
   finds a Google sign-in without a stored account asks YouTube first as well
   (`checkFoundYouTubeSession`, about 45 s after launch, then every 45 minutes until YouTube gives a
   clear answer). `youtubeExpiredFingerprint` is deleted only once the account is connected, never when
-  an import starts. The first launch after v0.14 (no `dashboardStorageMigrated` in the config) clears a
-  "Kick User" without a Kick sign-in cookie and announces nothing: v0.14 stored that name for anyone
-  who had opened a Kick stream.
+  an import starts. The first check of Kick after v0.14 (`config.kickFrom014`) clears a "Kick User"
+  without a Kick sign-in cookie and announces nothing: v0.14 stored that name for anyone who had
+  opened a Kick stream.
 - **Writing sign-in cookies:** one sign-in by hand (a Connect click or a paste) at a time per platform
   (`importingByHand`, `createManualImports` in `main/account-state.js`). Every import takes an
   `importTicket`: `claim()` before the first write, `valid()` after every await and before every cookie,
   then `refuse()` or `undo()`. A Sign Out always ends an import that is running. The sign-in window
   turns the extension's re-sync off only for a session made in it: it compares `readSessionId` when it
-  opens with the one it detects, and leaves out a token a re-sync wrote meanwhile.
+  opens (or once a Connect that is on trial then is over) with the one it detects, and leaves out a
+  token a re-sync wrote meanwhile.
   `ses.cookies.get({ domain })` leaves out the cookies of subdomains (measured on Electron 44.13.3): use
   `readSiteCookies(site)` in `main.js`.
 - **A Connect in the extension outlives its popup.** The popup closes on the first click anywhere else
@@ -549,7 +553,7 @@ the background, so a release reaches only the users who click, whenever they cli
   `pendingConnects`), and the worker (one-minute alarm, and before every re-sync) and the next popup
   ask the app through `/import-result` (`settleConnects`). Only the app's yes puts a platform in
   `connectedPlatforms`; marking it earlier would push a refused session over the working one every 30
-  minutes.
+  minutes. A click the app has given up on (`createManualImports`) is `unknown`, never `running`.
 - **Showing the dashboard:** `showDashboard()`, never `mainWindow.show()` alone. It does nothing while
   a quit is running (a new window would keep the quit from finishing) and opens a new dashboard when
   the old one is gone. To tell the two apart it calls `app.quit()` and refuses the `before-quit` ahead

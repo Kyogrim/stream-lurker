@@ -42,6 +42,9 @@ function page(host, { store = new Map(), hidden = false } = {}) {
     later() { p.ctx.navigator.userActivation.isActive = false; },
     pause(state) { set({ paused: true, ...state }); fire('pause', v); },
     play(state) { set({ t: 0, rs: 1, ...state, paused: false }); fire('play', v); },
+    hide(yes = true) { p.doc.visibilityState = yes ? 'hidden' : 'visible'; fire('visibilitychange', p.doc); },
+    // The player drops its media, as it does after a pause and when it gives up.
+    empty() { set({ t: 0, rs: 0, paused: true }); fire('emptied', v); },
     go(url, { type = 'push', sameDocument = true } = {}) { for (const fn of navigate) fn({ navigationType: type, destination: { url, sameDocument } }); },
     probe: () => JSON.parse(JSON.stringify(p.run(inject.playbackProbeScript))),
     byHand: () => p.probe().main.byHand,
@@ -110,6 +113,68 @@ test('4-D4: Chromium stopping a page out of sight is not the user, whatever they
   p.click();
   p.pause({ t: 0, rs: 1 });
   assert.equal(p.byHand(), false);
+});
+
+test('a media key pauses a page in the tray as well, and that is the user', async () => {
+  // Measured on Twitch: the key counts as an act in the page, out of sight or not.
+  const p = noted('www.twitch.tv');
+  p.hide();
+  await p.clock.advance(4_000);
+  p.click();
+  p.pause({ t: 0, rs: 1 });
+  assert.equal(p.byHand(), false, 'this soon it can be the click from before it went');
+  p.later();
+  p.play();
+  await p.clock.advance(20_000);
+  p.click();
+  p.pause({ t: 0, rs: 1 });
+  assert.equal(p.byHand(), true);
+  // Each time it goes out of sight anew.
+  p.play();
+  p.hide(false);
+  await p.clock.advance(60_000);
+  p.click();
+  p.hide();
+  p.pause({ t: 0, rs: 1 });
+  assert.equal(p.byHand(), false);
+  // Chromium stops the page before it says that it is hidden.
+  const early = noted('kick.com');
+  early.click();
+  early.doc.visibilityState = 'hidden';
+  early.pause({ t: 0, rs: 1 });
+  assert.equal(early.byHand(), false);
+});
+
+test('4-D1: Play clicked while the network is down ends the pause, although the player never gets to play', async () => {
+  // Measured on Twitch and Kick: no 'play' event comes, and some 12 s later the
+  // player drops its media.
+  for (const host of ['www.twitch.tv', 'kick.com']) {
+    const p = noted(host);
+    p.click();
+    await p.clock.advance(65);
+    p.pause({ t: 0, rs: 1 });
+    p.empty();
+    assert.equal(p.byHand(), true, 'the pause drops the media itself');
+    await p.clock.advance(75_000);
+    p.empty();
+    assert.equal(p.byHand(), true, 'and so does the network, later on');
+    p.click();
+    assert.equal(p.byHand(), true);
+    await p.clock.advance(12_000);
+    p.empty();
+    assert.equal(p.byHand(), false, host);
+  }
+  // A click in a paused page is not Play for ever, and one by a script never is.
+  const q = noted('www.twitch.tv');
+  q.click();
+  await q.clock.advance(65);
+  q.pause({ t: 0, rs: 1 });
+  await q.clock.advance(1_000);
+  q.click();
+  await q.clock.advance(31_000);
+  q.fire('pointerdown', q.v, { isTrusted: false });
+  q.empty();
+  assert.equal(q.byHand(), true);
 });
 
 test('a second dom-ready adds nothing, and a page without these interfaces still gets an answer', () => {

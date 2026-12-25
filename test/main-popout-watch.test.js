@@ -53,7 +53,7 @@ const CHANNEL = {
 
 // A pop-out on the mock clock. `page(ms since it loaded, how many loads)` is
 // what the probe finds in it.
-function popout(t, { platform = 'twitch', openedOn = CHANNEL[platform], username = 'Chan', page = playing, load = 'ok' } = {}) {
+function popout(t, { platform = 'twitch', openedOn = CHANNEL[platform], theirs, username = 'Chan', page = playing, load = 'ok' } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: T0 });
   const p = { page, load, url: openedOn, online: true, reports: [], logs: [], loads: [], probes: 0, minimized: false };
   let doc = 1;
@@ -110,6 +110,7 @@ function popout(t, { platform = 'twitch', openedOn = CHANNEL[platform], username
     platform,
     username,
     openedOn,
+    theirs,
     channelUrl: () => CHANNEL[platform],
     rules,
     isOnline: () => p.online,
@@ -205,6 +206,14 @@ test('5-D1, 4-D2: paused before the first look is paused as well, whatever the p
   }
 });
 
+test('4-D2: a pause in the middle of a Twitch ad holds when its player dies later and falls back to 0', async (t) => {
+  // Measured: the ad keeps its time while paused. Back at 0 it looks like movement.
+  const inAd = sample({ t: 46.31, paused: true, ahead: 3.92, byHand: true }, { player: 'paused' });
+  const p = popout(t, { page: since => (since < MIN ? playing(since) : since < 6 * MIN ? inAd : PAUSED_THEN_DEAD.twitch) });
+  await p.run(HOUR);
+  assert.deepEqual([p.loads, p.reports.at(-1)], [[], 'user-paused']);
+});
+
 test('4-D1: a Kick pop-out that ran dry in an outage is not the user\'s pause, and comes back', async (t) => {
   // Measured: silent from 09:30:04, dry at :10, its media gone at :53.
   const p = popout(t, {
@@ -295,6 +304,21 @@ test('1-D1: whose page it is, when the channel starts a new broadcast', async (t
       t.mock.timers.reset();
     }
   }
+});
+
+test('1-D1: opened on a video the user had picked in the cell, it is theirs until the channel is back', async (t) => {
+  const picked = 'https://www.youtube.com/watch?v=USERSCHOICE';
+  const p = popout(t, { platform: 'youtube', theirs: true, page: () => gate() });
+  p.url = picked;
+  assert.equal(await p.watch.isUsers(), true);
+  await p.run(30 * MIN);
+  assert.equal(await p.watch.isUsers(), true);
+  assert.deepEqual([p.loads, p.reports], [[], []], 'left alone, like any page they went to');
+  p.url = CHANNEL.youtube;
+  p.page = playing;
+  await p.run(MIN);
+  assert.equal(await p.watch.isUsers(), false);
+  assert.equal(p.reports.at(-1), 'playing');
 });
 
 test('1-D1: a video the user picked stays theirs when YouTube goes on to the next, until the channel is back', async (t) => {

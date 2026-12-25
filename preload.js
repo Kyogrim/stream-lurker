@@ -39,7 +39,7 @@ contextBridge.exposeInMainWorld('api', {
   forceScan: () => ipcRenderer.invoke('force-scan'),
   openStreamContainer: (platform, username) => ipcRenderer.invoke('open-stream-container', { platform, username }),
   closeStreamContainer: (platform, username) => ipcRenderer.invoke('close-stream-container', { platform, username }),
-  popoutStream: (platform, username, url) => ipcRenderer.invoke('popout-stream', { platform, username, url }),
+  popoutStream: (platform, username, url, theirs) => ipcRenderer.invoke('popout-stream', { platform, username, url, theirs }),
   updateActiveTabs: (tabsList) => ipcRenderer.invoke('update-active-tabs', tabsList),
   // [{ key: 'platform:username', state }], see src/playback-watch.js.
   reportPlayback: (reports) => ipcRenderer.invoke('report-playback', reports),

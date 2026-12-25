@@ -182,10 +182,6 @@ let configLockReason = '';
 // Set while .bak stands in for a config.json that could not be read: that file
 // is healthy and one save newer, so the first save keeps it (keepUnreadConfig).
 let configUnread = false;
-// Whether a version from 0.15 on has run with this config before: its first
-// start sets dashboardStorageMigrated. Up to 0.14 the app stored 'Kick User' for
-// anyone who had ever opened a Kick stream (validateSavedSessions).
-let ranSince015 = false;
 let configSkipLogged = false;
 let configBackupWarned = false;
 let configFlushWarned = false;
@@ -329,7 +325,12 @@ function loadConfig() {
       // Anyone with an existing config has already found their way around, so
       // don't greet upgraders with the first-run guide.
       if (config.onboardingComplete == null) config.onboardingComplete = true;
-      ranSince015 = !!loaded.dashboardStorageMigrated;
+      // Up to 0.14 the app stored 'Kick User' for anyone who had ever opened a
+      // Kick stream. The first start of a later version sets
+      // dashboardStorageMigrated, seconds before validateSavedSessions looks at
+      // the account, so this is kept for a start that ends in between.
+      if (!config.accounts.kick) delete config.kickFrom014;
+      else if (!loaded.dashboardStorageMigrated) config.kickFrom014 = true;
 
       // Rumble is a "coming soon" feature — force it off regardless of any
       // stale saved value so the scanner never polls it.
@@ -2873,7 +2874,7 @@ async function validateSavedSessions() {
       if (config.accounts && config.accounts[platform]) {
         // Older builds took Kick's visitor cookie for a login. Such an entry
         // was never an account, so it is not one that expired.
-        const neverSignedIn = platform === 'kick' && !ranSince015 && isPlaceholderName(config.accounts.kick);
+        const neverSignedIn = platform === 'kick' && config.kickFrom014 === true && isPlaceholderName(config.accounts.kick);
         if (neverSignedIn) {
           addLog('[Auth] Kick was listed as connected, but the app holds no Kick sign-in (only the visitor cookie every Kick page sets). Clearing it; connect Kick from Platform Logins to use an account.');
         } else {
@@ -2892,6 +2893,10 @@ async function validateSavedSessions() {
         notifyLoginSuccess(platform, config.accounts[platform]);
       }
       addLog(`[Auth] Session valid for ${platform.toUpperCase()} (${config.accounts[platform]}).`);
+    }
+    if (platform === 'kick' && config.kickFrom014) {
+      delete config.kickFrom014;
+      saveConfig();
     }
   }
 }
@@ -2943,8 +2948,10 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
     // sign-in made here: Re-authenticate on an account that still works finds
     // it on the first poll. A dead Google one (the expiry marker's) used to be
     // "detected" too, which saved a placeholder and cleared the marker. Read
-    // before the page loads; undefined if the read fails.
-    const sessionAtOpen = readSessionId(p).catch(() => undefined);
+    // before the page loads; undefined if the read fails. While a Connect click
+    // has its cookies on trial the jar holds those, so it is read once that is
+    // over (detectLogin): the session put back would look like a new one.
+    let sessionAtOpen = manualImports.onTrial(p) ? null : readSessionId(p).catch(() => undefined);
     let signedInHere = true;
 
     // Create the login modal window. Sandboxed: the sandbox changes no web API a
@@ -3002,6 +3009,7 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
       // The cookies in the jar are those of a Connect click or a paste, which
       // may yet be refused and taken out again.
       if (manualImports.onTrial(p)) return null;
+      if (!sessionAtOpen) sessionAtOpen = readSessionId(p).catch(() => undefined);
       const url = loginWin.webContents.getURL();
       if (!url || url === 'about:blank') return null;
 
@@ -3906,8 +3914,9 @@ ipcMain.handle('open-stream-container', (event, { platform, username }) => {
 // Pop a single stream out into its own always-on-top window (PiP-style). Reuses
 // the shared persist:default session so the user's login carries over. `url` is
 // the webview's current URL when available, so YouTube live-video state etc. is
-// preserved; otherwise we fall back to the channel page.
-ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
+// preserved; otherwise we fall back to the channel page. `theirs`: that page is
+// one the user had gone to in the cell, not the channel's.
+ipcMain.handle('popout-stream', (event, { platform, username, url, theirs }) => {
   const key = `${platform.toLowerCase()}:${username.toLowerCase()}`;
 
   const existing = popoutWindows.get(key);
@@ -3938,10 +3947,12 @@ ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
   win.webContents.setUserAgent(cellUserAgent(streamWatchUrl(platform, username), normalizedUserAgent, app.getVersion()));
   // `url` comes from the renderer (the cell's current page). Only a platform
   // page may be loaded into an always-on-top window on the logged-in session.
-  win.loadURL(isPlatformUrl(url) ? url : streamWatchUrl(platform, username));
+  const channelUrl = streamWatchUrl(platform, username);
+  const page = isPlatformUrl(url) ? url : channelUrl;
+  win.loadURL(page);
   popoutWindows.set(key, win);
   addLog(`[Pop-out] Opened floating window for ${username} on ${platform.toUpperCase()}.`);
-  keepPopoutPlaying(win, key, { platform, username, openedOn: isPlatformUrl(url) ? url : streamWatchUrl(platform, username) });
+  keepPopoutPlaying(win, key, { platform, username, openedOn: theirs === true ? channelUrl : page, theirs: theirs === true });
 
   win.on('closed', () => {
     popoutWindows.delete(key);
@@ -3955,13 +3966,14 @@ ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
 
 // Brings the player in a pop-out back when it dies, and counts it for the
 // stream's watch time (see popout-watch.js).
-function keepPopoutPlaying(win, key, { platform, username, openedOn }) {
+function keepPopoutPlaying(win, key, { platform, username, openedOn, theirs }) {
   loadPopoutRules().then((rules) => {
     if (win.isDestroyed()) return;
     popoutWatches.set(win, watchPopout(win, {
       platform,
       username,
       openedOn,
+      theirs,
       channelUrl: () => streamWatchUrl(platform, username),
       rules,
       isOnline: () => net.isOnline(),
@@ -5157,6 +5169,7 @@ const handleReceiverRequest = createReceiverHandler({
   guard: pairingGuard,
   importers: { twitch: holdingOnClick('twitch', importTwitchSession), youtube: holdingOnClick('youtube', importGoogleSession), kick: holdingOnClick('kick', importKickSession) },
   isSignedOut: (platform) => autoSyncRefusalFor(signedOutReasonIn(config.signedOutPlatforms, platform)),
+  isChecking: (platform) => manualImports.running(platform),
   onManualImport: connectedByExtension,
   onAutoAttempt: recordAutoSync,
   onCodeRejected: () => { extensionCodeRejectedAt = Date.now(); },

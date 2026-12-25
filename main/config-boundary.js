@@ -51,7 +51,7 @@ const IMPORT_KEYS = [
 // machine's cookie jar. twitchClientSecret stays in on purpose: it is the
 // user's own Twitch developer credential, restoring a setup elsewhere needs
 // it, and the file goes where the user chose to save it.
-const EXPORT_OMIT_KEYS = ['extensionPairingCode', 'youtubeExpiredFingerprint', 'signedOutPlatforms', 'launchExpiryToldAt'];
+const EXPORT_OMIT_KEYS = ['extensionPairingCode', 'youtubeExpiredFingerprint', 'signedOutPlatforms', 'launchExpiryToldAt', 'kickFrom014'];
 
 const WATCH_MAPS = ['streamers', 'platforms', 'streamerSessions', 'daily', 'streamerLongestMs', 'streamerLastSeen'];
 const WATCH_TOTALS = ['sessions', 'longestSessionMs'];

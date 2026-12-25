@@ -930,6 +930,14 @@ test('settleConnects: a click on its way to the app is not called lost, nor one 
   assert.match(storage.data.lastResyncResults.kick.message, /cannot say/);
 });
 
+test('settleConnects: a clock set back since the click does not make it wait for hours', async () => {
+  const storage = makeStorage({ pairingCode: CODE });
+  const net = makeLoopback({ 47100: { kind: 'app', code: CODE } }); // restarted since
+  await clickAt(storage, 'kick', NOW + 60 * MIN);
+  assert.deepEqual(await SL.settleConnects({ storage, fetch: net.fetch, crypto: webcrypto, now: () => NOW }), []);
+  assert.deepEqual(storage.data.pendingConnects, {});
+});
+
 test('finishConnect: an answer to a click that was stopped or clicked again since changes nothing', async () => {
   const storage = makeStorage({ pairingCode: CODE });
   const first = await clickAt(storage, 'kick', NOW);
