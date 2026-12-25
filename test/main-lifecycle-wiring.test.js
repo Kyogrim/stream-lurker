@@ -263,13 +263,15 @@ test('issue-13: bringing a dead dashboard forward reloads it at once (no menu, n
   assert.match(reload, /!dashboardHealth\.reloadOnShow\) return;/);
   assert.match(reload, /clearTimeout\(dashboardReloadTimer\);\s*dashboardReloadTimer = null;/, 'the scheduled retry is dropped, not doubled');
   assert.match(reload, /mainWindow\.reload\(\);/);
-  // Every way the user brings the window forward.
+  // Every way the user brings the window forward goes through showDashboard.
+  const show = block('function showDashboard(');
+  assert.ok(before(show, 'mainWindow.show();', 'reloadDeadDashboardOnShow();'));
   const tray = block('function createTray(');
-  assert.match(tray.slice(tray.indexOf("tray.on('click'")), /reloadDeadDashboardOnShow\(\);/);
+  assert.match(tray, /tray\.on\('click', \(\) => showDashboard\(\)\);/);
   const menu = block('function buildTrayMenu(');
-  assert.match(menu.slice(menu.indexOf("label: 'Show Dashboard'"), menu.indexOf("label: 'Force Scan Now'")), /reloadDeadDashboardOnShow\(\);/);
+  assert.match(menu.slice(menu.indexOf("label: 'Show Dashboard'"), menu.indexOf("label: 'Force Scan Now'")), /click: \(\) => showDashboard\(\)/);
   const second = mainJs.slice(mainJs.indexOf("app.on('second-instance'"), mainJs.indexOf('app.whenReady()'));
-  assert.ok(second.indexOf('reloadDeadDashboardOnShow();') > second.indexOf("argv.includes('--hidden')"), 'not for an autostart relaunch');
+  assert.match(second, /if \(argv\.includes\('--hidden'\)\) return;\s*showDashboard\(\);/, 'not for an autostart relaunch');
   // issue-3: clicking a go-live toast brings the window forward too. A dead
   // dashboard cannot open the stream, and the toast is gone after the click,
   // so the stream waits for the reload instead of being dropped.
@@ -287,6 +289,24 @@ test('issue-13: bringing a dead dashboard forward reloads it at once (no menu, n
   // what lets the renderer's get-active-containers restore pick it up.
   const spawn = block('function spawnStreamContainer(');
   assert.ok(before(spawn, 'activeWindows.set(key, true);', "webContents.send('open-stream-tab'"));
+});
+
+test('audit-30: a request for a dashboard that is gone opens a new one, and nothing else ever does', () => {
+  // The decision is dashboardRequest's (main-dashboard-window).
+  const show = block('function showDashboard(');
+  assert.match(show, /dashboardRequest\(app, \{\s*hasWindow: !!mainWindow && !mainWindow\.isDestroyed\(\),\s*started: runtimeStarted,\s*quitting: !!app\.isQuitting,\s*\}\);/);
+  // Left set, the next click on X would end the app instead of hiding it.
+  assert.ok(before(show, "if (request === 'nothing') return;", 'app.isQuitting = false;'), 'untouched during a real quit');
+  assert.ok(before(show, 'app.isQuitting = false;', 'recreateDashboard();'));
+  // Never by itself: a timer or a window event could fire during a quit.
+  assert.equal((mainJs.match(/\brecreateDashboard\(\);/g) || []).length, 1, 'only from showDashboard');
+  assert.equal((mainJs.match(/\bshowDashboard\(\)(?! \{)/g) || []).length, 3, 'only the tray icon, its menu and a second launch');
+  const again = block('function recreateDashboard(');
+  // closeAllStreamContainers ran when the window went; the scanner would
+  // otherwise think every live stream is still open.
+  assert.ok(before(again, 'openedSessions.clear();', 'requestScan();'));
+  // createMainWindow keeps the window hidden after a --hidden start.
+  assert.match(again, /win\.once\('ready-to-show', \(\) => \{\s*win\.show\(\);/);
 });
 
 test('F32: no debugger is attached to the dashboard', () => {

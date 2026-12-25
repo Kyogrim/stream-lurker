@@ -10,8 +10,33 @@
 // Started this way the app comes up in the tray instead of stealing focus.
 const STARTUP_ARGS = ['--hidden'];
 
+// Whether a launchItems entry runs this exe. Electron's list cannot be trusted
+// for that: Windows cuts an unquoted command at its first space, so an entry
+// for C:\Program Files\X\x.exe comes back as path C:\Program with the rest in
+// args, and Electron before 44.10 cut our own path the same way. Installed in
+// Program Files, every other program's unquoted entry then counted as ours,
+// and turning the setting off deleted them.
+function launchesThisExe(item, exePath) {
+  const command = [item.path, ...(Array.isArray(item.args) ? item.args : [])].join(' ').toLowerCase();
+  const exe = String(exePath).toLowerCase();
+  return command === exe || command.startsWith(`${exe} `);
+}
+
+// Names of the per-user entries that run this exe, whoever wrote them.
+function ownEntryNames(app, current, exePath) {
+  if (!Array.isArray(current.launchItems)) return []; // not Windows
+  // Electron 30 (v0.14 and older) wrote the exe path without quotes, and from
+  // 44.10 Electron no longer finds such an entry by the exe's full path, only
+  // by the part before the first space.
+  const [cut] = String(exePath).split(' ');
+  const unquoted = app.getLoginItemSettings({ path: cut, args: STARTUP_ARGS }) || {};
+  return [...current.launchItems, ...(Array.isArray(unquoted.launchItems) ? unquoted.launchItems : [])]
+    .filter(item => item && item.scope === 'user' && typeof item.name === 'string' && launchesThisExe(item, exePath))
+    .map(item => item.name);
+}
+
 // Returns 'enabled', 'disabled' or 'unchanged', for the log.
-function syncLoginItem(app, want) {
+function syncLoginItem(app, want, exePath = process.execPath) {
   const current = app.getLoginItemSettings({ args: STARTUP_ARGS }) || {};
 
   if (want) {
@@ -26,11 +51,11 @@ function syncLoginItem(app, want) {
   // Off: remove our entry and any other per-user entry that launches this exe
   // (written by an older build, under another name or with other args), so a
   // mismatch in the command line can never leave the app stuck at login.
-  const names = new Set();
+  // Only entries that were read and run this exe: the default entry name is
+  // the same for every copy of the app, so clearing it unread would let an
+  // unpacked test build switch off the installed app's startup.
+  const names = new Set(ownEntryNames(app, current, exePath));
   if (current.openAtLogin) names.add('');
-  for (const item of Array.isArray(current.launchItems) ? current.launchItems : []) {
-    if (item && item.scope === 'user' && typeof item.name === 'string') names.add(item.name);
-  }
   if (!names.size) return 'unchanged';
   for (const name of names) {
     app.setLoginItemSettings(name ? { openAtLogin: false, name } : { openAtLogin: false });
