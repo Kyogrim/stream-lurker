@@ -179,7 +179,16 @@ class FakeEl {
   set innerHTML(_v) { throw new Error('popup.js must not use innerHTML'); }
 }
 
+// close(): the popup is gone, as after a click anywhere else in the browser.
+// Its page is torn down, so nothing it waits for ever comes back to it.
 function loadPopup({ storage, net, cookies }) {
+  let closed = false;
+  const alarms = [];
+  const never = new Promise(() => {});
+  const whileOpen = (fn) => async (...args) => {
+    if (closed) return never;
+    try { return await fn(...args); } finally { if (closed) await never; }
+  };
   const byId = {};
   for (const id of ['code', 'dot', 'conn', 'result', 'sync-summary', 'sync-rows', 'sync-now']) byId[id] = new FakeEl(id === 'code' ? 'input' : 'div', { id });
   byId['sync-now'].hidden = true;
@@ -190,7 +199,7 @@ function loadPopup({ storage, net, cookies }) {
   const ctx = {
     console, AbortController, TextEncoder, URL, Date, Promise,
     crypto: globalThis.crypto,
-    fetch: net.fetch,
+    fetch: whileOpen(net.fetch),
     setTimeout: (fn) => { timers.set(++timerId, fn); return timerId; },
     clearTimeout: (id) => { timers.delete(id); },
     setInterval: () => 0,
@@ -200,8 +209,12 @@ function loadPopup({ storage, net, cookies }) {
       createElement: (tag) => new FakeEl(tag),
     },
     chrome: {
-      storage: { local: storage, onChanged: { addListener: (fn) => storage.listeners.push(fn) } },
+      storage: {
+        local: { get: whileOpen(storage.get), set: whileOpen(storage.set) },
+        onChanged: { addListener: (fn) => storage.listeners.push((...args) => { if (!closed) fn(...args); }) },
+      },
       cookies,
+      alarms: { create: (name, info) => { alarms.push({ name, info }); } },
       runtime: { sendMessage: async (msg) => bg.handler(msg) },
     },
   };
@@ -220,7 +233,7 @@ function loadPopup({ storage, net, cookies }) {
   const rows = () => byId['sync-rows'].children.map(r => ({
     name: r.children[0].textContent, text: r.children[1].textContent, tone: r.children[1].className.split(' ')[1], stop: r.children[2] || null,
   }));
-  return { byId, platformButtons, btn, rows, flushTimers };
+  return { byId, platformButtons, btn, rows, flushTimers, alarms, close: () => { closed = true; timers.clear(); } };
 }
 
 test('popup end to end: pair, connect, auto-sync, signed-out in app, reconnect, stop, wrong code', async () => {
@@ -518,4 +531,121 @@ test('popup: shows the stored auto-sync outcome on open, including a code mismat
   assert.equal(p.byId['sync-summary'].className, 'sync-summary err');
   assert.deepEqual(p.rows().map(r => [r.name, r.text, r.tone]), [['Twitch', 'Synced 3 h ago · 5 cookies', 'ok']]);
   await waitFor(() => /not found/.test(p.byId.conn.textContent), 'not-found status');
+});
+
+// ── A Connect whose popup closes before the app has answered ─────────────────
+// YouTube's and Kick's pages take the app 5 to 60 s, and the popup closes on
+// the first click anywhere else. The app finishes the sign-in all the same.
+
+const ALARM = 'stream-lurker-connect';
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
+// A popup in which Connect was clicked, closed while the app is still working
+// on it. answer(): lets the app finish.
+async function closedDuring(platform, { storage, app = {} }) {
+  let answer;
+  const working = new Promise((r) => { answer = r; });
+  const net = makeLoopback({ 47100: { kind: 'app', code: CODE, beforeImportReply: (body) => (body.auto ? undefined : working), ...app } });
+  const cookies = makeCookieJar([...YT_COOKIES, { name: 'session_token', domain: '.kick.com' }]);
+  const p = loadPopup({ storage, net, cookies });
+  await waitFor(() => !p.btn(platform).disabled, 'verified status');
+  p.btn(platform).click();
+  await waitFor(() => net.imports.length === 1, 'import sent');
+  p.close();
+  const bg = loadBackground({ storage, net, cookies });
+  const alarm = async (until, what) => { bg.listeners.alarm({ name: ALARM }); await waitFor(until, what); };
+  return { p, net, bg, cookies, alarm, answer: async () => { answer(); await new Promise((r) => setTimeout(r, 20)); } };
+}
+
+test('a Connect that works after its popup closed is auto-synced from then on', async () => {
+  const storage = makeStorage({ pairingCode: CODE });
+  const { p, net, bg, alarm, answer } = await closedDuring('youtube', { storage });
+  assert.deepEqual(plain(p.alarms), [{ name: ALARM, info: { delayInMinutes: 1 } }]);
+
+  // A minute later the app is still at it: asked again a minute after that.
+  await alarm(() => bg.alarms.length === 1, 'second alarm');
+  assert.deepEqual(plain(bg.alarms), [{ name: ALARM, info: { delayInMinutes: 1 } }]);
+  assert.deepEqual(storage.data.connectedPlatforms || [], [], 'not before the app has said yes');
+
+  await answer();
+  await alarm(() => (storage.data.connectedPlatforms || []).includes('youtube'), 'auto-sync turned on');
+  assert.deepEqual(storage.data.pendingConnects, {});
+  assert.equal(storage.data.lastResyncResults.youtube.kind, 'ok');
+  assert.equal(bg.alarms.length, 1, 'nothing left to ask');
+  const pass = await sendMessage(bg.listeners, { type: 'resync-now' });
+  assert.equal(pass.results.youtube.kind, 'ok');
+  assert.deepEqual(net.imports.map((i) => !!i.body.auto), [false, true]);
+});
+
+test('a Connect that is refused after its popup closed turns nothing on, and the next popup says why', async () => {
+  const error = 'Kick did not accept this session. Nothing was changed: your previous Kick session was put back as it was. Sign in again on kick.com, then click Connect Kick.';
+  const storage = makeStorage({ pairingCode: CODE });
+  const { net, bg, cookies, alarm, answer } = await closedDuring('kick', { storage, app: { refuse: { kick: error } } });
+  await answer();
+  await alarm(() => storage.data.lastResyncResults && storage.data.lastResyncResults.kick, 'the refusal');
+  assert.deepEqual(storage.data.connectedPlatforms, []);
+  await sendMessage(bg.listeners, { type: 'resync-now' });
+  assert.equal(net.imports.length, 1, 'the session the app refused is never pushed over the one it kept');
+
+  const next = loadPopup({ storage, net, cookies });
+  await waitFor(() => next.rows().length === 1, 'the row');
+  assert.deepEqual([next.rows()[0].name, next.rows()[0].text, next.rows()[0].tone, next.rows()[0].stop], ['Kick', `${error} (just now)`, 'err', null]);
+
+  // Clicked again, and refused with the popup open: said once, there.
+  await waitFor(() => !next.btn('kick').disabled, 'verified status');
+  next.btn('kick').click();
+  await waitFor(() => next.byId.result.textContent === error, 'the answer');
+  await waitFor(() => next.rows().length === 0, 'no row that repeats it');
+});
+
+test('a re-sync in the middle of a Connect does not take the platform out of auto-sync', async () => {
+  // Signed out inside the app before, so it turns every re-sync down until the
+  // Connect has worked.
+  const storage = makeStorage({ pairingCode: CODE, connectedPlatforms: ['twitch', 'youtube'] });
+  const { net, bg, alarm, answer } = await closedDuring('youtube', { storage, app: { signedOut: ['youtube'] } });
+  const pass = await sendMessage(bg.listeners, { type: 'resync-now' });
+  assert.deepEqual(Object.keys(pass.results), ['twitch']);
+  assert.deepEqual(net.imports.map((i) => `${i.body.platform} ${!!i.body.auto}`), ['youtube false', 'twitch true']);
+  assert.deepEqual(storage.data.connectedPlatforms, ['twitch', 'youtube']);
+
+  // A worker from before this (Chrome keeps it until the browser restarts)
+  // does push it, is turned down, and drops the platform. The popup's code is
+  // new all the same, and puts it back once the app has said yes.
+  await alarm(() => bg.alarms.length === 1, 'still running');
+  await bg.ctx.SLConnector.updatePlatform(storage, 'youtube', { connected: false, result: { kind: 'signed-out', message: 'x', at: Date.now() } });
+  await answer();
+  const next = loadPopup({ storage, net, cookies: makeCookieJar(YT_COOKIES) });
+  await waitFor(() => storage.data.connectedPlatforms.includes('youtube'), 'back in auto-sync');
+  await waitFor(() => /^Synced just now/.test(next.rows()[1]?.text || ''), 'and shown as synced');
+});
+
+test('a popup reopened while the app still works on a Connect waits with it, and sends no second one', async () => {
+  const storage = makeStorage({ pairingCode: CODE });
+  const { net, cookies, answer } = await closedDuring('youtube', { storage });
+  const next = loadPopup({ storage, net, cookies });
+  await waitFor(() => /^Connect sent\./.test(next.rows()[0]?.text || ''), 'the waiting row');
+  await waitFor(() => !next.btn('youtube').disabled, 'verified status');
+  next.btn('youtube').click();
+  await waitFor(() => /still checking the YouTube sign-in/.test(next.byId.result.textContent), 'told so');
+  await waitFor(() => !next.btn('youtube').disabled, 'buttons back');
+  assert.equal(net.imports.length, 1);
+  await answer();
+  await waitFor(() => { next.flushTimers(); return (storage.data.connectedPlatforms || []).includes('youtube'); }, 'the answer while it is open');
+  await waitFor(() => /^Synced just now/.test(next.rows()[0]?.text || ''), 'shown');
+  // And from here a click is a new one.
+  next.btn('youtube').click();
+  await waitFor(() => net.imports.length === 2, 'sent again');
+});
+
+test('Stop during a Connect is the last word', async () => {
+  const storage = makeStorage({ pairingCode: CODE, connectedPlatforms: ['youtube'] });
+  const { net, bg, cookies, answer } = await closedDuring('youtube', { storage });
+  const next = loadPopup({ storage, net, cookies });
+  await waitFor(() => next.rows()[0]?.stop, 'stop button');
+  next.rows()[0].stop.click();
+  await waitFor(() => next.rows().length === 0, 'row gone');
+  await answer();
+  await sendMessage(bg.listeners, { type: 'resync-now' });
+  assert.deepEqual(storage.data.connectedPlatforms, []);
+  assert.equal(net.imports.length, 1);
 });

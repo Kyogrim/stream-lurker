@@ -855,3 +855,103 @@ test('connection line: only an app from before proofs needs updating; a current 
   assert.equal(SL.describeConnection({ status: 'no-code' }).tone, 'idle');
   assert.match(SL.describeConnection({ status: 'not-found' }).text, /not found/);
 });
+
+// ── A Connect whose answer nobody saw (startConnect, settleConnects) ─────────
+
+const clickAt = async (storage, platform, at) => SL.startConnect({ storage, crypto: webcrypto, now: () => at }, platform);
+
+test('settleConnects: what the app says about a click decides, and nothing else does', async () => {
+  const cases = [
+    // [what the app answers, kind of row stored, connected, still waiting]
+    [{ state: 'running' }, undefined, [], ['youtube']],
+    [{ state: 'done', httpStatus: 200, success: true, cookiesSet: 12, verified: true }, 'ok', ['youtube'], []],
+    [{ state: 'done', httpStatus: 200, success: false, error: 'YouTube shows this session as signed out' }, 'connect-failed', [], []],
+    [{ state: 'done', httpStatus: 500, success: false }, 'connect-failed', [], []],
+    [undefined, 'connect-failed', [], []], // restarted since: it never heard of the click
+  ];
+  for (const [outcome, kind, connected, waiting] of cases) {
+    const storage = makeStorage({ pairingCode: CODE, connectedPlatforms: [] });
+    const net = makeLoopback({ 47100: { kind: 'app', code: CODE } });
+    const id = await clickAt(storage, 'youtube', NOW - MIN);
+    net.ports[47100].clicks = new Map(outcome ? [[id, outcome]] : []);
+    const label = JSON.stringify(outcome);
+    assert.deepEqual(await SL.settleConnects({ storage, fetch: net.fetch, crypto: webcrypto, now: () => NOW }), waiting, label);
+    assert.deepEqual(storage.data.connectedPlatforms, connected, label);
+    assert.equal(((storage.data.lastResyncResults || {}).youtube || {}).kind, kind, label);
+    assert.deepEqual(Object.keys(storage.data.pendingConnects), waiting, label);
+    assert.equal(net.imports.length, 0, `${label}: asking sends no cookie`);
+    if (!outcome) assert.match(storage.data.lastResyncResults.youtube.message, /cannot say whether your last Connect worked.*Click Connect YouTube again\.$/);
+  }
+});
+
+test('settleConnects: an app that is closed, locked or not ours is asked again later, and nothing pending asks nobody', async () => {
+  for (const [label, port] of [['closed', undefined], ['another code', { kind: 'app', code: OTHER_CODE }], ['another program', { kind: 'other-json' }]]) {
+    const storage = makeStorage({ pairingCode: CODE });
+    const net = makeLoopback(port ? { 47100: port } : {});
+    const id = await clickAt(storage, 'kick', NOW - 60 * MIN);
+    assert.deepEqual(await SL.settleConnects({ storage, fetch: net.fetch, crypto: webcrypto, now: () => NOW }), [], label);
+    assert.equal(storage.data.pendingConnects.kick.id, id, label);
+    assert.ok(!JSON.stringify(net.requests).includes(CODE) && !JSON.stringify(net.requests).includes(id), `${label}: told nothing`);
+  }
+  const locked = makeStorage({ pairingCode: CODE });
+  const net = makeLoopback({ 47100: { kind: 'app', code: CODE } });
+  await clickAt(locked, 'kick', NOW - MIN);
+  const refusing = async (url, init) => (url.endsWith('/import-result') ? { ok: false, status: 429, json: async () => ({ success: false }) } : net.fetch(url, init));
+  assert.deepEqual(await SL.settleConnects({ storage: locked, fetch: refusing, crypto: webcrypto, now: () => NOW }), []);
+  assert.ok(locked.data.pendingConnects.kick, 'too many wrong codes says nothing about the click');
+
+  const idle = makeLoopback({ 47100: { kind: 'app', code: CODE } });
+  for (const pendingConnects of [undefined, {}, null, 'x', { kick: null }, { kick: {} }]) {
+    const storage = makeStorage({ pairingCode: CODE, ...(pendingConnects !== undefined && { pendingConnects }) });
+    assert.deepEqual(await SL.settleConnects({ storage, fetch: idle.fetch, crypto: webcrypto }), []);
+  }
+  assert.equal(idle.requests.length, 0);
+});
+
+test('settleConnects: a click on its way to the app is not called lost, nor one an older app cannot be asked about while its popup may wait', async () => {
+  const settle = (storage, net, now) => SL.settleConnects({ storage, fetch: net.fetch, crypto: webcrypto, now: () => now });
+  const storage = makeStorage({ pairingCode: CODE });
+  const net = makeLoopback({ 47100: { kind: 'app', code: CODE } });
+  await clickAt(storage, 'youtube', NOW);
+  assert.deepEqual(await settle(storage, net, NOW + 2000), ['youtube']);
+  assert.deepEqual(await settle(storage, net, NOW + 15000), []);
+  assert.equal(storage.data.lastResyncResults.youtube.kind, 'connect-failed');
+
+  const older = makeLoopback({ 47100: { kind: 'app', code: CODE, clicks: null } }); // answers 404
+  const id = await clickAt(storage, 'youtube', NOW);
+  assert.equal(storage.data.lastResyncResults.youtube, undefined, 'the earlier failure is old news');
+  assert.deepEqual(await settle(storage, older, NOW + MIN), ['youtube']);
+  // The popup is still open and gets its answer.
+  const answer = { success: true, cookiesSet: 3 };
+  await SL.finishConnect({ storage, now: () => NOW + MIN }, 'youtube', id, answer, { shown: true });
+  assert.deepEqual(storage.data.connectedPlatforms, ['youtube']);
+  await clickAt(storage, 'kick', NOW);
+  assert.deepEqual(await settle(storage, older, NOW + 3 * MIN), []);
+  assert.match(storage.data.lastResyncResults.kick.message, /cannot say/);
+});
+
+test('finishConnect: an answer to a click that was stopped or clicked again since changes nothing', async () => {
+  const storage = makeStorage({ pairingCode: CODE });
+  const first = await clickAt(storage, 'kick', NOW);
+  const second = await clickAt(storage, 'kick', NOW + 1000);
+  assert.notEqual(first, second);
+  await SL.finishConnect({ storage }, 'kick', first, { success: true, cookiesSet: 1 });
+  assert.deepEqual(storage.data.connectedPlatforms, []);
+  assert.equal(storage.data.pendingConnects.kick.id, second);
+  await SL.updatePlatform(storage, 'kick', { connected: false, result: null, pending: null });
+  await SL.finishConnect({ storage }, 'kick', second, { success: true, cookiesSet: 1 });
+  assert.deepEqual(storage.data.connectedPlatforms, [], 'Stop is the last word');
+});
+
+test('rows: a Connect under way, and a refused one for a day', () => {
+  const state = {
+    connectedPlatforms: ['kick'],
+    pendingConnects: { kick: { id: 'a', at: NOW } },
+    lastResyncResults: { kick: { kind: 'ok', cookiesSet: 2, at: NOW - MIN }, youtube: { kind: 'connect-failed', message: 'YouTube said no.', at: NOW - 60 * MIN } },
+  };
+  assert.deepEqual(SL.describeSync(state, NOW).rows.map((r) => [r.platform, r.connected, r.tone, r.text]), [
+    ['youtube', false, 'err', 'YouTube said no. (1 h ago)'],
+    ['kick', true, 'idle', 'Connect sent. This shows whether it worked once Stream Lurker says so.'],
+  ]);
+  assert.deepEqual(SL.describeSync({ ...state, pendingConnects: {} }, NOW + 24 * 60 * MIN).rows.map((r) => r.platform), ['kick']);
+});

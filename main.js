@@ -45,7 +45,7 @@ const {
   isYouTubeCookieDomain, isCookieDomainOf, youtubeJarCookies, assignPastedYouTubeDomains, hasGoogleSessionCookies,
 } = require('./main/cookie-import');
 const {
-  placeholderName, isPlaceholderName, sameAccountName, hasKickSessionToken, youtubeAuthFingerprint,
+  placeholderName, isPlaceholderName, sameAccountName, kickTokenIn, hasKickSessionToken, youtubeAuthFingerprint,
   isNewYouTubeSignIn, youtubeRenameDecision, createAccountEpochs, createSyncTickets, createManualImports,
 } = require('./main/account-state');
 const {
@@ -182,6 +182,10 @@ let configLockReason = '';
 // Set while .bak stands in for a config.json that could not be read: that file
 // is healthy and one save newer, so the first save keeps it (keepUnreadConfig).
 let configUnread = false;
+// Whether a version from 0.15 on has run with this config before: its first
+// start sets dashboardStorageMigrated. Up to 0.14 the app stored 'Kick User' for
+// anyone who had ever opened a Kick stream (validateSavedSessions).
+let ranSince015 = false;
 let configSkipLogged = false;
 let configBackupWarned = false;
 let configFlushWarned = false;
@@ -325,6 +329,7 @@ function loadConfig() {
       // Anyone with an existing config has already found their way around, so
       // don't greet upgraders with the first-run guide.
       if (config.onboardingComplete == null) config.onboardingComplete = true;
+      ranSince015 = !!loaded.dashboardStorageMigrated;
 
       // Rumble is a "coming soon" feature — force it off regardless of any
       // stale saved value so the scanner never polls it.
@@ -2480,6 +2485,22 @@ async function readYouTubeAuthCookies(ses = session.fromPartition('persist:defau
   ];
 }
 
+// What tells one session in the jar from another: the token Twitch and Kick sign
+// in with, the fingerprint of Google's cookies. '' or null for none. Kick sets
+// its other cookies anew on every request; session_token is itself the bearer
+// (kick-user.js). Should Kick ever change that too, a session looks new, and the
+// sign-in window turns re-sync off for one that was there before.
+async function readSessionId(platform) {
+  if (platform === 'youtube') return youtubeAuthFingerprint(await readYouTubeAuthCookies());
+  if (platform === 'twitch') return readTwitchToken();
+  if (platform === 'kick') return kickTokenIn(await readKickSessionCookies());
+  return '';
+}
+
+// The Kick token the last import wrote. The Kick sign-in window must not take a
+// re-sync that lands while it is open for a sign-in made in it.
+let importedKickToken = '';
+
 // Anyone connected before name resolution existed still has "Kick User" stored.
 // Resolve it once on startup so the Platform Logins card shows who they are.
 // (YouTube's name is picked up by checkYouTubeSessionHealth, which loads the
@@ -2540,10 +2561,10 @@ function expireAccount(platform, { notify = true } = {}) {
   } catch (e) { return false; /* non-fatal */ }
 }
 
-// The cookies' fingerprint is kept, so the next launch does not rebuild the
-// account from these same dead cookies and announce the expiry all over again
-// (validateSavedSessions). Does nothing if YouTube was signed in or out since
-// `snap`.
+// The cookies' fingerprint is kept, so a re-sync that brings the same dead
+// session back while YouTube cannot be asked does not connect it, and announce
+// the expiry all over again (importGoogleSession). Does nothing if YouTube was
+// signed in or out since `snap`.
 async function expireYouTubeAccount(snap) {
   let expiredFingerprint = null;
   try { expiredFingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
@@ -2564,11 +2585,11 @@ function checkYouTubeSessionHealth() {
 }
 
 async function runYouTubeSessionHealthCheck() {
-  if (!config.accounts || !config.accounts.youtube) return; // nothing to lose
-  if (config.youtubeEnabled === false) return;
+  if (!config.accounts || config.youtubeEnabled === false) return;
   // A paste or a Connect click is trying other cookies, and may yet put the
   // saved ones back: what a page says now is not about this account.
   if (manualImports.onTrial('youtube')) return;
+  if (!config.accounts.youtube) return checkFoundYouTubeSession();
 
   const snap = accountEpochs.snapshot('youtube', config.accounts);
   const { state, name, nameSource } = await youtubeProbe.run();
@@ -2717,22 +2738,38 @@ async function checkKickSessionHealth() {
   }
 }
 
-// The expiry marker records a verdict from a page heuristic. Ask the page once
-// per launch, silently: cookies that are in fact alive reconnect on their own
-// (as they did before the marker existed), dead ones stay quiet instead of
-// being re-added and announced as expired again.
-async function recheckExpiredYouTube() {
-  if (config.youtubeEnabled === false || !config.youtubeExpiredFingerprint) return;
-  if (!config.accounts || config.accounts.youtube) return;
-  const snap = accountEpochs.snapshot('youtube', config.accounts);
+// The account snapshot of a launch that found Google sign-in cookies without an
+// account (validateSavedSessions), as kickUnchecked is for Kick. YouTube is
+// asked before anything is connected: cookies that are in fact alive connect on
+// their own, dead ones stay quiet instead of being re-added and announced as
+// expired again. No comparison with the expiry marker can tell the two apart,
+// because YouTube's page deletes half of a session it refuses, and a re-sync
+// writes it again.
+let youtubeUnchecked = null;
+
+async function checkFoundYouTubeSession() {
+  const snap = youtubeUnchecked;
+  if (!snap || !accountEpochs.isCurrent(snap, config.accounts)) return;
   const { state, name } = await youtubeProbe.run();
-  if (state !== 'live' || !accountEpochs.isCurrent(snap, config.accounts)) return;
+  if (state === 'unknown' || !accountEpochs.isCurrent(snap, config.accounts)) return;
+  youtubeUnchecked = null;
+  if (state !== 'live') {
+    addLog('[Auth] YouTube reports the sign-in found in the app as signed out, so no account was connected. Reconnect from Platform Logins.');
+    // Remembered like an expiry: the crash that left these cookies here may
+    // have taken the marker with it.
+    let fingerprint = null;
+    try { fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
+    if (!fingerprint || !accountEpochs.isCurrent(snap, config.accounts)) return;
+    config.youtubeExpiredFingerprint = fingerprint;
+    saveConfig();
+    return;
+  }
   delete config.youtubeExpiredFingerprint;
   config.accounts.youtube = name || placeholderName('youtube');
   accountEpochs.bump('youtube');
   sessionJudges.youtube.reset();
   saveConfig();
-  addLog(`[Auth] YouTube reports the saved session signed in again; reconnected as ${config.accounts.youtube}.`);
+  addLog(`[Auth] YouTube accepted the session found in the app; connected as ${config.accounts.youtube}.`);
   notifyLoginSuccess('youtube', config.accounts.youtube);
 }
 
@@ -2746,8 +2783,6 @@ async function validateSavedSessions() {
     // If the cookie lookup itself throws we can't conclude anything — leave the
     // saved account alone rather than reporting a bogus logout.
     let checkErrored = false;
-    // YouTube already confirmed these exact cookies signed out.
-    let knownExpired = false;
     // A sign-in no account is stored for, which the platform has not confirmed.
     let unconfirmed = false;
     // Taken before the first await: a Sign Out or a login while this platform
@@ -2806,21 +2841,11 @@ async function validateSavedSessions() {
         // SID/SSID meant such a session looked like a logout and wiped the saved
         // account. Any stable sign-in identifier counts, on google.com too since
         // the session spans both hosts. Not the rotating LOGIN_INFO and
-        // __Secure-*PSIDTS/*PSIDCC alone: they are no session, they have no
-        // fingerprint, so an expiry could leave no marker and every launch
-        // re-added the account only for it to expire, and notify, again.
-        const fingerprint = await look(async () => youtubeAuthFingerprint(await readYouTubeAuthCookies(ses)));
-        isValid = fingerprint !== null;
-        if (isValid && !config.accounts.youtube && config.youtubeExpiredFingerprint) {
-          if (fingerprint === config.youtubeExpiredFingerprint) {
-            knownExpired = true;
-          } else {
-            // Different cookies arrived since (a re-sync, a paste, a sign-in
-            // in a stream cell): judge them afresh.
-            delete config.youtubeExpiredFingerprint;
-            saveConfig();
-          }
-        }
+        // __Secure-*PSIDTS/*PSIDCC alone: they are no session.
+        isValid = await look(async () => youtubeAuthFingerprint(await readYouTubeAuthCookies(ses))) !== null;
+        // An expiry leaves its cookies here, and so does a re-sync that YouTube
+        // refused, or a Connect the app was closed in the middle of.
+        unconfirmed = isValid && !config.accounts.youtube;
       } else if (platform === 'rumble') {
         const cookies = await ses.cookies.get({ url: 'https://rumble.com' });
         isValid = cookies.some(c => c.name.includes('session') || c.name === 'u_s');
@@ -2835,30 +2860,27 @@ async function validateSavedSessions() {
       addLog(`[Auth] ${platform.toUpperCase()} was signed in or out while its session was being checked; leaving it as it is.`);
       continue;
     }
-    if (knownExpired) {
-      addLog('[Auth] YouTube: the saved cookies are the ones YouTube already reported signed out, so the account stays disconnected. Reconnect from Platform Logins.');
-      setTimeout(runSafely('recheckExpiredYouTube', recheckExpiredYouTube), 40000);
-      continue;
-    }
     if (unconfirmed) {
       const label = PLATFORM_LABEL[platform];
       addLog(`[Auth] Found a ${label} sign-in no account is saved for. It connects once ${label} confirms it.`);
       if (platform === 'twitch') twitchUnchecked = snap;
-      else kickUnchecked = snap;
+      else if (platform === 'kick') kickUnchecked = snap;
+      else youtubeUnchecked = snap;
       continue;
     }
 
     if (!isValid) {
       if (config.accounts && config.accounts[platform]) {
-        if (platform === 'kick' && isPlaceholderName(config.accounts.kick)) {
-          // Older builds took Kick's visitor cookie for a login, so this was
-          // never a real account; say that rather than "expired".
+        // Older builds took Kick's visitor cookie for a login. Such an entry
+        // was never an account, so it is not one that expired.
+        const neverSignedIn = platform === 'kick' && !ranSince015 && isPlaceholderName(config.accounts.kick);
+        if (neverSignedIn) {
           addLog('[Auth] Kick was listed as connected, but the app holds no Kick sign-in (only the visitor cookie every Kick page sets). Clearing it; connect Kick from Platform Logins to use an account.');
         } else {
           addLog(`[Auth] Session expired for ${platform.toUpperCase()}. Marking as disconnected.`);
         }
         // Nothing is left to ask a second time, so one look ends it.
-        if (expireAccount(platform, { notify: mayAnnounceAtLaunch(config.launchExpiryToldAt, platform) })) {
+        if (expireAccount(platform, { notify: !neverSignedIn && mayAnnounceAtLaunch(config.launchExpiryToldAt, platform) })) {
           config.launchExpiryToldAt = { ...config.launchExpiryToldAt, [platform]: Date.now() };
           saveConfig();
         }
@@ -2917,14 +2939,13 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
 
     addLog(`[Auth] Opening login modal for ${platform.toUpperCase()}...`);
 
-    // The Google session already in the jar when the window opened. Its SID
-    // is not a sign-in made here; a dead one (the expiry marker's) used to be
-    // "detected" on the first poll, which saved a placeholder, cleared the
-    // marker and turned off the extension's re-sync. Read before the page
-    // loads; undefined if the read fails (then only the marker is excluded).
-    const youtubeAtOpen = p === 'youtube'
-      ? readYouTubeAuthCookies().then(youtubeAuthFingerprint).catch(() => undefined)
-      : null;
+    // The session already in the jar when the window opened, which is not a
+    // sign-in made here: Re-authenticate on an account that still works finds
+    // it on the first poll. A dead Google one (the expiry marker's) used to be
+    // "detected" too, which saved a placeholder and cleared the marker. Read
+    // before the page loads; undefined if the read fails.
+    const sessionAtOpen = readSessionId(p).catch(() => undefined);
+    let signedInHere = true;
 
     // Create the login modal window. Sandboxed: the sandbox changes no web API a
     // CAPTCHA can see, and twitch-preload.js requires nothing from Electron or
@@ -2992,7 +3013,7 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
         // gets an empty answer.
         const cookies = await ses.cookies.get({ url: 'https://kick.com', name: 'session_token' });
         if (!hasKickSessionToken(cookies)) return null;
-        const token = cookies.find(c => c.name === 'session_token' && c.value).value;
+        const token = kickTokenIn(cookies);
         if (token === lastKickProof.token && Date.now() - lastKickProof.at < 6000) return null;
         lastKickProof = { token, at: Date.now() };
         const res = await run(KICK_USER_SCRIPT, 15000);
@@ -3016,7 +3037,7 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
           const googleCookies = await ses.cookies.get({ url: 'https://youtube.com' });
           if (googleCookies.some(c => c.name === 'SID' || c.name === 'SSID')
             && isNewYouTubeSignIn(youtubeAuthFingerprint(await readYouTubeAuthCookies(ses)), {
-              atOpen: await youtubeAtOpen,
+              atOpen: await sessionAtOpen,
               expired: config.youtubeExpiredFingerprint,
             })) return {};
         } else if (p === 'rumble') {
@@ -3222,17 +3243,33 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
       accountEpochs.bump(p);
       if (p === 'youtube') delete config.youtubeExpiredFingerprint;
       saveConfig();
-      // The extension's re-sync would replace this session with the
-      // browser's, whichever account that is (F53).
-      setSignedOut(p, true, 'app-login');
+      // The extension's re-sync would replace a session made here with the
+      // browser's, whichever account that is (F53). One that was here before is
+      // as a rule the browser's own: turning its re-sync off would let it go
+      // stale. Where re-sync is off already, it stays off.
+      if (signedInHere || isSignedOutIn(config.signedOutPlatforms, p)) {
+        setSignedOut(p, true, 'app-login');
+      } else {
+        if (sessionJudges[p]) sessionJudges[p].reset();
+        addLog(`[Auth] ${label} was already signed in here, so nothing changed for the browser extension's re-sync.`);
+      }
       notifyLoginSuccess(p, username);
+    }
+
+    async function detectSession() {
+      const hit = await detectLogin();
+      if (hit) {
+        const found = await readSessionId(p).catch(() => '');
+        signedInHere = !found || (found !== await sessionAtOpen && !(p === 'kick' && found === importedKickToken));
+      }
+      return hit;
     }
 
     // One poll at a time, one claim, one save, and the IPC call always
     // resolves: on success, on close, on timeout, or when the name lookup
     // fails after a sign-in was detected (see login-flow.js).
     const flow = createLoginFlow({
-      detect: detectLogin,
+      detect: detectSession,
       extractName: async (hit) => {
         addLog(`[Auth] Successful login detected on ${label}! Extracting username...`);
         const value = await extractName(hit);
@@ -4529,7 +4566,7 @@ async function restoreJar(platform, jarBefore, stillValid, markerBefore) {
     }
   }
   // The jar may still hold the refused, dead session: mark it like an expiry
-  // (validateSavedSessions) and show the platform disconnected.
+  // (expireYouTubeAccount) and show the platform disconnected.
   if (platform === 'youtube') {
     try {
       const fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies());
@@ -4629,8 +4666,8 @@ async function applyYouTubeVerdict(state, setCount, { expired, stale }) {
     await expireYouTubeAccount(accountEpochs.snapshot('youtube', config.accounts));
     return config.accounts.youtube ? '' : YOUTUBE_SIGNED_OUT_ERROR; // '': signed in again meanwhile
   }
-  // Remembered like a health-check expiry, so the next launch does not
-  // rebuild the account from these cookies either (validateSavedSessions).
+  // Remembered like a health-check expiry, so a later re-sync that YouTube does
+  // not answer does not connect them either (importGoogleSession).
   let fingerprint = null;
   try { fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
   if (stale()) return '';
@@ -4687,7 +4724,6 @@ async function importGoogleSession(cookieList, opts = {}) {
   // reports signed-out for sessions that work perfectly in a browser, so it
   // can't verify anything. The probe below asks a real page instead.
   config.accounts = config.accounts || {};
-  delete config.youtubeExpiredFingerprint; // new cookies; the old verdict no longer applies
 
   // The account name only exists inside a loaded YouTube page. Skip the page
   // load on routine re-syncs where we already have a real name, unless the
@@ -4742,6 +4778,10 @@ async function importGoogleSession(cookieList, opts = {}) {
   // left disconnected, once the verdict arrives (applyLateYouTubeProbe).
   const awaitingVerdict = !!lateProbe && !config.accounts.youtube;
   if (!config.accounts.youtube && !awaitingVerdict) config.accounts.youtube = placeholderName('youtube');
+  // Only now does YouTube's old verdict no longer apply. Dropped any earlier, a
+  // re-sync cut short by a Connect click or a quit took it along, and the next
+  // one YouTube did not answer connected the dead session again.
+  if (!awaitingVerdict) delete config.youtubeExpiredFingerprint;
 
   saveConfig();
   // A routine re-sync loads no page and so cannot tell who the cookies belong
@@ -4793,6 +4833,7 @@ function applyLateYouTubeProbe(pending, ticket, setCount, wasExpired) {
     }
     config.accounts = config.accounts || {};
     config.accounts.youtube = name || placeholderName('youtube');
+    delete config.youtubeExpiredFingerprint;
     accountEpochs.bump('youtube');
     saveConfig();
     notifyLoginSuccess('youtube', config.accounts.youtube);
@@ -4851,6 +4892,7 @@ async function importKickSession(cookieList, opts = {}) {
   // Kept, and re-syncs ended, for a Connect click that Kick then refuses, as
   // importGoogleSession does.
   ticket.claim();
+  importedKickToken = kickTokenIn(relevant);
   let jarBefore = null;
   if (!opts.auto) {
     try { jarBefore = await readKickJar(); } catch (e) { addLog(`[Auth] Could not keep a copy of the current Kick cookies: ${e.message}`); }
@@ -4865,7 +4907,8 @@ async function importKickSession(cookieList, opts = {}) {
   // a real connect, when we still don't have a proper name, when the session
   // was gone at the last look, and now and then on a re-sync, which can swap
   // in another account's session unnoticed.
-  // (Comparing cookie values cannot tell: Kick rotates them on every request.)
+  // (Comparing the cookies cannot tell: Kick sets most of them anew on every
+  // request, and one account can have several tokens.)
   // A re-sync waits for the lookup only AUTO_IMPORT_PROBE_BUDGET_MS, then
   // answers under the name it has; a later answer is applied by
   // applyLateKickName.

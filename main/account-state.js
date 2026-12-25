@@ -33,8 +33,13 @@ function sameAccountName(a, b) {
 // kick_session is Laravel's per-visitor cookie: every logged-out visitor, and
 // every Kick stream cell, gets one. Matching on the substring "session" also
 // hits that, and the staff-only impersonate_session_token.
+function kickTokenIn(cookies) {
+  const cookie = (cookies || []).find(c => c && c.name === 'session_token' && typeof c.value === 'string' && c.value.length > 0);
+  return cookie ? cookie.value : '';
+}
+
 function hasKickSessionToken(cookies) {
-  return (cookies || []).some(c => c && c.name === 'session_token' && typeof c.value === 'string' && c.value.length > 0);
+  return kickTokenIn(cookies) !== '';
 }
 
 // The Google sign-in identifiers that only change on a new sign-in. The
@@ -43,10 +48,10 @@ function hasKickSessionToken(cookies) {
 const YOUTUBE_STABLE_AUTH_COOKIE = /^(SID|HSID|SSID|APISID|SAPISID|__Secure-[13]PSID|__Secure-[13]PAPISID)$/;
 
 // Identifies one set of Google session cookies without storing them: a short
-// hash, recorded when YouTube confirms that set is signed out. Any new cookies
-// (an extension re-sync, a paste, a real sign-in) hash differently, so the
-// marker clears itself however they arrived. null when there is nothing to
-// fingerprint.
+// hash, recorded when YouTube confirms that set is signed out. That it was
+// recorded at all is what counts afterwards: YouTube's page deletes half of a
+// session it refuses, so the same dead one hashes differently once a re-sync
+// has written it again. null when there is nothing to fingerprint.
 function youtubeAuthFingerprint(cookies) {
   const parts = new Set();
   for (const c of cookies || []) {
@@ -215,6 +220,7 @@ module.exports = {
   placeholderName,
   isPlaceholderName,
   sameAccountName,
+  kickTokenIn,
   hasKickSessionToken,
   youtubeAuthFingerprint,
   isNewYouTubeSignIn,

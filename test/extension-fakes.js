@@ -95,7 +95,9 @@ function reply(status, body) {
 // ports: { [port]: { kind, ...options } }
 //   app       real Stream Lurker with `code`; options signedOut[], signedOutError,
 //             failImport{}, dropImport[], stallImport[] (never answers),
-//             stallImportBody[] (headers, then no body), beforeImportReply()
+//             stallImportBody[] (headers, then no body), beforeImportReply(),
+//             refuse{} (platform -> the error a click gets), clicks (Map, what
+//             /import-result knows; delete it for an app too old to be asked)
 //   outdated  answers /ping with no proof and its version (an app from before
 //             proofs: every one sent its version)
 //   unsigned-app  a current app still holding a code under 32 characters:
@@ -115,6 +117,7 @@ function makeLoopback(ports) {
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
     requests.push({ port, url, method: init.method || 'GET', headers, body });
     const l = ports[port];
+    if (l && l.kind === 'app' && !('clicks' in l)) l.clicks = new Map();
     if (!l) throw new TypeError('Failed to fetch');
     if (l.kind === 'hang') return untilAborted(init.signal);
     if (u.pathname === '/ping' && (init.method || 'GET') === 'GET') {
@@ -126,15 +129,27 @@ function makeLoopback(ports) {
       if (l.kind === 'relay') return fetch(`http://127.0.0.1:${l.to}${u.pathname}${u.search}`, { method: 'GET', signal: init.signal });
       return reply(200, /^[0-9a-f]{16,64}$/i.test(nonce) ? { app: 'stream-lurker', proof: proofFor(l.code, port, nonce) } : { app: 'stream-lurker' });
     }
+    if (u.pathname === '/import-result' && init.method === 'POST' && l.kind === 'app' && l.clicks) {
+      if (headers['X-Pairing-Code'] !== l.code) return reply(403, { success: false, error: 'Invalid pairing code.' });
+      return reply(200, l.clicks.get(body.connectId) || { state: 'unknown' });
+    }
     if (u.pathname === '/import' && init.method === 'POST') {
       imports.push({ port, headers, body });
       if (l.kind !== 'app') return reply(200, { success: true, cookiesSet: 1 });
       if (headers['Content-Type'] !== 'application/json') return reply(415, { success: false, error: 'json only' });
       if (headers['X-Pairing-Code'] !== l.code) return reply(403, { success: false, error: 'Invalid pairing code. Copy the code shown in Stream Lurker into the extension.' });
+      const clicked = body.connectId && !body.auto && l.clicks;
+      const note = (outcome) => { if (clicked) clicked.set(body.connectId, outcome); };
+      note({ state: 'running' });
       if ((l.dropImport || []).includes(body.platform)) throw new TypeError('Failed to fetch');
       if ((l.stallImport || []).includes(body.platform)) return untilAborted(init.signal);
       if ((l.stallImportBody || []).includes(body.platform)) return { ok: true, status: 200, json: () => untilAborted(init.signal) };
       if (l.beforeImportReply) await l.beforeImportReply(body);
+      const refused = !body.auto && (l.refuse || {})[body.platform];
+      if (refused) {
+        note({ state: 'done', httpStatus: 200, success: false, error: refused });
+        return reply(200, { success: false, error: refused });
+      }
       const fail = (l.failImport || {})[body.platform];
       if (fail) return reply(fail, { success: false, error: 'Too many attempts' });
       l.signedOut = l.signedOut || [];
@@ -142,6 +157,7 @@ function makeLoopback(ports) {
         if (body.auto === true) return reply(409, { success: false, code: 'SIGNED_OUT', error: l.signedOutError || SIGNED_OUT_TEXT });
         l.signedOut = l.signedOut.filter(p => p !== body.platform); // a manual connect lifts it
       }
+      note({ state: 'done', httpStatus: 200, success: true, cookiesSet: body.cookies.length });
       return reply(200, body.auto ? { success: true, cookiesSet: body.cookies.length } : { success: true, cookiesSet: body.cookies.length, username: 'someone' });
     }
     return reply(404, {});

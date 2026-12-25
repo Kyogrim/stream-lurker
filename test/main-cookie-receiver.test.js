@@ -45,7 +45,7 @@ async function startReceiver(overrides = {}) {
     guard: overrides.guard || createPairingGuard(),
     importers: overrides.importers || { twitch: importer('twitch'), youtube: importer('youtube'), kick: importer('kick') },
     isSignedOut: overrides.isSignedOut || ((p) => signedOut.has(p)),
-    onManualImport: (p) => { manual.push(p); signedOut.delete(p); },
+    onManualImport: overrides.onManualImport || ((p) => { manual.push(p); signedOut.delete(p); }),
     onAutoAttempt: (a) => autoAttempts.push(a),
     onCodeRejected: () => { codeRejections++; },
     log: (t) => logs.push(t),
@@ -979,4 +979,65 @@ test('a result JSON cannot encode still gets the client an answer (500)', async 
   t.after(r.close);
   const res = await request(r.port, { method: 'POST', path: '/import', headers: jsonHeaders({ 'X-Pairing-Code': CODE }), body: importBody() });
   assert.equal(res.status, 500);
+});
+
+// ── /import-result: how a click on Connect went ──────────────────────────────
+
+test('/import-result tells how a click went, by its id, once its popup is gone', async (t) => {
+  let finish;
+  const outcomes = {
+    twitch: async () => ({ success: true, username: 'alice', cookiesSet: 2 }),
+    youtube: () => new Promise((r) => { finish = r; }),
+    kick: async () => { throw new Error('jar unavailable'); },
+  };
+  const r = await startReceiver({ importers: outcomes });
+  t.after(r.close);
+  const id = (c) => c.repeat(32);
+  const send = (platform, extra = {}) => request(r.port, { method: 'POST', path: '/import', headers: jsonHeaders({ 'X-Pairing-Code': CODE }), body: importBody({ platform, ...extra }) });
+  const ask = async (connectId, headers = { 'X-Pairing-Code': CODE }) => request(r.port, { method: 'POST', path: '/import-result', headers: jsonHeaders(headers), body: JSON.stringify({ connectId }) });
+
+  assert.deepEqual((await ask(id('a'))).json, { state: 'unknown' });
+  await send('twitch', { connectId: id('a') });
+  assert.deepEqual((await ask(id('a'))).json, { state: 'done', httpStatus: 200, success: true, cookiesSet: 2 }, 'and not whose account it is');
+  await send('kick', { connectId: id('b') });
+  assert.deepEqual((await ask(id('b'))).json, { state: 'done', httpStatus: 500, success: false, error: 'jar unavailable' });
+
+  // The popup closes while YouTube is still being asked.
+  const popup = new AbortController();
+  const closed = fetch(`http://127.0.0.1:${r.port}/import`, {
+    method: 'POST', signal: popup.signal, headers: jsonHeaders({ 'X-Pairing-Code': CODE }), body: importBody({ platform: 'youtube', connectId: id('c') }),
+  }).catch((e) => e.name);
+  await until(() => finish);
+  popup.abort();
+  assert.equal(await closed, 'AbortError');
+  assert.deepEqual((await ask(id('c'))).json, { state: 'running' });
+  finish({ success: false, error: 'YouTube shows this session as signed out', verified: false });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual((await ask(id('c'))).json, { state: 'done', httpStatus: 200, success: false, error: 'YouTube shows this session as signed out', verified: false });
+
+  // A re-sync leaves no trace here, and neither does an id that is none.
+  await send('twitch', { connectId: id('d'), auto: true });
+  assert.deepEqual((await ask(id('d'))).json, { state: 'unknown' });
+  for (const bad of ['', 'x', 'zz'.repeat(16), 7, null, { a: 1 }, 'a'.repeat(65)]) {
+    assert.equal((await send('twitch', { connectId: bad })).status, 200, JSON.stringify(bad));
+    assert.deepEqual((await ask(bad)).json, { state: 'unknown' }, JSON.stringify(bad));
+  }
+
+  // The same doors as /import.
+  assert.equal((await ask(id('a'), { 'X-Pairing-Code': 'WRONG123' })).status, 403);
+  assert.equal((await ask(id('a'), { 'X-Pairing-Code': CODE, Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await request(r.port, { path: '/import-result' })).status, 405);
+  assert.equal((await request(r.port, { method: 'POST', path: '/import-result', headers: { 'Content-Type': 'text/plain' }, body: '{}' })).status, 415);
+});
+
+test('/import-result remembers a click that ended in an internal error, and only the last 50', async (t) => {
+  const r = await startReceiver({ onManualImport: () => { throw new Error('boom'); } });
+  t.after(r.close);
+  const post = (path, body) => request(r.port, { method: 'POST', path, headers: jsonHeaders({ 'X-Pairing-Code': CODE }), body });
+  const id = (n) => String(n).padStart(32, '0');
+  assert.equal((await post('/import', importBody({ connectId: id(0) }))).status, 500);
+  assert.deepEqual((await post('/import-result', JSON.stringify({ connectId: id(0) }))).json, { state: 'done', httpStatus: 500, success: false, error: 'Internal error' }, 'not running for ever');
+  for (let n = 1; n <= 50; n++) await post('/import', importBody({ connectId: id(n) }));
+  assert.equal((await post('/import-result', JSON.stringify({ connectId: id(0) }))).json.state, 'unknown');
+  assert.equal((await post('/import-result', JSON.stringify({ connectId: id(1) }))).json.state, 'done');
 });

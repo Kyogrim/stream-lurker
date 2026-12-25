@@ -4,7 +4,9 @@
 // receiver and the extension's own request code. Run: npm test
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const { createLab, googleCookies, kickCookies, twitchCookies, YT_LIVE, YT_DEAD, MIN, HOUR } = require('./main-session-lab');
+const { makeStorage } = require('./extension-fakes');
 
 const youtubeCheck = (main) => main.checkYouTubeSessionHealth();
 const twitchCheck = (main) => main.checkTwitchSessionHealth();
@@ -110,6 +112,131 @@ test('23: re-checking a re-sync does not rename a known account on one page load
   assert.equal(lab.main.config.accounts.youtube, '@me');
 });
 
+// One launch: the look at the saved sessions 6 s in, the first check at 45 s,
+// and the next one 45 minutes later.
+const youtubeLaunch = async (lab, { checks = 1 } = {}) => {
+  await lab.settle(lab.main.validateSavedSessions());
+  for (let i = 0; i < checks; i++) {
+    await lab.clock.advance(i ? 45 * MIN : 39 * 1000);
+    await lab.settle(youtubeCheck(lab.main));
+  }
+};
+
+test('a launch asks YouTube before it connects a session no account is stored for', async () => {
+  // [the session in the jar, YouTube reachable at the first check, a marker]
+  for (const [session, up, marker] of [['dead', true, true], ['dead', true, false], ['dead', false, true], ['new', true, false], ['new', true, true], ['new', false, false]]) {
+    let online = up;
+    const { page } = CLICKS.youtube;
+    const lab = createLab({
+      youtube: (l) => (online ? (session === 'dead' ? refusingPage(l) : page(l)) : null),
+      config: marker ? { youtubeExpiredFingerprint: 'of-cookies-youtube-refused-before' } : {},
+    });
+    for (const c of googleCookies(session)) await lab.jar.set({ ...c, url: `https://${c.domain.slice(1)}` });
+    const label = `${session}, YouTube ${up ? 'up' : 'down'}, ${marker ? 'a' : 'no'} marker`;
+    await lab.settle(lab.main.validateSavedSessions());
+    assert.equal(lab.main.config.accounts.youtube, undefined, `${label}: not as an unconfirmed "YouTube User"`);
+    assert.equal(lab.connects('youtube'), 0, label);
+    await lab.clock.advance(39 * 1000);
+    await lab.settle(youtubeCheck(lab.main));
+    const connected = session === 'new' && up ? '@me' : undefined;
+    assert.equal(lab.main.config.accounts.youtube, connected, label);
+    assert.equal(lab.connects('youtube'), connected ? 1 : 0, label);
+    // Whatever kept YouTube from answering is over by the next check.
+    const pages = lab.pages;
+    online = true;
+    await lab.clock.advance(45 * MIN);
+    await lab.settle(youtubeCheck(lab.main));
+    assert.equal(lab.main.config.accounts.youtube, session === 'new' ? '@me' : undefined, `${label}, 45 minutes later`);
+    if (up && session === 'dead') assert.equal(lab.pages, pages, `${label}: asked once, not at every check`);
+    assert.equal(!!lab.main.config.youtubeExpiredFingerprint, session === 'dead', `${label}: a refused session is remembered`);
+    assert.deepEqual(titles(lab), [], label);
+    assert.equal(lab.expired('youtube'), 0, label);
+  }
+});
+
+test('a dead YouTube session is announced once, however many launches and failed page loads follow', async () => {
+  let online = true;
+  const lab = createLab({ accounts: { youtube: '@me' }, youtube: (l) => (online ? refusingPage(l) : null) });
+  const sync = () => lab.extension('youtube', googleCookies('dead'), { auto: true });
+  await lab.play({ hours: 5, platform: 'youtube', check: youtubeCheck, cookies: () => googleCookies('dead') });
+  assert.deepEqual(titles(lab), ['YouTube session expired']);
+  // Refused, YouTube's page has deleted half of the session; a re-sync it does
+  // not answer writes that half again. So no two launches find the same
+  // cookies, and none of them the ones the expiry marker is about.
+  for (let day = 1; day <= 5; day++) {
+    online = false;
+    await sync();
+    for (let launch = 1; launch <= 2; launch++) {
+      online = true;
+      await lab.clock.advance(3 * HOUR);
+      await youtubeLaunch(lab, { checks: 2 });
+      assert.equal(lab.main.config.accounts.youtube, undefined, `day ${day}, launch ${launch}`);
+    }
+  }
+  assert.deepEqual(titles(lab), ['YouTube session expired']);
+  assert.equal(lab.connects('youtube'), 0);
+});
+
+test('a launch in the middle of a re-sync, and one after a Connect the app was closed in, connect no dead YouTube session', async () => {
+  const lab = createLab({ youtube: refusingPage });
+  const sync = lab.extension('youtube', googleCookies('dead'), { auto: true });
+  await lab.clock.advance(3000);
+  await lab.settle(lab.main.validateSavedSessions());
+  assert.equal((await sync).success, false);
+  await youtubeLaunch(lab, { checks: 2 });
+  assert.deepEqual([lab.main.config.accounts.youtube, lab.connects('youtube'), titles(lab)], [undefined, 0, []]);
+
+  // The user signed out, then clicked Connect with a session that turned out
+  // dead; the app was closed before YouTube answered. A sign-out is not undone.
+  const closed = createLab({ youtube: refusingPage, config: { signedOutPlatforms: { youtube: 1798156800000 } } });
+  for (const c of googleCookies('dead')) await closed.jar.set({ ...c, url: `https://${c.domain.slice(1)}` });
+  await youtubeLaunch(closed, { checks: 2 });
+  assert.deepEqual([closed.main.config.accounts.youtube, closed.connects('youtube'), titles(closed)], [undefined, 0, []]);
+});
+
+test('a re-sync cut short by a refused Connect does not make YouTube forget that it ended the account', async () => {
+  let online = true;
+  const lab = createLab({ accounts: { youtube: '@me' }, youtube: (l) => (online ? refusingPage(l) : null) });
+  await lab.play({ hours: 2, platform: 'youtube', check: youtubeCheck, cookies: () => googleCookies('dead') });
+  assert.deepEqual(titles(lab), ['YouTube session expired']);
+  const sync = lab.extension('youtube', googleCookies('dead'), { auto: true });
+  await lab.clock.advance(3000);
+  assert.equal((await lab.extension('youtube', googleCookies('dead'))).success, false);
+  assert.equal((await sync).code, 'SUPERSEDED');
+  online = false;
+  assert.equal((await lab.extension('youtube', googleCookies('dead'), { auto: true })).success, false);
+  assert.deepEqual([lab.main.config.accounts.youtube, lab.connects('youtube')], [undefined, 0]);
+  // A sign-in in the browser ends the matter, once YouTube confirms it.
+  const late = createLab({ youtube: CLICKS.youtube.page, loadMs: 12000, config: { youtubeExpiredFingerprint: 'x' } });
+  await late.extension('youtube', googleCookies('new'), { auto: true });
+  assert.equal(late.main.config.youtubeExpiredFingerprint, 'x', 'not before YouTube has answered');
+  await late.clock.advance(MIN);
+  assert.deepEqual([late.main.config.accounts.youtube, late.main.config.youtubeExpiredFingerprint], ['@me', undefined]);
+});
+
+test('a stored YouTube account goes through a launch untouched, with or without a network', async () => {
+  for (const online of [true, false]) {
+    const lab = createLab({ accounts: { youtube: '@me' }, youtube: (l) => (online ? CLICKS.youtube.page(l) : null) });
+    const before = await withYouTube(lab);
+    await youtubeLaunch(lab, { checks: 4 });
+    assert.equal(lab.main.config.accounts.youtube, '@me');
+    assert.deepEqual([lab.connects('youtube'), lab.expired('youtube'), titles(lab), lab.main.config.youtubeExpiredFingerprint], [0, 0, [], undefined]);
+    assert.deepEqual(values(lab.jar), before);
+  }
+});
+
+test('a YouTube sign-out while a launch is still asking about the found session is not undone', async () => {
+  const lab = createLab({ youtube: CLICKS.youtube.page });
+  await withYouTube(lab);
+  await lab.settle(lab.main.validateSavedSessions());
+  const check = youtubeCheck(lab.main);
+  await lab.clock.advance(3000);
+  assert.equal((await lab.invoke('logout-platform', { platform: 'youtube' })).success, true);
+  await lab.settle(check);
+  await lab.settle(youtubeCheck(lab.main));
+  assert.deepEqual([lab.main.config.accounts.youtube, lab.connects('youtube'), values(lab.jar)], [undefined, 0, []]);
+});
+
 // ── Finding 24 and accounts#1: Twitch and Kick ──────────────────────────────
 
 const twitchLab = (answer, accounts = { twitch: 'alice' }) => {
@@ -146,6 +273,26 @@ test('24: nothing but a repeated 401 ends a Twitch account', async () => {
     assert.equal(lab.main.config.accounts.twitch, 'alice', name);
     assert.deepEqual(lab.notes, [], name);
   }
+});
+
+test('24: a re-sync Twitch accepts wipes out an earlier refusal of the same token', async () => {
+  let answer = { status: 200, login: 'alice' };
+  const lab = createLab({ twitch: () => answer });
+  assert.equal((await lab.extension('twitch', twitchCookies(token('a')))).success, true);
+  answer = { status: 401 };
+  assert.equal(await lab.settle(twitchCheck(lab.main)), 'suspect');
+  await lab.clock.advance(30 * MIN);
+  answer = { status: 200, login: 'alice' };
+  assert.equal((await lab.extension('twitch', twitchCookies(token('a')), { auto: true })).success, true);
+  // One refusal before Twitch's yes and one after are not two in a row.
+  await lab.clock.advance(15 * MIN);
+  answer = { status: 401 };
+  assert.equal(await lab.settle(twitchCheck(lab.main)), 'suspect');
+  assert.deepEqual([lab.main.config.accounts.twitch, lab.expired('twitch'), titles(lab)], ['alice', 0, []]);
+  // Two in a row still are.
+  await lab.clock.advance(45 * MIN);
+  assert.equal(await lab.settle(twitchCheck(lab.main)), 'expired');
+  assert.deepEqual(titles(lab), ['Twitch session expired']);
 });
 
 test('24: two different Twitch tokens refused once each do not end the account', async () => {
@@ -617,6 +764,50 @@ test('the Kick sign-in window still connects a sign-in made in it', async () => 
   assert.equal((await lab.extension('kick', kickCookies('old'), { auto: true })).code, 'SIGNED_OUT', 'F53: re-sync is off after it');
 });
 
+// The dashboard opens this window for Kick only; Twitch has a paste box. Both
+// find a session that is there before the window as their first poll runs.
+for (const platform of ['kick', 'twitch']) {
+  test(`Re-authenticate on a ${NAMES[platform]} session that works leaves the extension's re-sync on`, async () => {
+    const { account, cookies } = CLICKS[platform];
+    const lab = await clickLab(platform, { signedIn: false });
+    assert.equal((await lab.extension(platform, cookies('old'))).success, true);
+    const answer = await lab.invoke('open-login-modal', { platform });
+    assert.deepEqual([answer.success, answer.username], [true, account]);
+    assert.equal(signedOutOf(lab, platform), false, 'nobody signed in in the window');
+    const sync = await lab.extension(platform, cookies('old'), { auto: true });
+    assert.deepEqual([sync.httpStatus, sync.success, sync.code], [200, true, '']);
+    assert.equal(lab.main.config.accounts[platform], account);
+  });
+}
+
+test('a re-sync that lands while the Kick window is open is not a sign-in made in it', async () => {
+  const lab = await clickLab('kick', { signedIn: false });
+  const modal = lab.call('open-login-modal', { platform: 'kick' });
+  await lab.clock.advance(3000);
+  assert.equal((await lab.extension('kick', kickCookies('new'), { auto: true })).success, true);
+  assert.equal((await lab.settle(modal)).success, true);
+  assert.equal(signedOutOf(lab, 'kick'), false);
+  assert.equal((await lab.extension('kick', kickCookies('new'), { auto: true })).success, true);
+});
+
+test('a new sign-in in the Kick window turns re-sync off, also when a session was there before it', async () => {
+  // Kick's page drops the dead session as the window opens; then the user signs in.
+  const lab = await clickLab('kick');
+  for (const c of kickCookies('dead')) await lab.jar.set({ ...c, url: 'https://kick.com' });
+  const modal = lab.call('open-login-modal', { platform: 'kick' });
+  await lab.clock.advance(4000);
+  for (const c of kickCookies('new')) await lab.jar.set({ ...c, url: 'https://kick.com' });
+  assert.equal((await lab.settle(modal)).success, true);
+  assert.equal((await lab.extension('kick', kickCookies('old'), { auto: true })).code, 'SIGNED_OUT');
+  assert.ok(values(lab.jar).includes('.kick.com session_token=new'), 'the session made in the app is kept');
+
+  // Re-authenticate on it later finds the same session, and re-sync stays off.
+  assert.equal((await lab.invoke('open-login-modal', { platform: 'kick' })).success, true);
+  const sync = await lab.extension('kick', kickCookies('old'), { auto: true });
+  assert.deepEqual([sync.httpStatus, sync.code], [409, 'SIGNED_OUT']);
+  assert.ok(values(lab.jar).includes('.kick.com session_token=new'));
+});
+
 test('a re-sync held off by a Connect click is no failure, and an earlier failure is over once it worked', async () => {
   const lab = await clickLab('youtube', { signedIn: false });
   assert.equal((await lab.extension('youtube', googleCookies('dead'), { auto: true })).success, false);
@@ -672,6 +863,55 @@ test('a refused Connect and a Sign Out reach the cookies of subdomains too', asy
   await lab.invoke('logout-platform', { platform: 'twitch' });
   assert.deepEqual(values(lab.jar), []);
 });
+
+// ── A Connect in the extension whose popup closes before the answer ─────────
+
+// The real extension code and the real app: the click is sent, its popup is
+// gone, and the worker's minute and half-hour come round. auto: what it pushed.
+async function closedPopup(lab, platform, cookies, { connected = [] } = {}) {
+  const SL = require(path.join(process.env.SL_LAB_ROOT || path.join(__dirname, '..'), 'extension', 'connector.js'));
+  const storage = makeStorage({ pairingCode: lab.main.config.extensionPairingCode, connectedPlatforms: connected });
+  const now = () => Date.UTC(2026, 11, 25) + lab.clock.now;
+  const auto = [];
+  const deps = {
+    storage, now, crypto: globalThis.crypto, findOptions: { ports: [47100] },
+    cookies: { getAll: async ({ domain }) => cookies.filter((c) => c.domain === `.${domain}`) },
+    fetch: (url, init) => { if (init.body && JSON.parse(init.body).auto) auto.push(JSON.parse(init.body).platform); return lab.fetch(url, init); },
+  };
+  const connectId = await SL.startConnect(deps, platform);
+  SL.postImport({ ...deps, port: 47100, code: storage.data.pairingCode, platform, cookies, connectId, timeoutMs: 20000 });
+  return { storage, auto, ask: () => lab.settle(SL.settleConnects(deps)), pass: () => lab.settle(SL.runResync({ ...deps, importTimeoutMs: 20000 })) };
+}
+
+for (const platform of ['youtube', 'kick']) {
+  const { account, cookies } = CLICKS[platform];
+  test(`Connect ${NAMES[platform]} whose popup closed: a refused session is never pushed over the one the app kept`, async () => {
+    const lab = await clickLab(platform);
+    const before = values(lab.jar);
+    const { storage, auto, ask, pass } = await closedPopup(lab, platform, cookies('dead'));
+    await pass(); // half an hour is up in the middle of it
+    await lab.clock.advance(MIN);
+    assert.deepEqual(await ask(), []);
+    for (let i = 0; i < 4; i++) { await lab.clock.advance(30 * MIN); await pass(); }
+    assert.deepEqual([auto, storage.data.connectedPlatforms], [[], []]);
+    assert.match(storage.data.lastResyncResults[platform].message, /put back as it was/);
+    assert.deepEqual(values(lab.jar), before);
+    assert.equal(lab.main.config.accounts[platform], account);
+  });
+
+  test(`Connect ${NAMES[platform]} whose popup closed: a session the app took is kept fresh, also after a Sign Out before it`, async () => {
+    const lab = await clickLab(platform);
+    assert.equal((await lab.invoke('logout-platform', { platform })).success, true);
+    const { storage, auto, ask, pass } = await closedPopup(lab, platform, cookies('new'), { connected: [platform] });
+    await pass();
+    assert.deepEqual(storage.data.connectedPlatforms, [platform], 'the sign-out is not the last word any more');
+    await lab.clock.advance(MIN);
+    assert.deepEqual(await ask(), []);
+    await pass();
+    assert.deepEqual([auto, storage.data.connectedPlatforms, storage.data.lastResyncResults[platform].kind], [[platform], [platform], 'ok']);
+    assert.equal(lab.main.config.accounts[platform], account);
+  });
+}
 
 // ── Kick, when its page does not load ───────────────────────────────────────
 
@@ -802,3 +1042,33 @@ for (const platform of PLATFORMS) {
     assert.deepEqual(lab.notes, []);
   });
 }
+
+// Up to 0.14 the app listed "Kick User" as an account for anyone whose Kick
+// cells had set Kick's visitor cookie. dashboardStorageMigrated is what a start
+// of 0.15 or later leaves in config.json, before the saved sessions are looked
+// at: loadDashboard runs first.
+test('the first launch after v0.14 clears a Kick account that never was one without announcing an expiry', async () => {
+  for (const [label, saved, told] of [
+    ['v0.14, never signed in', { accounts: { kick: 'Kick User' } }, []],
+    ['v0.14, a named account', { accounts: { kick: 'me' } }, ['Kick session expired']],
+    ['v0.15, a sign-in whose name was never found', { accounts: { kick: 'Kick User' }, dashboardStorageMigrated: true }, ['Kick session expired']],
+  ]) {
+    const store = require('../main/config-store');
+    const lab = createLab({
+      kick: kickPage(() => false),
+      expose: ['loadConfig'],
+      modules: { './main/config-store': { ...store, loadConfigFromDisk: () => ({ status: 'loaded', data: saved }), saveConfigFile: () => ({}) } },
+    });
+    lab.main.loadConfig();
+    lab.main.config.dashboardStorageMigrated = true;
+    const [, visitor] = kickCookies('x');
+    await lab.jar.set({ ...visitor, url: 'https://kick.com' });
+    await lab.settle(lab.main.validateSavedSessions());
+    assert.equal(lab.main.config.accounts.kick, undefined, label);
+    assert.deepEqual(titles(lab), told, label);
+    assert.equal(!!lab.main.config.launchExpiryToldAt, told.length > 0, `${label}: only a notice that was shown counts as one`);
+    const log = lab.log.join('\n');
+    assert.equal(/holds no Kick sign-in/.test(log), told.length === 0, label);
+    assert.equal(/Session expired for KICK/.test(log), told.length > 0, label);
+  }
+});
