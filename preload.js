@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld('api', {
   closeStreamContainer: (platform, username) => ipcRenderer.invoke('close-stream-container', { platform, username }),
   popoutStream: (platform, username, url) => ipcRenderer.invoke('popout-stream', { platform, username, url }),
   updateActiveTabs: (tabsList) => ipcRenderer.invoke('update-active-tabs', tabsList),
+  // [{ key: 'platform:username', state }], see src/playback-watch.js.
+  reportPlayback: (reports) => ipcRenderer.invoke('report-playback', reports),
   syncPlatformSchedules: () => ipcRenderer.invoke('sync-platform-schedules'),
 
   openExternal: (url) => ipcRenderer.invoke('open-external', url),

@@ -23,6 +23,7 @@ const {
 const { createKickSlugs, checkKickChannel } = require('./main/kick-scan');
 const { youtubePageRequest, parseYoutubeLivePage } = require('./main/youtube-live');
 const { createStreamLiveness } = require('./main/stream-liveness');
+const { createPlaybackCredit } = require('./main/playback-credit');
 const { applyScanResults, streamerMode, scanTargets, listedResults } = require('./main/scan-planner');
 const { createSingleFlight } = require('./main/scan-runner');
 const { createFatalReporter, createLoadGuard, formatConsoleMessage } = require('./main/app-log');
@@ -34,7 +35,7 @@ const { syncLoginItem } = require('./main/login-item');
 const { createAlertKeeper, createPendingOpens } = require('./main/live-alerts');
 const { spoofedChromeVersion, normalizeUserAgent, applyClientHints, cellUserAgent } = require('./main/ua-spoof');
 const { createDashboardHealth } = require('./main/dashboard-health');
-const { sessionLengthMs, capLongestSessions } = require('./main/session-stats');
+const { sessionLengthMs, creditMinute, capLongestSessions } = require('./main/session-stats');
 const { existingDir, extensionPickerDir } = require('./main/dialog-dirs');
 const { runPageScript, runScriptWithin, createProbeGate, settleWithin } = require('./main/hidden-page');
 const {
@@ -225,6 +226,9 @@ const kickSlugs = createKickSlugs();
 // ones the activity log already named (see twitch-scan.js).
 const markMissingLogins = createMissingLoginCheck();
 const loggedMissingLogins = new Set();
+// Per open stream: what the dashboard last saw its player doing. A minute
+// needs both answers (see playback-credit.js).
+const playbackCredit = createPlaybackCredit();
 // The last scan's statuses, for a dashboard that (re)loads between scans.
 let lastScanResults = [];
 
@@ -1288,6 +1292,7 @@ function spawnStreamContainer(platform, username) {
   sessionStarts.set(key, Date.now());
   sessionMinutes.set(key, 0);
   streamLiveness.start(key, Date.now());
+  playbackCredit.forget(key);
   watchTimeDirty = true;
   refreshTrayMenu();
 
@@ -3794,6 +3799,7 @@ ipcMain.handle('update-active-tabs', (event, tabsList) => {
       finalizeSession(key, start);
       sessionStarts.delete(key);
       streamLiveness.forget(key);
+      playbackCredit.forget(key);
     }
   }
   // Track start times for any open key we aren't already timing (e.g. restored).
@@ -3810,6 +3816,21 @@ ipcMain.handle('update-active-tabs', (event, tabsList) => {
   activeWindows.clear();
   tabsList.forEach(t => activeWindows.set(t, true));
   sendStreamStatusToUI();
+  return true;
+});
+
+// HOOK (accounts): a Twitch cell has been sitting on Twitch's login page, so
+// the session the app holds may be dead. Called on every such report; the check
+// wired in here has to limit itself. Until then it only says so, once.
+let twitchLoginPageLogged = false;
+function onTwitchLoginPage() { if (!twitchLoginPageLogged) { twitchLoginPageLogged = true; addLog('[Auth] Twitch asked a stream to sign in. If this keeps happening, connect Twitch again on the Logins tab.'); } }
+
+// What each open cell's player is doing, sent by the dashboard every 15 s (see
+// src/playback-watch.js). playback-credit.js drops anything that is not an
+// open cell or not a state it knows.
+ipcMain.handle('report-playback', (event, reports) => {
+  const taken = playbackCredit.report(reports, Date.now(), (key) => activeWindows.has(key));
+  if (taken.some(r => r.state === 'login')) onTwitchLoginPage();
   return true;
 });
 
@@ -4016,8 +4037,6 @@ function startWatchTimeTracking() {
     if (!config.watchTime) {
       config.watchTime = { streamers: {}, platforms: { twitch: 0, kick: 0, youtube: 0, rumble: 0 }, sessions: 0 };
     }
-    if (!config.watchTime.streamers) config.watchTime.streamers = {};
-    if (!config.watchTime.platforms) config.watchTime.platforms = { twitch: 0, kick: 0, youtube: 0, rumble: 0 };
     if (config.watchTime.sessions == null) config.watchTime.sessions = 0;
     if (!config.watchTime.streamerSessions) config.watchTime.streamerSessions = {};
     if (!config.watchTime.daily) config.watchTime.daily = {};
@@ -4041,9 +4060,17 @@ function startWatchTimeTracking() {
       }
       if (!verdict.credit) continue;
 
-      const streamerKey = `${platform}:${username}`;
-      config.watchTime.streamers[streamerKey] = (config.watchTime.streamers[streamerKey] || 0) + 1;
-      config.watchTime.platforms[platform] = (config.watchTime.platforms[platform] || 0) + 1;
+      // Live is not the same as playing: an error screen, a login page or an
+      // age prompt earns nothing. Only on evidence, see playback-credit.js.
+      const player = playbackCredit.credit(key, now);
+      if (player.transition === 'paused') {
+        addLog(`[Watch time] Paused for ${key}: the player is not playing (${player.state}).`);
+      } else if (player.transition === 'resumed') {
+        addLog(`[Watch time] Resumed for ${key}.`);
+      }
+      if (!player.credit) continue;
+
+      creditMinute(config.watchTime, `${platform}:${username}`, now);
       // The session's length is these same minutes, so it matches the totals
       // by construction and cannot count sleep (see session-stats.js).
       if (sessionMinutes.has(key)) sessionMinutes.set(key, sessionMinutes.get(key) + 1);

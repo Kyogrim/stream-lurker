@@ -22,3 +22,15 @@ export function createStreamWebview(platform, username, status) {
   else appendLogMessage(`[Lurk] Not loading ${username} on ${String(platform).toUpperCase()}: stream URL is not on a known platform host.`);
   return webview;
 }
+
+// Loads the stream in a new page inside the same element, which keeps its
+// listeners, its size and its place in the cell. Taking a <webview> out of the
+// document ends its page; putting it back starts one from its src.
+export function reattachStreamWebview(webview, platform, username, status) {
+  const src = streamWebviewSrc(platform, username, status);
+  if (!src) return;
+  const parent = webview.parentNode;
+  webview.remove();
+  webview.setAttribute('src', src);
+  parent.appendChild(webview);
+}

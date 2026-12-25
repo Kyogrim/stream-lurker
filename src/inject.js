@@ -883,14 +883,19 @@ export function qualityAndTheaterScript(quality) {
   `;
 }
 
+// Ghost Mode hides the picture and nothing else. The sound is already off (the
+// webContents of a ghosted cell is muted, see applyAudio in multi-lurk.js), and
+// these must not touch v.muted: Chromium does not start a muted video in a page
+// nobody can see, so a ghosted cell that reloaded sat paused at 0 until it was
+// un-ghosted, and one already playing slipped behind live. Setting it back also
+// unmuted a player the user had muted on the page.
 export const ghostSuspendScript = `
   (function() {
     const v = document.querySelector('video');
     if (v) {
       v.style.visibility = 'hidden';
       v.style.pointerEvents = 'none';
-      v.muted = true;
-      console.log('[Ghost Mode] Video decoding suspended to save CPU.');
+      console.log('[Ghost Mode] Picture hidden to save CPU; the stream keeps running.');
     }
   })();
 `;
@@ -901,9 +906,67 @@ export const ghostResumeScript = `
     if (v) {
       v.style.visibility = 'visible';
       v.style.pointerEvents = 'auto';
-      v.muted = false;
-      console.log('[Ghost Mode] Video decoding resumed.');
+      console.log('[Ghost Mode] Picture shown again.');
     }
+  })();
+`;
+
+// What the player is doing right now, for watchPlayback in playback-watch.js.
+// Reads only: it clicks nothing and changes nothing, so it can run in every
+// cell every few seconds. The attributes are the platforms' own test hooks.
+// One that is renamed reads as "not there", which leaves the cell to the slow
+// rules (currentTime did not move) instead of breaking anything.
+export const playbackProbeScript = `
+  (function() {
+    // A prompt or an error the page keeps around hidden is not on screen.
+    const shown = function(sel) {
+      return Array.from(document.querySelectorAll(sel)).some(el => el.getClientRects().length > 0);
+    };
+    const ahead = function(v) {
+      for (let i = 0; i < v.buffered.length; i++) {
+        if (v.buffered.start(i) <= v.currentTime + 0.1 && v.buffered.end(i) >= v.currentTime) return v.buffered.end(i) - v.currentTime;
+      }
+      return 0;
+    };
+    const read = function(v) {
+      return { t: v.currentTime, rs: v.readyState, paused: v.paused, ended: v.ended, muted: v.muted, ahead: ahead(v) };
+    };
+    const videos = Array.from(document.querySelectorAll('video'));
+    // Kick keeps three more <video> elements around for ads.
+    const main = document.querySelector('#video-player, [data-a-target="video-player"] video, #movie_player video') || videos[0];
+    // The player's own word for its state: a player that froze still says
+    // 'playing', one the user paused says 'paused'.
+    let player = null;
+    const twitchButton = document.querySelector('[data-a-target="player-play-pause-button"]');
+    const yt = document.getElementById('movie_player');
+    if (twitchButton) player = twitchButton.getAttribute('data-a-player-state');
+    else if (yt && typeof yt.getPlayerState === 'function') {
+      player = { 0: 'ended', 1: 'playing', 2: 'paused', 3: 'buffering' }[yt.getPlayerState()] || null;
+      // -1 for as long as an ad runs, paused or not; the class still knows.
+      if (!player && yt.classList.contains('ad-showing') && yt.classList.contains('paused-mode')) player = 'paused';
+    }
+    return {
+      doc: performance.timeOrigin,
+      pageHidden: document.visibilityState === 'hidden',
+      videos: videos.map(read),
+      main: main ? read(main) : null,
+      player: player,
+      gate: shown('[data-a-target="player-overlay-content-gate"]'),
+      prompt: shown('[data-testid="mature"]') || shown('[data-a-target="content-classification-gate-overlay"]'),
+      ytError: shown('.ytp-error'),
+    };
+  })();
+`;
+
+// Starts a player Chromium refused to start because it is muted and out of
+// sight. Only ever run while the app itself silences the cell.
+export const startPlaybackScript = `
+  (function() {
+    const v = document.querySelector('#video-player, [data-a-target="video-player"] video, #movie_player video') || document.querySelector('video');
+    if (!v || !v.paused) return;
+    v.muted = false;
+    const started = v.play();
+    if (started) started.catch(function() {});
   })();
 `;
 
