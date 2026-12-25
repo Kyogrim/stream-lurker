@@ -195,8 +195,9 @@ First launch walks you through it, and you can reopen the guide any time from
   are live, in your list's order, each with `platform`, `username`, `title`, `category`,
   `viewers`, `liveSince` (UTC), `videoId` (the YouTube video, `""` elsewhere), `unconfirmed`
   and `confirmedAt`. `unchecked` lists the channels this scan couldn't check and had nothing
-  to carry for: they may or may not be live (right after the PC wakes, before the network is
-  back, every check can fail; that isn't "nobody live").
+  to carry for, and the channels of a platform you switched off: they may or may not be live
+  (right after the PC wakes, before the network is back, every check can fail; that isn't
+  "nobody live").
   - `unconfirmed: true` means this scan couldn't check that channel (a network error, the
     platform refusing), so the entry is the last confirmed one; `confirmedAt` says when that
     was. As in the app, a failed check doesn't end a stream, but after twice the interval plus

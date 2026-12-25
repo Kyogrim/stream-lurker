@@ -39,9 +39,11 @@
 //   always wins over a carried entry.
 // - `unchecked`: monitored channels this scan could not check and has no
 //   carried entry for (not seen live since the app started, or confirmed
-//   too long ago). They may or may not be live: a list where everything
-//   failed (right after the PC wakes, before the network is back) is not
-//   "nobody is live". Each is { platform, username }, in list order.
+//   too long ago), and those of a platform switched off in the settings,
+//   which are not asked at all and never carried. They may or may not be
+//   live: a list where everything failed (right after the PC wakes, before
+//   the network is back) is not "nobody is live". Each is { platform,
+//   username }, in list order.
 // - Every username has passed the same rules the app applies when a channel
 //   is added (channelNameProblem), checked whole, so a reader can build a
 //   link from it: twitch.tv/<name>, kick.com/<name>, and for YouTube strip a
@@ -148,6 +150,12 @@ function failedCheck(result) {
   return !!result && typeof result === 'object' && typeof result.error === 'string' && result.error !== '';
 }
 
+// A platform switched off in the settings: the scan answers "offline" for its
+// channels without asking (`skipped`), which is no answer about them.
+function notAsked(result) {
+  return result.skipped === true;
+}
+
 // The file's contents. `streamers` is config.streamers (order and
 // membership); `previous` maps channelKey -> entry from the last file, for
 // channels this scan could not check.
@@ -161,10 +169,10 @@ function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous =
   });
   const picked = new Map();     // channelKey -> { entry, r }
   const answered = new Set();   // channels this scan checked, live or not
-  const unanswered = [];        // channels only a failed check covered
+  const unanswered = [];        // channels only a failed or skipped check covered
   for (const result of Array.isArray(results) ? results : []) {
     if (!result || typeof result !== 'object') continue;
-    if (failedCheck(result)) { unanswered.push({ key: channelKey(result.platform, result.username), result }); continue; }
+    if (notAsked(result) || failedCheck(result)) { unanswered.push({ key: channelKey(result.platform, result.username), result }); continue; }
     answered.add(channelKey(result.platform, result.username));
     const entry = toLiveEntry(result, onDropped);
     if (!entry) continue;
@@ -177,7 +185,8 @@ function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous =
   }
   // Then the channels no check reached: their last confirmed entry, until
   // that is too old to stand for a stream that is still on (or the clock
-  // went back past it). Without a valid interval nothing is carried.
+  // went back past it). Without a valid interval nothing is carried, and
+  // nothing is for a platform the user has just switched off.
   const limitMs = Number.isFinite(intervalMs) && intervalMs > 0 ? staleAfterMs(intervalMs) : 0;
   const unchecked = new Map();   // channelKey -> { result, r }
   for (const { key, result } of unanswered) {
@@ -186,7 +195,7 @@ function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous =
     const prev = previous.get(key);
     const confirmed = prev ? Date.parse(prev.confirmedAt) : NaN;
     const age = at - confirmed;
-    if (limitMs && Number.isFinite(age) && age >= 0 && age <= limitMs) {
+    if (limitMs && !notAsked(result) && Number.isFinite(age) && age >= 0 && age <= limitMs) {
       picked.set(key, { entry: { ...prev, unconfirmed: true }, r });
     } else {
       unchecked.set(key, { result, r });
