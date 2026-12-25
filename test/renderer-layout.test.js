@@ -6,6 +6,9 @@
 //          grid whatever the layout, and PiP cells do not cover each other
 //   21     moving a cell never takes it out of the document (that reloads the
 //          stream), steps over hidden cells, and is told to the main process
+//   parked a page loads at 1280x720 wherever its cell is, shown or not, and a
+//          cell that is not shown stays laid out, out of reach
+//   badge  a cell that needs the user says so in its frame at any size
 //   ui#1   the sidebar's two lists stay reachable in a short window
 //   58, 75 the calendar's last day and the clips header fit
 // Run: node --test test/renderer-layout.test.js
@@ -35,7 +38,8 @@ const decl = (selector, prop) => {
   return values.find(Boolean) ?? null;
 };
 
-globalThis.ResizeObserver = class { observe() {} unobserve() {} };
+let resized; // the grid's own observer callback
+globalThis.ResizeObserver = class { constructor(fn) { resized = fn; } observe() {} unobserve() {} };
 globalThis.CSS = { escape: s => String(s).replace(/["\\]/g, '\\$&') };
 const doc = createDocument();
 doc.hasFocus = () => true;
@@ -140,7 +144,7 @@ test('21: a move changes the CSS order only, and tells the main process', async 
   delete grid.insertBefore;
   delete grid.appendChild;
   assert.equal(reinserted, 0, 'no cell left the document: a reinserted webview reloads its stream');
-  assert.deepEqual(grid.children, inDocument);
+  assert.ok(grid.children.length === 3 && inDocument.every((c, i) => c === grid.children[i]), 'nor its place in it');
   assert.equal(shownOrder(), 'bac');
   assert.deepEqual(slots('a', 'b', 'c'), ['1', '0', '2'], 'and the layout follows it');
   assert.deepEqual(orders.at(-1), ['twitch:b', 'twitch:a', 'twitch:c']);
@@ -192,8 +196,80 @@ test('21: orderedCells and movedOrder', () => {
   assert.equal(names(all), 'abcd', 'the list it was given is left alone');
 });
 
-test('21: Tab follows the order on screen', () => {
-  assert.equal(decl('.multi-lurk-grid', 'reading-flow'), 'grid-order');
+test('21: Tab follows the order on screen', async () => {
+  // Not grid-order: it fell back to the document's order after Theater or PiP.
+  // check:layout presses Tab through every layout.
+  assert.equal(decl('.multi-lurk-grid', 'reading-flow'), 'source-order');
+  const tabOrder = () => [...grid.querySelectorAll('.stream-grid-cell')]
+    .sort((a, b) => a.style.readingOrder - b.style.readingOrder).map(c => c.dataset.username).join('');
+  open('a', 'b', 'c');
+  await move('a', 'right');
+  assert.equal(tabOrder(), 'bac');
+  await toggle('b');
+  await move('a', 'right');
+  assert.equal(shownOrder(), 'bca');
+  assert.equal(tabOrder(), 'bca');
+  open('d');
+  ml.removeStreamTab('twitch', 'c');
+  assert.equal(tabOrder(), 'bad');
+});
+
+// ── parked: cells that are not shown ────────────────────────────────────────
+
+const PARKED = ['.multi-lurk-grid.single-view .stream-grid-cell:not(.maximized)', '.multi-lurk-grid:not(.single-view) .stream-grid-cell.excluded-from-grid'];
+
+test('parked: every page gets 1280x720 from the stylesheet, before and without the ResizeObserver', () => {
+  // At the cell's own size, or 0x0, Kick serves its phone layout. The observer
+  // runs only once the cell is seen.
+  const webview = '.stream-cell-webview-container webview';
+  assert.equal(decl(webview, 'width'), '1280px');
+  assert.equal(decl(webview, 'height'), '720px');
+  assert.equal(decl(webview, 'position'), 'absolute', 'or it would stretch the cell');
+  assert.equal(decl(webview, 'transform-origin'), 'top left');
+  // Fullscreen inside the app has to beat it.
+  assert.equal(decl('webview:fullscreen', 'width'), '100vw !important');
+  assert.equal(decl('webview:fullscreen', 'height'), '100vh !important');
+});
+
+test('parked: the observer scales a page to its cell, and leaves one with no room alone', () => {
+  open('a');
+  const container = cellOf('a').querySelector('.stream-cell-webview-container');
+  const { style } = container.querySelector('webview');
+  const see = (width, height) => { resized([{ target: container, contentRect: { width, height } }]); return [style.transform, style.left, style.top]; };
+  assert.deepEqual(see(640, 400), ['scale(0.5)', '0px', '20px']);
+  assert.deepEqual(see(24, 0), ['scale(0.5)', '0px', '20px'], 'parked, it is as it was when it comes back');
+  assert.deepEqual(see(1400, 720), ['scale(1)', '60px', '0px']);
+});
+
+test('parked: a cell that is not shown stays laid out, off screen and out of reach', () => {
+  for (const s of PARKED) {
+    assert.equal(decl(s, 'position'), 'absolute !important', s);
+    assert.match(decl(s, 'left'), /^-9{4,}px !important$/, s);
+    assert.equal(decl(s, 'interactivity'), 'inert', `${s}: no Tab stop and nothing for a screen reader`);
+  }
+  // display: none is what gave a page that loads in there no size at all.
+  for (const r of rules) {
+    const cells = r.selectors.filter(s => /\.(stream-grid-cell|excluded-from-grid|maximized)[^\s>]*$/.test(s));
+    if (cells.length) assert.doesNotMatch(r.body, /display:\s*none/, cells.join());
+  }
+  // `left` is 0 in the big cell of PiP, so a transition over all of them had
+  // it fly in from where it was parked.
+  assert.equal(decl('.stream-grid-cell', 'transition-property'), 'border-color, box-shadow, opacity');
+});
+
+test('parked: one stream watched alone does not share the grid with the empty-grid box', () => {
+  assert.equal(decl('.multi-lurk-grid.single-view .grid-empty-placeholder', 'display'), 'none');
+});
+
+// ── badge: a cell that needs the user ───────────────────────────────────────
+
+test('badge: the frame of a cell that needs the user outranks every other colour', () => {
+  const cell = '.stream-grid-cell[data-needs-click="true"]';
+  assert.match(decl(cell, 'border-color'), /^hsl\(38, .*!important$/);
+  assert.equal(decl(cell, 'opacity'), '1', 'Ghost Mode does not dim it');
+  // Same weight as the ghost rules, so it has to come after them.
+  const at = s => css.indexOf(`${s} {`);
+  assert.ok(at(cell) > at('.stream-grid-cell[data-ghost-mode="true"]') && at('.stream-grid-cell[data-ghost-mode="true"]') > 0);
 });
 
 // ── ui#1: sidebar ───────────────────────────────────────────────────────────

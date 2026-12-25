@@ -155,8 +155,8 @@ function focusOwnerFor(webview) {
   return 'other';
 }
 
-// Render the webview at a fixed 1280x720 so platform sites keep their desktop
-// layout, then uniformly scale + center it in the cell to preserve 16:9.
+// The webview is a fixed 1280x720 (style.css) so platform sites keep their
+// desktop layout. Scale it uniformly and center it in the cell to preserve 16:9.
 const webviewResizeObserver = new ResizeObserver(entries => {
   for (const entry of entries) {
     const container = entry.target;
@@ -169,11 +169,7 @@ const webviewResizeObserver = new ResizeObserver(entries => {
     const scaledW = 1280 * scale;
     const scaledH = 720 * scale;
 
-    webview.style.width = '1280px';
-    webview.style.height = '720px';
     webview.style.transform = `scale(${scale})`;
-    webview.style.transformOrigin = 'top left';
-    webview.style.position = 'absolute';
     webview.style.left = `${(w - scaledW) / 2}px`;
     webview.style.top = `${(h - scaledH) / 2}px`;
   }
@@ -190,12 +186,13 @@ export function updateGridLayout() {
   const visibleCount = visibleCells.length;
   const totalCount = cells.length;
 
-  // Every cell gets its place in the order, a new one the last. The layouts in
-  // style.css go by data-slot, the place among the cells that are shown:
-  // :first-child and :nth-child count the hidden ones too, and know nothing
-  // of `order`.
+  // Every cell gets its place in the order, a new one the last, and the same
+  // place in the Tab order. The layouts in style.css go by data-slot, the place
+  // among the cells that are shown: :first-child and :nth-child count the
+  // hidden ones too, and know nothing of `order`.
   cells.forEach((c, i) => {
     c.style.order = String(i);
+    c.style.readingOrder = String(i);
     delete c.dataset.slot;
   });
   visibleCells.forEach((c, i) => { c.dataset.slot = String(i); });
