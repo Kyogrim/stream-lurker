@@ -222,6 +222,7 @@ function createLab({
     return { status, ok: status >= 200 && status < 300, json: async () => JSON.parse(text) };
   };
   lab.main = main;
+  lab.fetch = fetch;
   // What the extension posts, through its own code: a click, or a re-sync.
   lab.extension = (platform, cookies, { auto = false, connector = require(path.join(ROOT, 'extension', 'connector.js')) } = {}) => {
     if (auto) lab.lastSync = clock.now;

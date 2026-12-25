@@ -4,7 +4,9 @@
 // receiver and the extension's own request code. Run: npm test
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const { createLab, googleCookies, kickCookies, twitchCookies, YT_LIVE, YT_DEAD, MIN, HOUR } = require('./main-session-lab');
+const { makeStorage } = require('./extension-fakes');
 
 const youtubeCheck = (main) => main.checkYouTubeSessionHealth();
 const twitchCheck = (main) => main.checkTwitchSessionHealth();
@@ -861,6 +863,55 @@ test('a refused Connect and a Sign Out reach the cookies of subdomains too', asy
   await lab.invoke('logout-platform', { platform: 'twitch' });
   assert.deepEqual(values(lab.jar), []);
 });
+
+// ── A Connect in the extension whose popup closes before the answer ─────────
+
+// The real extension code and the real app: the click is sent, its popup is
+// gone, and the worker's minute and half-hour come round. auto: what it pushed.
+async function closedPopup(lab, platform, cookies, { connected = [] } = {}) {
+  const SL = require(path.join(process.env.SL_LAB_ROOT || path.join(__dirname, '..'), 'extension', 'connector.js'));
+  const storage = makeStorage({ pairingCode: lab.main.config.extensionPairingCode, connectedPlatforms: connected });
+  const now = () => Date.UTC(2026, 11, 25) + lab.clock.now;
+  const auto = [];
+  const deps = {
+    storage, now, crypto: globalThis.crypto, findOptions: { ports: [47100] },
+    cookies: { getAll: async ({ domain }) => cookies.filter((c) => c.domain === `.${domain}`) },
+    fetch: (url, init) => { if (init.body && JSON.parse(init.body).auto) auto.push(JSON.parse(init.body).platform); return lab.fetch(url, init); },
+  };
+  const connectId = await SL.startConnect(deps, platform);
+  SL.postImport({ ...deps, port: 47100, code: storage.data.pairingCode, platform, cookies, connectId, timeoutMs: 20000 });
+  return { storage, auto, ask: () => lab.settle(SL.settleConnects(deps)), pass: () => lab.settle(SL.runResync({ ...deps, importTimeoutMs: 20000 })) };
+}
+
+for (const platform of ['youtube', 'kick']) {
+  const { account, cookies } = CLICKS[platform];
+  test(`Connect ${NAMES[platform]} whose popup closed: a refused session is never pushed over the one the app kept`, async () => {
+    const lab = await clickLab(platform);
+    const before = values(lab.jar);
+    const { storage, auto, ask, pass } = await closedPopup(lab, platform, cookies('dead'));
+    await pass(); // half an hour is up in the middle of it
+    await lab.clock.advance(MIN);
+    assert.deepEqual(await ask(), []);
+    for (let i = 0; i < 4; i++) { await lab.clock.advance(30 * MIN); await pass(); }
+    assert.deepEqual([auto, storage.data.connectedPlatforms], [[], []]);
+    assert.match(storage.data.lastResyncResults[platform].message, /put back as it was/);
+    assert.deepEqual(values(lab.jar), before);
+    assert.equal(lab.main.config.accounts[platform], account);
+  });
+
+  test(`Connect ${NAMES[platform]} whose popup closed: a session the app took is kept fresh, also after a Sign Out before it`, async () => {
+    const lab = await clickLab(platform);
+    assert.equal((await lab.invoke('logout-platform', { platform })).success, true);
+    const { storage, auto, ask, pass } = await closedPopup(lab, platform, cookies('new'), { connected: [platform] });
+    await pass();
+    assert.deepEqual(storage.data.connectedPlatforms, [platform], 'the sign-out is not the last word any more');
+    await lab.clock.advance(MIN);
+    assert.deepEqual(await ask(), []);
+    await pass();
+    assert.deepEqual([auto, storage.data.connectedPlatforms, storage.data.lastResyncResults[platform].kind], [[platform], [platform], 'ok']);
+    assert.equal(lab.main.config.accounts[platform], account);
+  });
+}
 
 // ── Kick, when its page does not load ───────────────────────────────────────
 

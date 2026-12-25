@@ -9,6 +9,7 @@
 //   /import  POST, application/json, pairing code in X-Pairing-Code
 //            (older extensions: body.pairingCode, body capped at 2 MB),
 //            compared in constant time, 5 wrong in a row locks it for 60 s
+//   /import-result  the same, answers how the click with that connectId went
 //
 // There is no Access-Control-Allow-Origin at all: the extension's
 // host_permissions for http://127.0.0.1/* exempt it from CORS, and nothing
@@ -41,6 +42,8 @@ const MIN_PROOF_CODE_LENGTH = 32;
 // Connector 1.2's code field has maxlength="16", so it cuts a 32-character
 // code to this. Only 1.2 and older send the code in the body alone.
 const LEGACY_CODE_FIELD_LENGTH = 16;
+// Clicks on Connect whose outcome is kept for /import-result.
+const MAX_REMEMBERED_CLICKS = 50;
 const TRUNCATED_CODE_ERROR = 'This copy of the extension is out of date and cut the pairing code to 16 characters. Reload Stream Lurker Connector on your browser\'s Extensions page, then paste the code again.';
 
 // Message: "stream-lurker-ping:<port>:<nonce>", keyed by the upper-case code.
@@ -182,7 +185,19 @@ function createReceiverHandler(deps) {
   const maxBodyBytes = deps.maxBodyBytes || MAX_IMPORT_BODY_BYTES;
   const signedOutError = (refusal) => (typeof refusal === 'string' && refusal ? refusal : SIGNED_OUT_ERROR);
 
+  // How the last clicks on Connect went, by the id the extension gave each: its
+  // popup closes as soon as the user clicks anywhere else, and the answer is
+  // then sent to nobody. In memory only, and without the account name.
+  const clicks = new Map();
+  const noteClick = (id, outcome) => {
+    if (!id) return;
+    clicks.delete(id);
+    clicks.set(id, outcome);
+    if (clicks.size > MAX_REMEMBERED_CLICKS) clicks.delete(clicks.keys().next().value);
+  };
+
   return async function handleReceiverRequest(req, res) {
+    let clickId = '';
     const send = (status, obj, { close = false, headers = {} } = {}) => {
       if (res.headersSent) return;
       // Serialized before anything is sent: a body JSON cannot encode then
@@ -206,7 +221,8 @@ function createReceiverHandler(deps) {
         if (req.method !== 'GET') return send(405, { success: false, error: 'Method not allowed' }, { close: true, headers: { Allow: 'GET' } });
         return send(200, pingBody(url.searchParams, getPairingCode(), getPort()));
       }
-      if (url.pathname !== '/import') return send(404, { success: false, error: 'Not found' }, { close: true });
+      const asking = url.pathname === '/import-result';
+      if (url.pathname !== '/import' && !asking) return send(404, { success: false, error: 'Not found' }, { close: true });
       if (req.method !== 'POST') return send(405, { success: false, error: 'Method not allowed' }, { close: true, headers: { Allow: 'POST' } });
       if (!isJsonContentType(req.headers['content-type'])) return send(415, { success: false, error: 'Expected application/json' }, { close: true });
 
@@ -259,6 +275,9 @@ function createReceiverHandler(deps) {
       }
       guard.succeed();
 
+      const connectId = typeof payload.connectId === 'string' && NONCE.test(payload.connectId) ? payload.connectId.toLowerCase() : '';
+      if (asking) return send(200, clicks.get(connectId) || { state: 'unknown' });
+
       const platform = String(payload.platform || '').toLowerCase();
       const cookies = Array.isArray(payload.cookies) ? payload.cookies : [];
       // The extension's periodic background re-sync, as opposed to a click.
@@ -281,6 +300,8 @@ function createReceiverHandler(deps) {
         return send(409, { success: false, code: 'SIGNED_OUT', error });
       }
 
+      if (!auto) clickId = connectId;
+      noteClick(clickId, { state: 'running' });
       let result;
       try {
         result = await importers[platform](cookies, { auto });
@@ -288,6 +309,7 @@ function createReceiverHandler(deps) {
         log(`[Ext] ${platform} import failed: ${err && err.message}`);
         const error = err && err.message ? err.message : 'Import failed';
         noteAuto(500, false, error);
+        noteClick(clickId, { state: 'done', httpStatus: 500, success: false, error });
         return send(500, { success: false, error });
       }
       const out = result && typeof result === 'object' ? { ...result } : { success: false, error: 'Import failed' };
@@ -304,12 +326,14 @@ function createReceiverHandler(deps) {
         return send(409, { success: false, code: 'SUPERSEDED', error: out.error });
       }
       if (!auto && out.success) onManualImport(platform, out);
+      noteClick(clickId, { state: 'done', httpStatus: 200, success: !!out.success, error: out.error, cookiesSet: out.cookiesSet, verified: out.verified });
       // A background re-sync never needs to learn whose account the app holds.
       if (auto) delete out.username;
       noteAuto(200, !!out.success, out.error);
       return send(200, out);
     } catch (err) {
       log(`[Ext] Cookie receiver error: ${err && err.message}`);
+      noteClick(clickId, { state: 'done', httpStatus: 500, success: false, error: 'Internal error' });
       return send(500, { success: false, error: 'Internal error' }, { close: true });
     }
   };
