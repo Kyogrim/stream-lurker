@@ -8,6 +8,7 @@ import { refreshFollowsList } from './follows.js';
 import { renderLeaderboard } from './leaderboard.js';
 import { renderLiveNow } from './live-now.js';
 import { renderCalendar } from './calendar.js';
+import { applyDefaultQuality } from './multi-lurk.js';
 
 const DEFAULT_MAX_TABS = 2;
 
@@ -171,6 +172,7 @@ export function setupSettingsHandlers() {
     }
     const qualitySelect = document.getElementById('quality-select');
     if (qualitySelect) c.defaultQuality = qualitySelect.value;
+    applyDefaultQuality();
 
     const res = await window.api.saveConfig(c);
     applyServiceToggles();
@@ -226,7 +228,9 @@ export function setupSettingsHandlers() {
     transferMsg.textContent = text;
     transferMsg.style.color = isError ? 'var(--danger-color)' : '';
     transferMsg.classList.remove('hidden');
-    setTimeout(() => transferMsg.classList.add('hidden'), 5000);
+    // Or the timer of an earlier message hides this one early.
+    clearTimeout(transferMsg.hideTimer);
+    transferMsg.hideTimer = setTimeout(() => transferMsg.classList.add('hidden'), 5000);
   };
 
   document.getElementById('export-config-btn')?.addEventListener('click', async () => {
@@ -256,6 +260,7 @@ export function setupSettingsHandlers() {
       renderCalendar();
       renderLeaderboard(); // imported watch history
       refreshFollowsList();
+      applyDefaultQuality();
       const count = `${res.streamers} streamer${res.streamers === 1 ? '' : 's'}`;
       if (res.saveError) showTransferMsg(`Imported ${count}, but not saved to disk yet: ${res.saveError}.`, true);
       else showTransferMsg(`Imported ${count}.`);

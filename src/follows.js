@@ -55,7 +55,8 @@ export function renderFollowsList() {
           renderMonitoredList();
           updateStats();
           renderFollowsList();
-          appendLogMessage(`[System] Added streamer: ${username} from ${state.activeFollowsTab.toUpperCase()} follows.`);
+          const added = `[System] Added streamer: ${username} from ${state.activeFollowsTab.toUpperCase()} follows`;
+          appendLogMessage(res.saveError ? `${added}, but not saved to disk yet: ${res.saveError}.` : `${added}.`);
         }
       });
     }

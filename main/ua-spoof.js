@@ -20,6 +20,12 @@
 //
 // YouTube cells and pop-outs are the exception: they say who they are. See
 // cellUserAgent.
+//
+// Known limit: a cross-site frame inside one shows two identities. Its document
+// is requested with the cell's UA, app token included, while its scripts and
+// its own requests read app.userAgentFallback, which is plain Chrome. There is
+// one fallback for the whole app, so the token cannot go in it without naming
+// the app in Twitch's and Kick's frames too. Playback was not affected.
 
 const MIN_CHROME_MAJOR = 137;
 

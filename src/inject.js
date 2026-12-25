@@ -219,10 +219,26 @@ export function directClick(el) {
   }
 }
 
+// The page script keeps two switches on window, which these set from outside:
+// __quality, the default quality, read on every tick, so a new one reaches a
+// stream that is already open (a changed value starts the pick over, the same
+// one does nothing); and __autoQualityDisabled, the cell's own button.
+export function setQualityScript(quality) {
+  return `window.__quality = ${JSON.stringify(quality)};`;
+}
+
+// On starts the pick over by itself: the page sees the switch every 3 s, so an
+// off and on between two ticks would leave the quality the user had picked.
+export function autoQualityScript(on) {
+  return on
+    ? 'window.__qualityState = null; window.__qualitySet = null; window.__autoQualityDisabled = false;'
+    : 'window.__autoQualityDisabled = true;';
+}
+
 export function qualityAndTheaterScript(quality) {
   return `
     (function() {
-      const quality = ${JSON.stringify(quality)};
+      ${setQualityScript(quality)}
 
       const parseRendition = ${parseRendition.toString()};
       const pickRendition = ${pickRendition.toString()};
@@ -317,7 +333,7 @@ export function qualityAndTheaterScript(quality) {
         if (window.__qualityBusy) return;
         const video = document.querySelector('video');
         const step = qualityStep(window.__qualityState, {
-          key: window.location.pathname, quality: quality, now: Date.now(),
+          key: window.location.pathname, quality: window.__quality, now: Date.now(),
           videoHeight: video ? video.videoHeight : 0,
           decoding: decodedSinceLastTick(video), menuStuck: !!menuStuck
         });
@@ -407,7 +423,8 @@ export function qualityAndTheaterScript(quality) {
           return root ? root.querySelector('[role="menu"]') : null;
         };
 
-        const twitchQualityWalk = async () => {
+        const twitchQualityWalk = async (st) => {
+          const quality = st.quality;
           const cog = document.querySelector('[data-a-target="player-settings-button"]');
           if (!cog) return { fail: 'settings button not found' };
           const before = shownMenus();
@@ -546,10 +563,17 @@ export function qualityAndTheaterScript(quality) {
         // Kick takes a closed menu out of the page when its closing animation
         // ends, and will not open it again before that. In a cell that is not
         // being painted (app in the tray, another tab in front) the animation
-        // never runs, so our own last menu is still there, closed.
+        // never runs, so our own last menu is still there, closed. A new default
+        // quality is saved with the Settings tab in front, so it has to get past
+        // that: the page is sent the event the animation would have ended with,
+        // and the menu is gone by the next tick. Until it is, no try is spent.
         const kickMenuStuck = () => {
           const menu = window.__kickMenuNode;
-          return !!menu && menu.isConnected && menu.getAttribute('data-state') === 'closed';
+          if (!menu || !menu.isConnected || menu.getAttribute('data-state') !== 'closed') return false;
+          menu.dispatchEvent(new AnimationEvent('animationend', {
+            animationName: getComputedStyle(menu).animationName, bubbles: true
+          }));
+          return true;
         };
 
         // Kick puts the player's controls in the page when the mouse moves over
@@ -606,7 +630,7 @@ export function qualityAndTheaterScript(quality) {
           } catch(e){}
 
           runQuality('Kick Quality', async (st, player) => {
-            const targetQuality = quality;
+            const targetQuality = st.quality;
             const playerContainer = await showControls(player);
 
             const findSettingsCog = () => {
@@ -788,7 +812,12 @@ export function qualityAndTheaterScript(quality) {
               else if (tstep.action !== 'idle') window.__youtubeTheaterSet = true;
             }
 
-            if (window.__autoQualityDisabled) return;
+            if (window.__autoQualityDisabled) {
+              // As runQuality does: re-enabled later, it caps again.
+              window.__qualitySet = null;
+              return;
+            }
+            const quality = window.__quality;
 
             try {
               const ytQuality = quality === '160p' ? 'tiny' : (quality === '360p' ? 'small' : (quality === '480p' ? 'large' : (quality === 'source' ? 'highres' : 'hd1080')));

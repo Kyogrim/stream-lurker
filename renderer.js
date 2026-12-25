@@ -56,14 +56,26 @@ function setupUpdater() {
     if (versionEl) versionEl.textContent = `v${v}`;
   }).catch(() => {});
 
-  const setStatus = (msg) => { if (statusText) statusText.textContent = msg; };
+  const setStatus = (msg) => { if (statusText && statusText.textContent !== msg) statusText.textContent = msg; };
   const showProgress = (show) => progressWrapper?.classList.toggle('hidden', !show);
   const setProgress = (pct) => {
     if (progressBar) progressBar.style.width = `${pct}%`;
     if (progressText) progressText.textContent = `${pct.toFixed(1)}%`;
   };
 
+  // A failed check or download is reported twice, by the updater's error event
+  // and by the call's own answer, and either can be the only one: a failed
+  // install has no answer, and a page that reloaded meanwhile gets the event
+  // alone. Both say what was asked for, so they read as one message.
+  let asked = 'Update';
+  const showFailure = (what, message) => {
+    showProgress(false);
+    setStatus(`${what} failed: ${message}`);
+    if (downloadBtn) downloadBtn.disabled = false;
+  };
+
   checkBtn.addEventListener('click', async () => {
+    asked = 'Update check';
     checkBtn.disabled = true;
     downloadBtn?.classList.add('hidden');
     installBtn?.classList.add('hidden');
@@ -74,23 +86,24 @@ function setupUpdater() {
     if (res && res.dev) {
       setStatus('Auto-update is disabled when running from source. Build a release to test.');
     } else if (res && !res.ok && res.error) {
-      setStatus(`Update check failed: ${res.error}`);
+      showFailure('Update check', res.error);
     }
   });
 
   downloadBtn?.addEventListener('click', async () => {
+    asked = 'Download';
     downloadBtn.disabled = true;
     setStatus('Downloading update…');
     showProgress(true);
     setProgress(0);
     const res = await window.api.downloadUpdate();
     if (res && !res.ok && res.error) {
-      setStatus(`Download failed: ${res.error}`);
-      downloadBtn.disabled = false;
+      showFailure('Download', res.error);
     }
   });
 
   installBtn?.addEventListener('click', () => {
+    asked = 'Install';
     setStatus('Restarting to install update…');
     window.api.installUpdate();
   });
@@ -121,9 +134,7 @@ function setupUpdater() {
         downloadBtn?.classList.add('hidden');
         break;
       case 'error':
-        showProgress(false);
-        setStatus(`Updater error: ${payload.message}`);
-        if (downloadBtn) downloadBtn.disabled = false;
+        showFailure(asked, payload.message);
         break;
       case 'dev':
         setStatus(payload.message || 'Auto-update only available in packaged builds.');

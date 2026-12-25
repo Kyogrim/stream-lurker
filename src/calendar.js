@@ -355,7 +355,10 @@ function syncedStatus() {
   return hasKick ? 'Kick has no schedule to sync.' : '';
 }
 
-// Resolves to { ok, learned }. ok: every streamer answered. learned: the
+const SYNC_FAILED = 'Sync failed; kept the previous schedule.';
+
+// Resolves to { ok, learned, status }. status: what the Sync button says about
+// this run, whoever started it. ok: every streamer answered. learned: the
 // stored schedule was updated, which includes a sync where some streamers
 // failed, since main merged and saved the rest. learned is false only when
 // the sync told us nothing (offline skip, every fetch failed, an empty
@@ -366,7 +369,7 @@ async function runScheduleSync(manual) {
   const previous = Array.isArray(state.platformSchedules) ? state.platformSchedules : [];
   if (!manual && navigator.onLine === false) {
     appendLogMessage('[Calendar] Offline; skipped the background schedule sync until the network is back.');
-    return { ok: false, learned: false };
+    return { ok: false, learned: false, status: SYNC_FAILED };
   }
   if (!manual) appendLogMessage('[Calendar] Running background scheduled calendar sync...');
 
@@ -377,8 +380,7 @@ async function runScheduleSync(manual) {
       ? `failed for all ${update.failed.length} streamers`
       : update.reason === 'empty' ? 'came back empty (network trouble?)' : 'gave an unreadable answer';
     appendLogMessage(`[Calendar] Schedule sync ${why}; kept the previous schedule.`);
-    if (manual) setSyncStatus('Sync failed; kept the previous schedule.');
-    return { ok: false, learned: false };
+    return { ok: false, learned: false, status: SYNC_FAILED };
   }
 
   state.platformSchedules = update.events;
@@ -393,13 +395,15 @@ async function runScheduleSync(manual) {
     ? `; ${update.failed.length} streamer(s) failed and kept their previous schedule`
     : '';
   appendLogMessage(`[Calendar] ${manual ? 'Synced' : 'Background sync complete:'} ${update.events.length} platform scheduled streams${failedNote}.`);
-  if (manual) {
-    setSyncStatus(update.failed.length ? `${update.failed.length} streamer(s) could not be synced.` : syncedStatus());
-  }
-  return { ok: update.failed.length === 0, learned: true };
+  return {
+    ok: update.failed.length === 0,
+    learned: true,
+    status: update.failed.length ? `${update.failed.length} streamer(s) could not be synced.` : syncedStatus(),
+  };
 }
 
-// One sync at a time: a click while the timer's sync runs joins that run.
+// One sync at a time: a click while the timer's sync runs joins that run, and
+// says how that one went.
 export function syncPlatformSchedules({ manual = false } = {}) {
   if (!syncInFlight) {
     syncInFlight = runScheduleSync(manual).finally(() => { syncInFlight = null; });
@@ -491,10 +495,10 @@ export function setupCalendarHandlers() {
       syncBtn.innerHTML = `<span class="pulse-dot"></span> Syncing...`;
       setSyncStatus('');
       try {
-        await syncPlatformSchedules({ manual: true });
+        setSyncStatus((await syncPlatformSchedules({ manual: true })).status);
       } catch (err) {
         appendLogMessage(`[Calendar] Sync failed: ${err.message}`);
-        setSyncStatus('Sync failed; kept the previous schedule.');
+        setSyncStatus(SYNC_FAILED);
       } finally {
         syncBtn.disabled = false;
         syncBtn.innerHTML = `

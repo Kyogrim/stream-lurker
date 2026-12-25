@@ -19,6 +19,8 @@ import { guestLogLine, createLineDeduper } from './guest-console.js';
 import { orderedCells, movedOrder } from './grid-order.js';
 import {
   qualityAndTheaterScript,
+  setQualityScript,
+  autoQualityScript,
   ghostSuspendScript,
   ghostResumeScript,
   playbackProbeScript,
@@ -88,6 +90,7 @@ function lifeOf(cell) {
       // Loads the channel's own address again (bound in bindCellActions);
       // refreshStreamTab calls it when the channel starts a new broadcast.
       loadChannel: null,
+      quality: null,       // the default quality its page was last given
       ghostTimers: [],
       altTSent: 0,         // native Alt+T presses sent to the current page
       guestLog: createLineDeduper(), // forwarded page lines (guest-console.js)
@@ -119,6 +122,8 @@ function isCellOnScreen(cell) {
   if (cell.parentNode?.classList?.contains('single-view')) return cell.classList.contains('maximized');
   return !cell.classList.contains('excluded-from-grid');
 }
+
+const defaultQuality = () => state.currentConfig?.defaultQuality || '160p';
 
 // Whether the whole dashboard is out of sight (in the tray, or minimized).
 const windowHidden = () => document.visibilityState === 'hidden';
@@ -813,16 +818,17 @@ function bindCellActions(cell, platform, username) {
     applyAudio();
     if (cell.dataset.ghostMode === 'true') reapplyGhost();
 
+    life.quality = null;
     const url = currentUrl();
     if (!safeHttpsUrl(url, INJECT_HOSTS)) return;
 
     webview.executeJavaScript(keepMutedPlayingScript).catch(err => console.error(err));
 
     const disabled = cell.dataset.autoQualityDisabled === 'true';
-    webview.executeJavaScript(`window.__autoQualityDisabled = ${disabled};`).catch(err => console.error(err));
+    webview.executeJavaScript(autoQualityScript(!disabled)).catch(err => console.error(err));
 
-    const quality = state.currentConfig?.defaultQuality || '160p';
-    webview.executeJavaScript(qualityAndTheaterScript(quality))
+    life.quality = defaultQuality();
+    webview.executeJavaScript(qualityAndTheaterScript(life.quality))
       .catch(err => console.error('Failed to inject quality script:', err));
   });
 
@@ -834,7 +840,7 @@ function bindCellActions(cell, platform, username) {
       : 'Enable Auto Quality (Currently: Native Quality)';
     cell.dataset.autoQualityDisabled = newActive ? 'false' : 'true';
 
-    webview.executeJavaScript(`window.__autoQualityDisabled = ${!newActive};`).catch(err => console.error(err));
+    webview.executeJavaScript(autoQualityScript(newActive)).catch(err => console.error(err));
 
     if (!state.currentConfig.disabledAutoQuality) state.currentConfig.disabledAutoQuality = {};
     if (newActive) {
@@ -1144,6 +1150,31 @@ export async function refreshStreamTab(platform, username, videoId) {
   // Nothing left to load when the cell was closed in the meantime: its life went
   // with it.
   cellLife.get(cell)?.loadChannel?.();
+}
+
+// The default quality may have changed: hands it to the page of every open
+// stream that was given another one. A page that already has it is not called,
+// so a hand-picked quality survives a save that changed something else. One
+// whose auto quality is off gets it too, and does nothing with it until that is
+// on again.
+//
+// No guestReady here: it also says no from dom-ready, where the page got the
+// old quality, until the page has finished loading. Electron holds a call into
+// a loading page until then, and a dead page is given the current quality by
+// the load that brings it back.
+export function applyDefaultQuality() {
+  const quality = defaultQuality();
+  let count = 0;
+  document.querySelectorAll('#multi-lurk-grid .stream-grid-cell').forEach(cell => {
+    const life = cellLife.get(cell);
+    if (!life || life.quality === null || life.quality === quality || cell.dataset.crashed === 'true') return;
+    life.quality = quality;
+    if (cell.dataset.autoQualityDisabled !== 'true') count++;
+    try {
+      cell.querySelector('webview').executeJavaScript(setQualityScript(quality)).catch(() => { /* page navigating */ });
+    } catch (err) { /* being re-attached; dom-ready gives it */ }
+  });
+  if (count) appendLogMessage(`[Quality] Default quality is now ${quality === 'source' ? 'Source' : quality}. Switching ${count} open stream${count === 1 ? '' : 's'} to it.`);
 }
 
 // Reload every open stream webview. Main asks for it whenever the loaded
