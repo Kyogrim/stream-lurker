@@ -223,6 +223,18 @@ test('a platform switched off is unchecked, not offline, and its last entry is n
   assert.deepEqual(s.unchecked, [{ platform: 'kick', username: 'b' }, { platform: 'kick', username: 'c' }]);
 });
 
+test('a platform switched off while the scan ran is unchecked too, whatever the scan found', () => {
+  const streamers = [{ platform: 'kick', username: 'kk' }, { platform: 'twitch', username: 'tt' }];
+  const live = (platform, username) => ({ platform, username, isLive: true, title: 'on air', viewerCount: 1, category: '', liveSince: '' });
+  const at = Date.parse('2026-12-25T12:00:00Z');
+  const run = (isOff) => {
+    const s = buildLiveStatus({ results: [live('kick', 'kk'), live('twitch', 'tt')], streamers, scannedAt: at, intervalMs: 60000, isOff });
+    return [s.live.map(e => e.username), s.unchecked];
+  };
+  assert.deepEqual(run(p => p === 'kick'), [['tt'], [{ platform: 'kick', username: 'kk' }]]);
+  assert.deepEqual(run(undefined), [['kk', 'tt'], []]);
+});
+
 test('without a valid interval nothing is carried; a clock gone back expires the carry', () => {
   const streamers = monitored('twitch:a');
   const t0 = Date.UTC(2026, 9, 19, 14, 0, 0);
@@ -473,8 +485,10 @@ test('main.js writes the file to userData after every scan, before the dashboard
   const start = mainJs.indexOf('async function doScan(');
   const end = mainJs.slice(start).search(/\n\}\n/);
   const doScan = mainJs.slice(start, start + end);
-  const guard = doScan.indexOf('if (!configWriteLocked) {\n    liveStatusWriter.publish({ results, streamers: config.streamers, scannedAt: Date.now(), intervalMs: scanIntervalMs(config) });\n  }');
-  assert.ok(guard > doScan.indexOf('lastScanResults = results;'), 'after the scan is recorded');
-  assert.ok(guard < doScan.indexOf("send('status-update', results)"), 'before the dashboard hears of it');
+  const guard = doScan.search(/if \(!configWriteLocked\) \{\n    liveStatusWriter\.publish\(\{\s*results, streamers: config\.streamers,/);
+  const recorded = doScan.indexOf('lastScanResults = shown;');
+  const told = doScan.indexOf("send('status-update', shown)");
+  assert.ok(recorded > 0 && guard > recorded, 'after the scan is recorded');
+  assert.ok(told > 0 && guard < told, 'before the dashboard hears of it');
   assert.equal((mainJs.match(/liveStatusWriter\.publish\(/g) || []).length, 1, 'written from the scan only');
 });

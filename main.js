@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, Menu, nativeImage, shell, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, Menu, nativeImage, shell, protocol, screen, autoUpdater: nativeUpdater } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -17,19 +17,27 @@ const {
 const { sanitizeConfig, droppedStreamerLines, scanIntervalMs, streamerPlatform, streamerName } = require('./main/config-sanitize');
 const { SCAN_REQUEST_TIMEOUT_MS, fetchTextWithDeadline, parseJsonBody } = require('./main/scan-fetch');
 const {
-  checkTwitchGql, checkTwitchHelix, mergeFallbackResults, twitchCredentialKey, createTwitchTokenCache,
+  checkTwitchGql, checkTwitchHelix, mergeFallbackResults, createMissingLoginCheck, logMissingLogins,
+  twitchCredentialKey, createTwitchTokenCache,
 } = require('./main/twitch-scan');
-const { parseYoutubeLivePage } = require('./main/youtube-live');
+const { createKickSlugs, checkKickChannel } = require('./main/kick-scan');
+const { youtubePageRequest, parseYoutubeLivePage } = require('./main/youtube-live');
+const { pagePlaysVideo } = require('./main/youtube-player');
 const { createStreamLiveness } = require('./main/stream-liveness');
-const { applyScanResults } = require('./main/scan-planner');
+const { createPlaybackCredit } = require('./main/playback-credit');
+const { loadRules: loadPopoutRules, noteUser, watchPopout } = require('./main/popout-watch');
+const { applyScanResults, streamerMode, scanTargets, listedResults, dashboardResults } = require('./main/scan-planner');
 const { createSingleFlight } = require('./main/scan-runner');
 const { createFatalReporter, createLoadGuard, formatConsoleMessage } = require('./main/app-log');
-const { loadConfigFromDisk, readConfigFileResult, saveConfigFile, writeFileDurably, replaceFileDurably } = require('./main/config-store');
+const {
+  loadConfigFromDisk, readConfigFileResult, saveConfigFile, writeFileDurably, replaceFileDurably,
+  keepUnreadConfig, writePreimportCopy, saveWithRetry, createSaveAlarm, saveErrorReason,
+} = require('./main/config-store');
 const { syncLoginItem } = require('./main/login-item');
 const { createAlertKeeper, createPendingOpens } = require('./main/live-alerts');
-const { spoofedChromeVersion, normalizeUserAgent, applyClientHints } = require('./main/ua-spoof');
+const { spoofedChromeVersion, normalizeUserAgent, applyClientHints, cellUserAgent } = require('./main/ua-spoof');
 const { createDashboardHealth } = require('./main/dashboard-health');
-const { sessionLengthMs, capLongestSessions } = require('./main/session-stats');
+const { sessionLengthMs, creditMinute, capLongestSessions } = require('./main/session-stats');
 const { existingDir, extensionPickerDir } = require('./main/dialog-dirs');
 const { runPageScript, runScriptWithin, createProbeGate, settleWithin } = require('./main/hidden-page');
 const {
@@ -37,15 +45,19 @@ const {
   isYouTubeCookieDomain, isCookieDomainOf, youtubeJarCookies, assignPastedYouTubeDomains, hasGoogleSessionCookies,
 } = require('./main/cookie-import');
 const {
-  placeholderName, isPlaceholderName, sameAccountName, hasKickSessionToken, youtubeAuthFingerprint,
-  isNewYouTubeSignIn, youtubeRenameDecision, createAccountEpochs, createSyncTickets,
+  placeholderName, isPlaceholderName, sameAccountName, kickTokenIn, hasKickSessionToken, youtubeAuthFingerprint,
+  isNewYouTubeSignIn, youtubeRenameDecision, createAccountEpochs, createSyncTickets, createManualImports,
 } = require('./main/account-state');
+const {
+  createExpiryJudge, resyncOutcome, kickSessionState, readSettled, lookAtTwitchSession, mayAnnounceAtLaunch,
+} = require('./main/session-health');
 const { resolveTwitchUser: resolveTwitchUserVia, twitchUserFailureMessage, describeTwitchUserResult } = require('./main/twitch-user');
 const { createLoginFlow } = require('./main/login-flow');
 const { KICK_USER_SCRIPT, kickNameFrom, kickNameToStore } = require('./main/kick-user');
 const {
   rendererConfigPatch, importedConfig, repairWatchTime, exportableConfig, channelNameProblem,
   normalizePairingCode, newPairingCode, isSignedOutIn, signedOutReasonIn, withSignedOut,
+  createDashboardCopyGate, platformsTurnedOn,
 } = require('./main/config-boundary');
 const {
   createReceiverHandler, createReceiverServer, createPairingGuard, listenOnFirstPort, autoSyncRefusalFor,
@@ -58,6 +70,10 @@ const { clipDownloadUrl, clipPageUrl, clipFileName } = require('./main/clip-down
 const { createScheduleSync, shouldStoreSchedule } = require('./main/schedule-sync');
 const { HANG_GRACE_MS, watchForHang } = require('./main/hang-watch');
 const { LIVE_STATUS_FILE, createLiveStatusWriter } = require('./main/live-status');
+const { dashboardRequest, presentNewWindow } = require('./main/dashboard-window');
+const { createQuitSave } = require('./main/quit-save');
+const { describeUpdateError, updateErrorLogLine } = require('./main/update-error');
+const { fitWindow } = require('./main/window-size');
 
 // One process per profile. Two Electron processes sharing a profile race the
 // cookie store (a real one was wiped this way) and overwrite each other's
@@ -134,6 +150,7 @@ const sessionStarts = new Map(); // Key: platform:username -> session start time
 // which is what a session's length is measured in (see session-stats.js).
 const sessionMinutes = new Map();
 const popoutWindows = new Map(); // Key: platform:username -> always-on-top BrowserWindow (pop-out / PiP)
+const popoutWatches = new WeakMap(); // Such a BrowserWindow -> its watch (main/popout-watch.js)
 // Renderer crash recovery, and whether minutes currently count (see
 // dashboard-health.js).
 const dashboardHealth = createDashboardHealth();
@@ -163,12 +180,18 @@ let configWriteLocked = false;
 // defaults with writes unlocked, and any save would replace the user's file.
 let configLoadAttempted = false;
 let configLockReason = '';
+// Set while .bak stands in for a config.json that could not be read: that file
+// is healthy and one save newer, so the first save keeps it (keepUnreadConfig).
+let configUnread = false;
 let configSkipLogged = false;
 let configBackupWarned = false;
 let configFlushWarned = false;
 let lastSaveError = '';
+let lastSaveReason = ''; // the same, in words for the dashboard
 let lastSavedJson = null; // what the last successful save wrote
 let configPromptOpen = false;
+// Refuses saves from a dashboard that still holds the defaults after a Retry.
+const dashboardCopy = createDashboardCopyGate();
 let config = {
   streamers: [],
   checkInterval: 3, // in minutes
@@ -200,6 +223,18 @@ const notifiedSessions = new Map(); // key -> last seen timestamp; alert dedupe,
 // Per open stream: when a scan last confirmed it live. Gates auto-close and
 // watch-time credit (see stream-liveness.js).
 const streamLiveness = createStreamLiveness();
+// Per YouTube channel: the broadcasts its open cell has been on, so it follows
+// the channel to the next one (see scan-planner.js).
+const cellSessions = new Map();
+// Kick channels whose URL name is not the name they are monitored under.
+const kickSlugs = createKickSlugs();
+// Twitch logins without a channel: the Helix path's memory of them, and which
+// ones the activity log already named (see twitch-scan.js).
+const markMissingLogins = createMissingLoginCheck();
+const loggedMissingLogins = new Set();
+// Per open stream: what its player was last seen doing, in the grid and in its
+// pop-out. A minute needs both answers (see playback-credit.js).
+const playbackCredit = createPlaybackCredit();
 // The last scan's statuses, for a dashboard that (re)loads between scans.
 let lastScanResults = [];
 // Who is live, written for other programs on this PC after every scan
@@ -220,7 +255,7 @@ const logs = [];
 // Sec-CH-UA headers and the preload's navigator.userAgentData must agree, or
 // bot detection flags the mismatch as "browser not supported" (see
 // ua-spoof.js). Every persist:default window, login included, uses
-// normalizedUserAgent.
+// normalizedUserAgent, except YouTube cells and pop-outs (cellUserAgent).
 const SPOOF_CHROME = spoofedChromeVersion(process.versions.chrome);
 
 let normalizedUserAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${SPOOF_CHROME.full} Safari/537.36`;
@@ -228,7 +263,9 @@ let normalizedUserAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 // Twitch OAuth app token, keyed to the credentials that minted it
 const twitchTokens = createTwitchTokenCache();
 
-// Watch time save debouncing
+// True while `config` holds something that is not on disk: minutes and sessions
+// waiting for the one-minute flush, or a save that failed. Only a save that
+// lands clears it.
 let watchTimeDirty = false;
 
 // Helper to add a log entry and send it to the UI
@@ -276,6 +313,7 @@ function loadConfig() {
     const recovered = result.status === 'recovered';
     configWriteLocked = false;
     configLockReason = '';
+    configUnread = false;
 
     if (loaded) {
       config = { ...config, ...loaded };
@@ -294,6 +332,12 @@ function loadConfig() {
       // Anyone with an existing config has already found their way around, so
       // don't greet upgraders with the first-run guide.
       if (config.onboardingComplete == null) config.onboardingComplete = true;
+      // Up to 0.14 the app stored 'Kick User' for anyone who had ever opened a
+      // Kick stream. The first start of a later version sets
+      // dashboardStorageMigrated, seconds before validateSavedSessions looks at
+      // the account, so this is kept for a start that ends in between.
+      if (!config.accounts.kick) delete config.kickFrom014;
+      else if (!loaded.dashboardStorageMigrated) config.kickFrom014 = true;
 
       // Rumble is a "coming soon" feature — force it off regardless of any
       // stale saved value so the scanner never polls it.
@@ -315,7 +359,10 @@ function loadConfig() {
           : result.source === 'daily.prev' ? 'the previous daily copy (config.json.daily.prev.bak)'
             : 'config.json.bak';
         addLog(`[Config] Recovered configuration from ${from}; watch history and streamers are as of that copy.`);
-        saveConfig(); // rewrite a healthy config.json from the recovered data
+        // Damaged or missing: rewrite a healthy config.json from the recovered
+        // data now. Only locked: leave it until there is something to save.
+        if (result.from === 'ioerror') configUnread = true;
+        else saveConfig();
       } else {
         addLog('Configuration loaded successfully.');
       }
@@ -388,6 +435,24 @@ function promptConfigUnreadable() {
     });
 }
 
+// Every minute save has failed for a while. The one log line about it is long
+// out of sight, and what changed since the last good save goes with the
+// process. Asynchronous, like the prompt above.
+function warnSavesFailing() {
+  const options = {
+    type: 'warning',
+    title: 'Stream Lurker',
+    message: 'Stream Lurker cannot save your settings and watch history.',
+    detail: `Reason: ${lastSaveReason}.\n\n${getConfigPath()}\n\n`
+      + 'It tries again every minute. Until a save works, everything that changed since the last one is lost if Stream Lurker closes.',
+    buttons: ['OK'],
+    noLink: true,
+  };
+  const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : null;
+  (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options))
+    .catch((err) => reportFatal('save warning', err));
+}
+
 function retryConfigLoad() {
   config = JSON.parse(CONFIG_DEFAULTS_JSON);
   loadConfig();
@@ -395,6 +460,8 @@ function retryConfigLoad() {
     promptConfigUnreadable();
     return;
   }
+  // The page on screen still holds the empty defaults until it has reloaded.
+  dashboardCopy.expire();
   addLog('[Config] Settings file read. Reloading the dashboard with your saved settings.');
   applyStartupSettings();
   resetPoller();
@@ -419,17 +486,20 @@ function retryConfigLoad() {
 // new file, the previous good copy (.bak) and a daily copy to disk and swaps
 // each in by rename, so a crash or power cut at any point leaves a whole
 // config behind.
+// Returns true once the config is on disk. After a failed write (locked by
+// another program, disk full) watchTimeDirty is set, so the minute flush and
+// the exit path try again.
 function saveConfig(newConfig) {
   if (newConfig) config = newConfig;
   // Before .tmp, .bak or config.json is touched: defaults in memory must never
   // replace a config that exists but could not be read, or one not read yet.
-  if (!configLoadAttempted) return;
+  if (!configLoadAttempted) return false;
   if (configWriteLocked) {
     if (!configSkipLogged) {
       configSkipLogged = true;
       addLog('[Config] Not saving: your settings file could not be read at startup, so changes made now are kept in memory only.');
     }
-    return;
+    return false;
   }
   const configPath = getConfigPath();
   try {
@@ -438,11 +508,19 @@ function saveConfig(newConfig) {
       fs.mkdirSync(dir, { recursive: true });
     }
 
+    if (configUnread) {
+      const kept = keepUnreadConfig(configPath);
+      configUnread = false;
+      if (kept) addLog(`[Config] Kept the settings file that could not be read at startup as ${path.basename(kept)}. It may be one save newer than the copy Stream Lurker started from.`);
+    }
+
     // .bak gets the JSON this run last saved, so it does not depend on
     // reading config.json back (briefly locked by antivirus, say).
     const json = JSON.stringify(config, null, 2);
     const { backupError, flushSkipped } = saveConfigFile(configPath, json, { previous: lastSavedJson });
     lastSavedJson = json;
+    watchTimeDirty = false;
+    if (lastSaveError) addLog('[Config] Your settings are on disk again: the save that failed earlier went through.');
     lastSaveError = '';
     // Saved, but a fallback copy is stale. Once per run: it repeats every save.
     if (backupError && !configBackupWarned) {
@@ -453,13 +531,32 @@ function saveConfig(newConfig) {
       configFlushWarned = true;
       addLog('[Config] Saved, but the settings file could not be forced to disk (the drive cannot flush, or another program had it open), so a crash or power cut right after a save could lose that save.');
     }
+    return true;
   } catch (err) {
-    // Once per distinct failure, not on every save of the minute timer.
-    if (err.message !== lastSaveError) {
-      lastSaveError = err.message;
+    watchTimeDirty = true;
+    lastSaveReason = saveErrorReason(err);
+    // Once per distinct failure, not on every save of the minute timer. Told
+    // apart by the reason: while a locked config.json waits to be set aside
+    // (keepUnreadConfig), every message names a new time-stamped file.
+    if (lastSaveReason !== lastSaveError) {
+      lastSaveError = lastSaveReason;
       addLog(`Error saving config: ${err.message}`);
     }
+    return false;
   }
+}
+
+// Why the last saveConfig returned false, for the dashboard's replies.
+function saveProblem() {
+  return configWriteLocked ? 'your settings file could not be read at startup' : lastSaveReason;
+}
+
+// add, delete and import answer success even when the write failed: the change
+// is in memory and main keeps trying to write it. Told it had failed, the
+// dashboard would keep its old list, and its next save would put that list
+// back over main's.
+function saveErrorField(saved) {
+  return saved ? {} : { saveError: saveProblem() };
 }
 
 // Normalizes a config arriving from disk, an import or the dashboard (see
@@ -747,12 +844,23 @@ function guardTopLevelNavigation(contents, url, how) {
   return false;
 }
 
+// A server may ask for a client certificate, and with no listener Electron
+// answers with the first one in the Windows store, signed with its key: any ad
+// frame could read the name on a work or government ID card without a click.
+// Nothing here signs in that way, so every request continues without one. The
+// contents are left alone: Electron 45 passes null for the app's own requests.
+app.on('select-client-certificate', (event, _contents, url, _list, callback) => {
+  event.preventDefault();
+  callback();
+  logSecurityOnce(`cert|${url}`, `Refused to identify you to ${String(url).slice(0, 80)} with a certificate from this computer.`);
+});
+
 app.on('web-contents-created', (event, contents) => {
   // Three routes to the same fact (the user clicked, or pressed Enter or
   // Space, here), so gesture detection does not hinge on any one of them
   // reaching a webview guest. Which input counts is isUserGestureInput.
   const noteGesture = (e, input) => {
-    if (isUserGestureInput(input)) externalOpenGate.noteGesture(contents);
+    if (isUserGestureInput(input)) externalOpenGate.noteGesture(contents, input);
   };
   contents.on('input-event', noteGesture);
   contents.on('before-mouse-event', noteGesture);
@@ -767,6 +875,14 @@ app.on('web-contents-created', (event, contents) => {
     e.preventDefault();
     try { callback(''); } catch (err) { /* request already gone */ }
     logSecurityOnce(`bt|${contentsRole(contents)}`, `Blocked a Bluetooth device request from a ${contentsRole(contents)} page.`);
+  });
+
+  // A page may answer beforeunload with "stay", and with nothing to show the
+  // user Electron takes that as final: one click on an ad frame that did it
+  // left a pop-out that could not be closed, a Quit that never finished and a
+  // Reload button that did nothing. preventDefault here means "leave anyway".
+  contents.on('will-prevent-unload', (e) => {
+    if (contentsRole(contents) !== 'dashboard') e.preventDefault();
   });
 
   // Webviews keep allowpopups: without it a target=_blank link dies inside
@@ -791,6 +907,9 @@ app.on('web-contents-created', (event, contents) => {
       e.preventDefault();
       addLog(`[Security] Refused to attach a <webview>: ${verdict.reason}.`);
     }
+    // Set here, not after attach: the first request already carries it, and it
+    // survives reload() and loadURL(). Whatever the markup asked for is dropped.
+    params.useragent = cellUserAgent(params.src, normalizedUserAgent, app.getVersion());
     // No DevTools on the signed-in platform pages in a shipped build.
     if (app.isPackaged) webPreferences.devTools = false;
   });
@@ -849,6 +968,12 @@ app.on('web-contents-created', (event, contents) => {
     e.preventDefault();
     const scheme = String(e.url || '').split(':')[0].slice(0, 40);
     logSecurityOnce(`frame|${role}|${scheme}`, `Blocked a frame in a ${role} page from opening ${scheme}: (only web addresses are allowed).`);
+  });
+
+  // Every cell and every pop-out, from the start of every page.
+  contents.on('dom-ready', () => {
+    if (contentsRole(contents) !== 'stream' || !isPlatformUrl(contents.getURL())) return;
+    loadPopoutRules().then((rules) => noteUser(contents, rules)).catch((err) => console.error(err));
   });
 
   // The old default menu's Ctrl+/- zoomed whatever had focus and saved that
@@ -965,10 +1090,7 @@ function appIconPath() {
 // Create Main Dashboard Window
 function createMainWindow() {
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
-    minWidth: 1000,
-    minHeight: 700,
+    ...fitWindow(screen.getPrimaryDisplay().workArea),
     frame: true,
     titleBarStyle: 'default',
     backgroundColor: '#09090b',
@@ -1056,6 +1178,7 @@ function createMainWindow() {
   // the process as soon as the handler returns.
   mainWindow.on('session-end', () => {
     addLog('[System] Windows is ending the session. Saving watch time.');
+    quitSave.neverAsk();
     persistOnExit();
   });
 
@@ -1066,11 +1189,10 @@ function createMainWindow() {
   loadDashboard().catch((err) => addLog(`[System - MainWindow] Dashboard load error: ${err.message}`));
 
   mainWindow.once('ready-to-show', () => {
-    if (shouldStartHidden()) {
+    // In the tray, its icon (and the Show Dashboard item) is the way back in.
+    if (presentNewWindow(mainWindow, { startHidden: shouldStartHidden() }) === 'hidden') {
       addLog('[System] Started minimised — running in the system tray.');
-      return; // tray icon (and its Show Dashboard item) is the way back in
     }
-    mainWindow.show();
   });
 
   // Open DevTools only in development
@@ -1193,6 +1315,7 @@ function spawnStreamContainer(platform, username) {
   sessionStarts.set(key, Date.now());
   sessionMinutes.set(key, 0);
   streamLiveness.start(key, Date.now());
+  playbackCredit.forget(key);
   watchTimeDirty = true;
   refreshTrayMenu();
 
@@ -1211,17 +1334,11 @@ function sendStreamStatusToUI() {
   }
 }
 
-// Per-streamer alert/open behaviour. Entries saved before this feature existed
-// have no `mode`, so treat a missing value as 'auto' — those users keep exactly
-// the behaviour they had.
+// Per-streamer alert/open behaviour, read from the list as it is now: a scan
+// takes seconds, and a channel removed meanwhile is 'ignore' (see
+// scan-planner.js).
 function getStreamerMode(platform, username) {
-  const p = (platform || '').toLowerCase();
-  const u = (username || '').toLowerCase();
-  const entry = config.streamers.find(
-    s => streamerPlatform(s) === p && streamerName(s).toLowerCase() === u
-  );
-  const mode = entry && entry.mode;
-  return mode === 'notify' || mode === 'ignore' ? mode : 'auto';
+  return streamerMode(config.streamers, platform, username);
 }
 
 // Desktop alert for a streamer going live. Clicking it brings the dashboard
@@ -1319,48 +1436,100 @@ function todayKey() {
 // longer than the minutes the ticker credited it, so sleep does not count
 // (see session-stats.js).
 function finalizeSession(key, startMs) {
+  recordSession(key, startMs);
+  sessionMinutes.delete(key);
+}
+
+// The recording half: the session's length so far, without ending it. Does
+// nothing when the records already hold it, so it can run again and again.
+function recordSession(key, startMs) {
   const endMs = streamLiveness.sessionEnd(key, Date.now(), scanIntervalMs(config));
   const ms = sessionLengthMs({ startMs, endMs, creditedMinutes: sessionMinutes.get(key) });
-  sessionMinutes.delete(key);
   if (!config.watchTime || ms < 1000) return;
   if (!config.watchTime.streamerLongestMs) config.watchTime.streamerLongestMs = {};
-  config.watchTime.longestSessionMs = Math.max(config.watchTime.longestSessionMs || 0, ms);
-  config.watchTime.streamerLongestMs[key] = Math.max(config.watchTime.streamerLongestMs[key] || 0, ms);
+  const { longestSessionMs = 0, streamerLongestMs } = config.watchTime;
+  if (longestSessionMs >= ms && streamerLongestMs[key] >= ms) return;
+  config.watchTime.longestSessionMs = Math.max(longestSessionMs || 0, ms);
+  streamerLongestMs[key] = Math.max(streamerLongestMs[key] || 0, ms);
   watchTimeDirty = true;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('watch-time-update', config.watchTime);
   }
 }
 
-// Ends every open session at its real length. Iterates sessionStarts, not
-// activeWindows: the dashboard's 'closed' handler empties activeWindows before
-// before-quit runs. Clearing makes a second call a no-op.
-function finalizeAllSessions() {
+// Every open session's length so far, into the records. Iterates
+// sessionStarts, not activeWindows: the dashboard's 'closed' handler empties
+// activeWindows before before-quit runs.
+function recordOpenSessions() {
   for (const [key, start] of sessionStarts) {
     try {
-      finalizeSession(key, start);
+      recordSession(key, start);
     } catch (err) {
-      reportFatal('finalizeSession', err);
+      reportFatal('recordSession', err);
     }
   }
+}
+
+// Ends every open session at its real length.
+function finalizeAllSessions() {
+  recordOpenSessions();
   sessionStarts.clear();
   sessionMinutes.clear();
+}
+
+// Writes what is not on disk yet, the open sessions included. They are not
+// ended: a quit can still be called off, and the streams play on. True when
+// nothing is left to lose. Running on defaults (configWriteLocked) counts as
+// that: nothing is ever written then, and the user was told so.
+function saveUnsaved() {
+  recordOpenSessions();
+  return !watchTimeDirty || configWriteLocked || saveWithRetry(saveConfig);
 }
 
 // Every way the app ends: quit, update install (electron-updater calls
 // app.quit, so before-quit), and Windows shutdown/sign-out (session-end,
 // where before-quit never fires). Synchronous, save first: the process may be
-// killed right after. Idempotent: the sessions are cleared and the dirty flag
-// reset, so a second call only flushes cookies again.
+// killed right after. Idempotent: a save that lands resets the dirty flag, so
+// a second call only flushes cookies again (or tries a failed save once more).
+// Returns saveUnsaved's answer.
 function persistOnExit() {
   app.isQuitting = true;
-  finalizeAllSessions();
-  if (watchTimeDirty) {
-    saveConfig();
-    watchTimeDirty = false;
-  }
+  const saved = saveUnsaved();
   flushCookies();
+  return saved;
 }
+
+// The last save before the app closes did not land (see quit-save.js).
+// Asynchronous, like the prompts above. True for Try again, which Esc, the
+// close button and `signal` mean too: they must never cost anything.
+async function askAboutUnsaved({ signal, installing }) {
+  // No quit is running until this is answered: X hides the dashboard, and one
+  // that crashes comes back.
+  app.isQuitting = false;
+  const options = {
+    type: 'warning',
+    title: 'Stream Lurker',
+    message: 'Stream Lurker could not save your settings and watch history.',
+    detail: `Reason: ${lastSaveReason}.\n\n${getConfigPath()}\n\n`
+      + `If you ${installing ? 'install the update' : 'quit'} now, everything that changed since the last save is lost.`,
+    buttons: [installing ? 'Install anyway' : 'Quit anyway', 'Try again'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    signal,
+  };
+  const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : null;
+  const { response } = await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
+  return response === 1;
+}
+
+const quitSave = createQuitSave({
+  persist: persistOnExit,
+  save: saveUnsaved,
+  ask: askAboutUnsaved,
+  quit: () => app.quit(),
+  onError: (err) => reportFatal('quit question', err),
+});
 
 // Build the watch URL for a stream (fallback for pop-out windows when the
 // renderer can't supply the webview's current URL).
@@ -1368,7 +1537,7 @@ function streamWatchUrl(platform, username) {
   const u = username.toLowerCase();
   switch (platform.toLowerCase()) {
     case 'twitch': return `https://www.twitch.tv/${u}`;
-    case 'kick': return `https://kick.com/${u}`;
+    case 'kick': return `https://kick.com/${kickSlugs.slugFor(u)}`;
     case 'youtube': return `https://www.youtube.com/${u.startsWith('@') ? u : '@' + u}/live`;
     case 'rumble': return `https://rumble.com/c/${u}`;
     default: return '';
@@ -1432,62 +1601,14 @@ async function checkTwitchStreamersGQL(streamersToCheck) {
   });
 }
 
-// Check a single Kick streamer
+// Check a single Kick streamer (see kick-scan.js)
 async function checkKickStreamer(username) {
-  try {
-    const url = `https://kick.com/api/v1/channels/${String(username).toLowerCase()}`;
-    const response = await fetchTextWithDeadline(net.fetch, url, {
-      headers: {
-        'User-Agent': normalizedUserAgent,
-        'Accept': 'application/json',
-        'Accept-Language': 'en-US,en;q=0.9'
-      }
-    });
-
-    if (!response.ok) {
-      // 403 or 404
-      if (response.status === 403) {
-        addLog(`Kick check for ${username} blocked by Cloudflare (403).`);
-      } else {
-        addLog(`Kick API for ${username} returned status: ${response.status}`);
-      }
-      return {
-        platform: 'kick', username, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', error: `Status ${response.status}`
-      };
-    }
-
-    const data = parseJsonBody(response.text, 'Kick');
-    if (!data || typeof data !== 'object') throw new Error('Kick returned an unexpected response');
-
-    if (data.livestream) {
-      const ls = data.livestream;
-      return {
-        platform: 'kick',
-        username: username,
-        isLive: true,
-        title: ls.session_title || 'Live Stream',
-        viewerCount: ls.viewer_count || 0,
-        category: ls.categories && ls.categories[0] ? ls.categories[0].name : 'Gaming',
-        // Never the scan time: go-live dedupe is keyed on this.
-        liveSince: ls.created_at || ''
-      };
-    } else {
-      return {
-        platform: 'kick',
-        username: username,
-        isLive: false,
-        title: '',
-        viewerCount: 0,
-        category: '',
-        liveSince: ''
-      };
-    }
-  } catch (err) {
-    addLog(`Kick check failed for ${username}: ${err.message}`);
-    return {
-      platform: 'kick', username, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', error: err.message
-    };
-  }
+  return checkKickChannel(username, {
+    request: (url, init) => fetchTextWithDeadline(net.fetch, url, init),
+    log: addLog,
+    userAgent: normalizedUserAgent,
+    slugs: kickSlugs,
+  });
 }
 
 // Check a single YouTube streamer (Keyless Canonical Redirect Fallback)
@@ -1498,12 +1619,7 @@ async function checkYoutubeStreamer(username) {
     const url = `https://www.youtube.com/${cleanUsername}/live`;
     // Twice the usual deadline: the page is over 1 MB, fetched three at a time
     // while the open cells are streaming video over the same link.
-    const response = await fetchTextWithDeadline(net.fetch, url, {
-      headers: {
-        'User-Agent': normalizedUserAgent,
-        'Accept-Language': 'en-US,en;q=0.9'
-      }
-    }, 2 * SCAN_REQUEST_TIMEOUT_MS);
+    const response = await fetchTextWithDeadline(net.fetch, url, youtubePageRequest(normalizedUserAgent), 2 * SCAN_REQUEST_TIMEOUT_MS);
 
     if (!response.ok) {
       return {
@@ -1514,6 +1630,9 @@ async function checkYoutubeStreamer(username) {
     // Live detection, title, viewers, and a session id (the video id) that
     // stays the same for the whole broadcast: see youtube-live.js.
     const page = parseYoutubeLivePage(response.text);
+    // A page that is not about the channel (Google's consent page) is a failed
+    // check, logged and shown as one, never "offline".
+    if (page.error) throw new Error(page.error);
     if (page.isLive) {
       return {
         platform: 'youtube',
@@ -1632,14 +1751,34 @@ function monitoredUsernames(platform) {
   return config.streamers.filter(s => streamerPlatform(s) === platform).map(streamerName).filter(Boolean);
 }
 
+// The pop-out half of a refresh (see scan-planner.js): a page of its own, on
+// the same broadcast as the cell was, unless it has moved on by itself or the
+// user paused it or is on another page in it. Then it stays as it is.
+async function refreshPopout(platform, username, videoId) {
+  const key = `${platform.toLowerCase()}:${username.toLowerCase()}`;
+  const popout = popoutWindows.get(key);
+  if (!popout || popout.isDestroyed()) return;
+  try {
+    if (await pagePlaysVideo(popout.webContents, videoId)) return;
+    if (await popoutWatches.get(popout)?.isUsers()) {
+      addLog(`[Pop-out] ${username} (${platform.toUpperCase()}) was paused or taken to another page. Leaving that window as it is.`);
+      return;
+    }
+    // Closed, or closed and opened again, while its page was being asked.
+    if (popoutWindows.get(key) !== popout || popout.isDestroyed()) return;
+    await popout.loadURL(streamWatchUrl(platform, username));
+  } catch (err) {
+    addLog(`[Pop-out] Loading the new broadcast of ${username} failed: ${err.message}`);
+  }
+}
+
 // Main Polling Scan Logic. Runs through scanRunner only, one scan at a time.
 async function doScan() {
   addLog('Starting stream status scan...');
 
-  const twitchStreamers = monitoredUsernames('twitch');
-  const kickStreamers = monitoredUsernames('kick');
-  const youtubeStreamers = monitoredUsernames('youtube');
-  const rumbleStreamers = monitoredUsernames('rumble');
+  // The monitored channels, plus any open one that left the list.
+  const [twitchStreamers, kickStreamers, youtubeStreamers, rumbleStreamers] = ['twitch', 'kick', 'youtube', 'rumble']
+    .map(p => scanTargets(monitoredUsernames(p), activeWindows, p));
 
   let results = [];
 
@@ -1651,7 +1790,7 @@ async function doScan() {
         const twitchResults = await checkTwitchStreamersGQL(twitchStreamers);
         results = results.concat(twitchResults);
       } else {
-        let twitchResults = await checkTwitchStreamers(twitchStreamers);
+        let twitchResults = await markMissingLogins(await checkTwitchStreamers(twitchStreamers), checkTwitchStreamersGQL);
         // Only the logins Helix could not answer go to GQL, so one failed
         // chunk does not resend (or blind) the whole list.
         const failedLogins = twitchResults.filter(r => r.error).map(r => r.username);
@@ -1664,7 +1803,7 @@ async function doScan() {
     } else {
       addLog('[Twitch] Platform disabled in settings. Skipping scan.');
       results = results.concat(twitchStreamers.map(u => ({
-        platform: 'twitch', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: ''
+        platform: 'twitch', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true
       })));
     }
   }
@@ -1677,7 +1816,7 @@ async function doScan() {
     } else {
       addLog('[Kick] Platform disabled in settings. Skipping scan.');
       results = results.concat(kickStreamers.map(u => ({
-        platform: 'kick', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: ''
+        platform: 'kick', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true
       })));
     }
   }
@@ -1690,7 +1829,7 @@ async function doScan() {
     } else {
       addLog('[YouTube] Platform disabled in settings. Skipping scan.');
       results = results.concat(youtubeStreamers.map(u => ({
-        platform: 'youtube', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: ''
+        platform: 'youtube', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true
       })));
     }
   }
@@ -1703,26 +1842,34 @@ async function doScan() {
     } else {
       addLog('[Rumble] Platform disabled in settings. Skipping scan.');
       results = results.concat(rumbleStreamers.map(u => ({
-        platform: 'rumble', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: ''
+        platform: 'rumble', username: u, isLive: false, title: '', viewerCount: 0, category: '', liveSince: '', skipped: true
       })));
     }
   }
 
-  addLog(`Scan complete. Found ${results.filter(r => r.isLive).length} live streamers.`);
+  // Read after the scan: a channel removed while it ran must not come back as a
+  // card.
+  const listed = listedResults(results, config.streamers);
+  addLog(`Scan complete. Found ${listed.filter(r => r.isLive).length} live streamers.`);
+  logMissingLogins(listed, loggedMissingLogins, addLog);
 
   // Kept for get-statuses: a dashboard that reloads between scans would
   // otherwise show every card as 'Checking...' until the next one.
-  lastScanResults = results;
+  const shown = dashboardResults(results, config.streamers, activeWindows);
+  lastScanResults = shown;
   // Never throws: a locked or full disk must not stop the scan. Not while
   // the settings file is unreadable: this session scans an empty list, which
   // says nothing about who is live, so the old file is left to go stale.
   if (!configWriteLocked) {
-    liveStatusWriter.publish({ results, streamers: config.streamers, scannedAt: Date.now(), intervalMs: scanIntervalMs(config) });
+    liveStatusWriter.publish({
+      results, streamers: config.streamers, scannedAt: Date.now(), intervalMs: scanIntervalMs(config),
+      isOff: (platform) => config[`${platform}Enabled`] === false,
+    });
   }
 
   // Send status update to UI
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('status-update', results);
+    mainWindow.webContents.send('status-update', shown);
   }
 
   // Auto-close, go-live alerts, auto-open and tab-limit preemption: see
@@ -1738,6 +1885,7 @@ async function doScan() {
     openedSessions,
     notifiedSessions,
     liveness: streamLiveness,
+    cellSessions,
     modeOf: getStreamerMode,
     notify: notifyGoLive,
     spawn: spawnStreamContainer,
@@ -1749,6 +1897,12 @@ async function doScan() {
       // offline page, or break the tab limit the preemption just enforced.
       closePopout(platform, username);
       sendStreamStatusToUI();
+    },
+    refresh: (platform, username, videoId) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('refresh-stream-tab', { platform, username, videoId });
+      }
+      refreshPopout(platform, username, videoId);
     },
     log: addLog,
   });
@@ -1824,12 +1978,7 @@ function reloadDeadDashboardOnShow() {
 app.on('second-instance', (_event, argv) => {
   // Autostart passes --hidden; a login-time relaunch must not pop the window.
   if (argv.includes('--hidden')) return;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-    reloadDeadDashboardOnShow();
-  }
+  showDashboard();
 });
 
 // Without an application menu of our own, every window (including any a page
@@ -1874,6 +2023,9 @@ app.whenReady().then(async () => {
   normalizedUserAgent = normalizeUserAgent(rawUA, SPOOF_CHROME.full);
   addLog(`[System] Electron User-Agent: ${rawUA}`);
   addLog(`[System] Spoofed User-Agent for embedded browser: ${normalizedUserAgent}`);
+  // Before any window exists. Cross-site frames and workers read this one, not
+  // the session's, and otherwise report the raw string logged above.
+  app.userAgentFallback = normalizedUserAgent;
   session.defaultSession.setUserAgent(normalizedUserAgent);
   session.fromPartition('persist:default').setUserAgent(normalizedUserAgent);
 
@@ -1898,7 +2050,7 @@ app.whenReady().then(async () => {
   // Spoof Sec-CH-UA client hints on ALL requests (not just Twitch) so Kick,
   // YouTube/Google and Rumble don't see the real Electron brand or a different
   // Chrome version. These must match navigator.userAgentData from the stealth
-  // preload.
+  // preload. Requests from YouTube cells name the app and are left alone.
   session.fromPartition('persist:default').webRequest.onBeforeSendHeaders(
     { urls: ['*://*/*'] },
     (details, callback) => {
@@ -2011,10 +2163,15 @@ function startRuntime() {
   // Validate saved sessions after UI is ready
   setTimeout(runSafely('validateSavedSessions', validateSavedSessions), 6000);
 
-  // Confirm with YouTube itself that the session still works — cookie presence
-  // alone can't tell. Once after startup settles, then periodically.
+  // Confirm with YouTube and Twitch themselves that the session still works:
+  // cookie presence alone can't tell. (Kick's page removes the cookie of a
+  // dead one, so there it can.) Once after startup settles, then periodically.
   setTimeout(runSafely('checkYouTubeSessionHealth', checkYouTubeSessionHealth), 45000);
   setInterval(runSafely('checkYouTubeSessionHealth', checkYouTubeSessionHealth), 45 * 60 * 1000);
+  setTimeout(runSafely('checkTwitchSessionHealth', checkTwitchSessionHealth), 45000);
+  setInterval(runSafely('checkTwitchSessionHealth', checkTwitchSessionHealth), 45 * 60 * 1000);
+  setTimeout(runSafely('checkKickSessionHealth', checkKickSessionHealth), 45000);
+  setInterval(runSafely('checkKickSessionHealth', checkKickSessionHealth), 45 * 60 * 1000);
   setTimeout(runSafely('refreshPlaceholderAccountNames', refreshPlaceholderAccountNames), 20000);
 
   // Extension folders on a drive that was not mounted yet at sign-in.
@@ -2023,11 +2180,14 @@ function startRuntime() {
   // Save pending watch time every minute. Only a clean quit or a Windows
   // shutdown (session-end) saves on the way out; a crash, a Task Manager kill
   // or power loss costs at most this interval. The write is small and atomic.
+  // It also retries a save that failed, whoever made it.
+  const saveAlarm = createSaveAlarm();
   setInterval(() => {
-    if (watchTimeDirty) {
-      saveConfig();
-      watchTimeDirty = false;
-    }
+    // Nothing is ever written then, and the user was asked about it at startup.
+    if (configWriteLocked) return;
+    // With nothing waiting, the last save landed. A quit that waits for an
+    // answer about this very failure needs no second box.
+    if (saveAlarm(!watchTimeDirty || saveConfig()) && !quitSave.asking) warnSavesFailing();
   }, 60000);
 
   // Periodically flush the cookie store to disk. Google rotates its session
@@ -2042,14 +2202,53 @@ function startRuntime() {
   });
 }
 
-// Final save of open sessions and pending watch time (see persistOnExit).
-app.on('before-quit', () => persistOnExit());
+// Final save of open sessions and pending watch time (see persistOnExit), and
+// the question when it does not land (see quit-save.js).
+app.on('before-quit', (event) => quitSave.beforeQuit(event));
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     app.quit();
   }
 });
+
+// Every way the user asks for the dashboard: the tray icon, its menu and a
+// second launch. Normally there is a window to bring forward. When there is
+// none (see dashboard-window.js) a new one is opened, on this request only.
+function showDashboard() {
+  const request = dashboardRequest(app, {
+    hasWindow: !!mainWindow && !mainWindow.isDestroyed(),
+    started: runtimeStarted,
+    quitting: !!app.isQuitting,
+  });
+  if (request === 'nothing') return;
+  // Whatever quit was asked for has been called off. Left set, the next click
+  // on X would end the app instead of hiding it.
+  app.isQuitting = false;
+  if (request === 'create') {
+    recreateDashboard();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  reloadDeadDashboardOnShow();
+}
+
+function recreateDashboard() {
+  addLog('[System - MainWindow] The dashboard window was gone; opening a new one.');
+  // The cells went with the window: let the scan open what is live again. What
+  // it opens reaches the new page through get-active-containers.
+  openedSessions.clear();
+  createMainWindow();
+  // Even when the app was started hidden: this time the user asked for it.
+  const win = mainWindow;
+  win.once('ready-to-show', () => {
+    win.show();
+    win.focus();
+  });
+  requestScan();
+}
 
 // System Tray
 function createTray() {
@@ -2086,18 +2285,8 @@ function createTray() {
       tray.on('right-click', () => tray.popUpContextMenu(buildTrayMenu()));
     }
 
-    tray.on('click', () => {
-      if (mainWindow) {
-        if (mainWindow.isVisible()) {
-          mainWindow.focus();
-        } else {
-          mainWindow.show();
-          mainWindow.focus();
-        }
-        reloadDeadDashboardOnShow();
-      }
-    });
-    
+    tray.on('click', () => showDashboard());
+
     addLog('[System] System tray icon created. App will minimize to tray on close.');
   } catch (err) {
     addLog(`[System] System tray creation failed: ${err.message}. App will exit on close.`);
@@ -2108,13 +2297,7 @@ function buildTrayMenu() {
   return Menu.buildFromTemplate([
     {
       label: 'Show Dashboard',
-      click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-          reloadDeadDashboardOnShow();
-        }
-      }
+      click: () => showDashboard()
     },
     {
       label: 'Force Scan Now',
@@ -2149,10 +2332,12 @@ function refreshTrayMenu() {
 // Helper to fetch Twitch Username from GQL using OAuth token. Through the
 // shared, time-bounded resolver: validateSavedSessions awaits this before it
 // checks Kick and YouTube, so a stalled request here used to stall those too.
+// Returns the resolver's whole result: the caller has to tell a rejected token
+// from Twitch not answering.
 async function fetchTwitchUsername(token) {
   const result = await resolveTwitchUser(token);
   if (!result.login) addLog(`[Auth] Could not look up the Twitch username: ${describeTwitchUserResult(result)}.`);
-  return result.login || null;
+  return result;
 }
 
 // Session Validation on Startup
@@ -2302,6 +2487,13 @@ async function readKickSessionCookies(ses = session.fromPartition('persist:defau
   return ses.cookies.get({ url: 'https://kick.com', name: 'session_token' });
 }
 
+// The token Twitch's pages sign in with, '' when the jar holds none.
+async function readTwitchToken(ses = session.fromPartition('persist:default')) {
+  const cookies = await ses.cookies.get({ name: 'auth-token' });
+  const cookie = cookies.find(c => isCookieDomainOf(c.domain, 'twitch.tv') && c.value);
+  return cookie ? cookie.value : '';
+}
+
 // The cookies a Google session lives on, from both hosts it spans.
 async function readYouTubeAuthCookies(ses = session.fromPartition('persist:default')) {
   return [
@@ -2309,6 +2501,22 @@ async function readYouTubeAuthCookies(ses = session.fromPartition('persist:defau
     ...await ses.cookies.get({ url: 'https://accounts.google.com' }),
   ];
 }
+
+// What tells one session in the jar from another: the token Twitch and Kick sign
+// in with, the fingerprint of Google's cookies. '' or null for none. Kick sets
+// its other cookies anew on every request; session_token is itself the bearer
+// (kick-user.js). Should Kick ever change that too, a session looks new, and the
+// sign-in window turns re-sync off for one that was there before.
+async function readSessionId(platform) {
+  if (platform === 'youtube') return youtubeAuthFingerprint(await readYouTubeAuthCookies());
+  if (platform === 'twitch') return readTwitchToken();
+  if (platform === 'kick') return kickTokenIn(await readKickSessionCookies());
+  return '';
+}
+
+// The Kick token the last import wrote. The Kick sign-in window must not take a
+// re-sync that lands while it is open for a sign-in made in it.
+let importedKickToken = '';
 
 // Anyone connected before name resolution existed still has "Kick User" stored.
 // Resolve it once on startup so the Platform Logins card shows who they are.
@@ -2339,23 +2547,66 @@ async function refreshPlaceholderAccountNames() {
   }
 }
 
-// Consecutive confirmed signed-out probes. One is a warning; two in a row is
-// what it takes to actually mark the account disconnected.
-let youtubeSignedOutStreak = 0;
+// Signed-out verdicts per platform. One is a warning; it takes two to end the
+// account (see session-health.js). A sign-in or a sign-out by hand clears them
+// (setSignedOut); a background re-sync does not, or an extension that re-syncs
+// a dead session every 30 minutes would keep it "connected" forever.
+const sessionJudges = { twitch: createExpiryJudge(), youtube: createExpiryJudge(), kick: createExpiryJudge() };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Ends an account whose session the platform no longer accepts. The
+// notification is for the app's normal state, sitting in the tray. The cookies
+// stay: a verdict can be wrong, and deleting a live session cannot be undone.
+// A re-sync the platform does accept connects the account again by itself.
+// Returns whether the user was notified.
+function expireAccount(platform, { notify = true } = {}) {
+  delete config.accounts[platform];
+  accountEpochs.bump(platform);
+  saveConfig();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('session-expired', { platform });
+  }
+  if (!notify || config[`${platform}Enabled`] === false) return false;
+  if (config.notificationsEnabled === false || !Notification.isSupported()) return false;
+  try {
+    new Notification({
+      title: `${PLATFORM_LABEL[platform]} session expired`,
+      body: `Stream Lurker is signed out of ${PLATFORM_LABEL[platform]}. Reconnect from Platform Logins.`,
+      silent: true,
+    }).show();
+    return true;
+  } catch (e) { return false; /* non-fatal */ }
+}
+
+// The cookies' fingerprint is kept, so a re-sync that brings the same dead
+// session back while YouTube cannot be asked does not connect it, and announce
+// the expiry all over again (importGoogleSession). Does nothing if YouTube was
+// signed in or out since `snap`.
+async function expireYouTubeAccount(snap) {
+  let expiredFingerprint = null;
+  try { expiredFingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
+  if (!accountEpochs.isCurrent(snap, config.accounts)) return;
+  if (expiredFingerprint) config.youtubeExpiredFingerprint = expiredFingerprint;
+  addLog('[Auth] YouTube session has expired. Reconnect from Platform Logins (1-click extension, or paste cookies).');
+  expireAccount('youtube');
+}
+
 // { stored, name }: a different account name the last live probe reported
 // for the stored name `stored`, which the next one must repeat before the
 // stored name changes (see youtubeRenameDecision). Void once `stored` changes.
 let youtubePendingName = null;
 
-// One check at a time: two overlapping checks would share one probe and count
-// a single signed-out answer twice.
+// One check at a time: two overlapping checks would share one probe.
 function checkYouTubeSessionHealth() {
   return youtubeHealthCheck.run();
 }
 
 async function runYouTubeSessionHealthCheck() {
-  if (!config.accounts || !config.accounts.youtube) return; // nothing to lose
-  if (config.youtubeEnabled === false) return;
+  if (!config.accounts || config.youtubeEnabled === false) return;
+  // A paste or a Connect click is trying other cookies, and may yet put the
+  // saved ones back: what a page says now is not about this account.
+  if (manualImports.onTrial('youtube')) return;
+  if (!config.accounts.youtube) return checkFoundYouTubeSession();
 
   const snap = accountEpochs.snapshot('youtube', config.accounts);
   const { state, name, nameSource } = await youtubeProbe.run();
@@ -2369,8 +2620,7 @@ async function runYouTubeSessionHealthCheck() {
   }
 
   if (state === 'live') {
-    if (youtubeSignedOutStreak > 0) addLog('[Auth] YouTube session is healthy again.');
-    youtubeSignedOutStreak = 0;
+    if (sessionJudges.youtube.signedIn()) addLog('[Auth] YouTube session is healthy again.');
     // The page is the only place the real account name is available, so take it
     // while we're here if all we have is the "YouTube User" placeholder, or if
     // it names another account: a background re-sync from the extension can
@@ -2394,56 +2644,149 @@ async function runYouTubeSessionHealthCheck() {
   if (state === 'unknown') return; // never act on an inconclusive probe
   youtubePendingName = null;
 
-  youtubeSignedOutStreak++;
-  if (youtubeSignedOutStreak < 2) {
+  if (!sessionJudges.youtube.signedOut()) {
     addLog('[Auth] YouTube looks signed out. Re-checking before flagging it — if this persists, reconnect from Platform Logins.');
     return;
   }
-
-  // The cookies stay (the probe is a page heuristic, and deleting a live
-  // session on a false negative cannot be undone). Their fingerprint is kept
-  // instead, so the next launch does not rebuild the account from these same
-  // dead cookies and announce the expiry all over again (validateSavedSessions).
-  let expiredFingerprint = null;
-  try { expiredFingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
-  if (!accountEpochs.isCurrent(snap, config.accounts)) return;
-  addLog('[Auth] YouTube session has expired. Reconnect from Platform Logins (1-click extension, or paste cookies).');
-  delete config.accounts.youtube;
-  accountEpochs.bump('youtube');
-  if (expiredFingerprint) config.youtubeExpiredFingerprint = expiredFingerprint;
-  saveConfig();
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('session-expired', { platform: 'youtube' });
-  }
-  if (config.notificationsEnabled !== false && Notification.isSupported()) {
-    try {
-      new Notification({
-        title: 'YouTube session expired',
-        body: 'Stream Lurker is signed out of YouTube. Reconnect from Platform Logins.',
-        silent: true,
-      }).show();
-    } catch (e) { /* non-fatal */ }
-  }
+  await expireYouTubeAccount(snap);
 }
 
 const youtubeHealthCheck = createSingleFlight(runYouTubeSessionHealthCheck, (err) => reportFatal('checkYouTubeSessionHealth', err));
 
-// The expiry marker records a verdict from a page heuristic. Ask the page once
-// per launch, silently: cookies that are in fact alive reconnect on their own
-// (as they did before the marker existed), dead ones stay quiet instead of
-// being re-added and announced as expired again.
-async function recheckExpiredYouTube() {
-  if (config.youtubeEnabled === false || !config.youtubeExpiredFingerprint) return;
-  if (!config.accounts || config.accounts.youtube) return;
-  const snap = accountEpochs.snapshot('youtube', config.accounts);
+// One Twitch check at a time, in the order they were asked for.
+let twitchChecks = Promise.resolve();
+// A lineup going live opens several cells at once, all stuck the same way.
+const TWITCH_CELL_CHECK_MS = 10 * 60 * 1000;
+let twitchCellCheckAt = -Infinity;
+// The account snapshot of a launch that found a Twitch token without an
+// account and could not ask Twitch about it (validateSavedSessions); the next
+// check that gets an answer connects it, or leaves it.
+let twitchUnchecked = null;
+
+// Asks Twitch whether the stored session still works. Without a reason (the
+// timer) it takes two signed-out answers to end the account. A reason says
+// that something already saw Twitch refuse the session, a stream cell stuck on
+// Twitch's login page: this check is then the second sign and ends it at once,
+// at most one per TWITCH_CELL_CHECK_MS. Resolves 'live', 'suspect', 'expired',
+// 'unknown' or 'skipped' (nothing to check, or checked just now); never rejects.
+function checkTwitchSessionHealth({ reason = '' } = {}) {
+  if (reason) {
+    if (!config.accounts || !config.accounts.twitch) return Promise.resolve('skipped');
+    if (Math.abs(Date.now() - twitchCellCheckAt) < TWITCH_CELL_CHECK_MS) return Promise.resolve('skipped');
+    twitchCellCheckAt = Date.now();
+  }
+  twitchChecks = twitchChecks.then(() => runTwitchSessionHealthCheck(reason)).catch((err) => {
+    reportFatal('checkTwitchSessionHealth', err);
+    return 'unknown';
+  });
+  return twitchChecks;
+}
+
+async function runTwitchSessionHealthCheck(reason) {
+  if (!config.accounts || config.twitchEnabled === false) return 'skipped';
+  const unchecked = twitchUnchecked && accountEpochs.isCurrent(twitchUnchecked, config.accounts);
+  if (!config.accounts.twitch && !unchecked) return 'skipped';
+
+  const snap = accountEpochs.snapshot('twitch', config.accounts);
+  const look = await lookAtTwitchSession({ readToken: () => readTwitchToken(), askTwitch: resolveTwitchUser, pause });
+  // Signed out or in, or re-synced, while Twitch was asked: the answer is
+  // about a session that is no longer the saved one.
+  if (look.state === 'unknown' || !accountEpochs.isCurrent(snap, config.accounts)) return 'unknown';
+  twitchUnchecked = null;
+
+  if (look.state === 'live') {
+    if (sessionJudges.twitch.signedIn()) addLog('[Auth] Twitch session is healthy again.');
+    if (!snap.name || !sameAccountName(snap.name, look.login)) {
+      config.accounts.twitch = look.login;
+      saveConfig();
+      addLog(isPlaceholderName(snap.name)
+        ? `[Auth] Resolved Twitch account name: ${look.login}`
+        : `[Auth] Twitch reports the signed-in account as ${look.login} (was ${snap.name}).`);
+      notifyLoginSuccess('twitch', look.login);
+    }
+    return 'live';
+  }
+  if (!snap.name) return 'skipped';
+  if (!sessionJudges.twitch.signedOut({ key: look.key, certain: !!reason })) {
+    addLog(`[Auth] Twitch looks signed out (${look.why}). Re-checking before flagging it.`);
+    return 'suspect';
+  }
+  addLog(`[Auth] Twitch session has expired (${look.why}). Reconnect from Platform Logins (1-click extension, or paste your auth-token).`);
+  expireAccount('twitch');
+  return 'expired';
+}
+
+// The account snapshot of a launch that found a Kick session_token without an
+// account (validateSavedSessions), as twitchUnchecked is for Twitch. A re-sync
+// whose page did not load leaves a dead one there, so Kick is asked first.
+let kickUnchecked = null;
+
+async function checkFoundKickSession() {
+  const snap = kickUnchecked;
+  if (!snap || !accountEpochs.isCurrent(snap, config.accounts)) return;
+  const found = await kickNameProbe.run();
+  const state = await readKickState(found);
+  if (state === 'unknown' || !accountEpochs.isCurrent(snap, config.accounts)) return;
+  kickUnchecked = null;
+  if (state !== 'live') return;
+  config.accounts.kick = kickNameToStore(undefined, found) || placeholderName('kick');
+  accountEpochs.bump('kick');
+  saveConfig();
+  addLog(`[Auth] Kick accepted the session found in the app; connected as ${config.accounts.kick}.`);
+  notifyLoginSuccess('kick', config.accounts.kick);
+}
+
+// Kick's page deletes the session_token of a session Kick ended, so its
+// absence is the verdict, and no page has to be loaded for it.
+async function checkKickSessionHealth() {
+  if (!config.accounts || config.kickEnabled === false) return;
+  if (manualImports.onTrial('kick')) return; // as for YouTube
+  if (!config.accounts.kick) return checkFoundKickSession();
+  const snap = accountEpochs.snapshot('kick', config.accounts);
+  const held = await readSettled(async () => hasKickSessionToken(await readKickSessionCookies()), pause);
+  if (!accountEpochs.isCurrent(snap, config.accounts)) return;
+  if (held) {
+    sessionJudges.kick.signedIn();
+  } else if (sessionJudges.kick.signedOut()) {
+    addLog('[Auth] Kick session has expired. Reconnect from Platform Logins.');
+    expireAccount('kick');
+  } else {
+    addLog('[Auth] Kick looks signed out (the app no longer holds its sign-in cookie). Re-checking before flagging it.');
+  }
+}
+
+// The account snapshot of a launch that found Google sign-in cookies without an
+// account (validateSavedSessions), as kickUnchecked is for Kick. YouTube is
+// asked before anything is connected: cookies that are in fact alive connect on
+// their own, dead ones stay quiet instead of being re-added and announced as
+// expired again. No comparison with the expiry marker can tell the two apart,
+// because YouTube's page deletes half of a session it refuses, and a re-sync
+// writes it again.
+let youtubeUnchecked = null;
+
+async function checkFoundYouTubeSession() {
+  const snap = youtubeUnchecked;
+  if (!snap || !accountEpochs.isCurrent(snap, config.accounts)) return;
   const { state, name } = await youtubeProbe.run();
-  if (state !== 'live' || !accountEpochs.isCurrent(snap, config.accounts)) return;
+  if (state === 'unknown' || !accountEpochs.isCurrent(snap, config.accounts)) return;
+  youtubeUnchecked = null;
+  if (state !== 'live') {
+    addLog('[Auth] YouTube reports the sign-in found in the app as signed out, so no account was connected. Reconnect from Platform Logins.');
+    // Remembered like an expiry: the crash that left these cookies here may
+    // have taken the marker with it.
+    let fingerprint = null;
+    try { fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
+    if (!fingerprint || !accountEpochs.isCurrent(snap, config.accounts)) return;
+    config.youtubeExpiredFingerprint = fingerprint;
+    saveConfig();
+    return;
+  }
   delete config.youtubeExpiredFingerprint;
   config.accounts.youtube = name || placeholderName('youtube');
   accountEpochs.bump('youtube');
-  youtubeSignedOutStreak = 0;
+  sessionJudges.youtube.reset();
   saveConfig();
-  addLog(`[Auth] YouTube reports the saved session signed in again; reconnected as ${config.accounts.youtube}.`);
+  addLog(`[Auth] YouTube accepted the session found in the app; connected as ${config.accounts.youtube}.`);
   notifyLoginSuccess('youtube', config.accounts.youtube);
 }
 
@@ -2457,22 +2800,27 @@ async function validateSavedSessions() {
     // If the cookie lookup itself throws we can't conclude anything — leave the
     // saved account alone rather than reporting a bogus logout.
     let checkErrored = false;
-    // YouTube already confirmed these exact cookies signed out.
-    let knownExpired = false;
+    // A sign-in no account is stored for, which the platform has not confirmed.
+    let unconfirmed = false;
     // Taken before the first await: a Sign Out or a login while this platform
     // is being checked (Twitch's name lookup can take 15 s) must not be undone
     // by the writes below (F73).
     let snap = accountEpochs.snapshot(platform, config.accounts);
+    // One look ends a stored account here, so a cookie that a re-sync is
+    // replacing at this moment gets time to turn up. read: '' or null for none.
+    const look = (read) => (config.accounts[platform] ? readSettled(read, pause) : read());
 
     try {
       if (platform === 'twitch') {
+        await look(() => readTwitchToken(ses));
         const cookies = await ses.cookies.get({ name: 'auth-token' });
         isValid = cookies.some(c => c.domain && c.domain.includes('twitch.tv'));
         if (isValid) {
           if (!config.accounts[platform] || config.accounts[platform] === 'Twitch User') {
             const tokenCookie = cookies.find(c => c.domain && c.domain.includes('twitch.tv'));
             if (tokenCookie) {
-              const username = await fetchTwitchUsername(tokenCookie.value);
+              const found = await fetchTwitchUsername(tokenCookie.value);
+              const username = found.login;
               // The dashboard's copy of the config is from page load, and
               // save-config no longer overwrites accounts with it: tell it.
               if (!accountEpochs.isCurrent(snap, config.accounts)) {
@@ -2485,11 +2833,14 @@ async function validateSavedSessions() {
                 snap = accountEpochs.snapshot(platform, config.accounts);
                 addLog(`[Auth] Recovered Twitch username: ${username}`);
                 notifyLoginSuccess(platform, username);
-              } else if (config.accounts[platform] !== 'Twitch User') {
-                config.accounts[platform] = 'Twitch User';
-                saveConfig();
-                snap = accountEpochs.snapshot(platform, config.accounts);
-                notifyLoginSuccess(platform, 'Twitch User');
+              } else if (found.status === 401) {
+                // A dead token, which is what an expiry leaves in the jar:
+                // connecting it as 'Twitch User' would undo that expiry.
+                isValid = false;
+              } else if (!config.accounts[platform]) {
+                // Nor connect it unasked when the network is not up yet, as
+                // at Windows sign-in.
+                unconfirmed = true;
               }
             }
           }
@@ -2497,29 +2848,21 @@ async function validateSavedSessions() {
       } else if (platform === 'kick') {
         // session_token only. kick_session is a visitor cookie every Kick
         // stream cell gets (see hasKickSessionToken).
-        isValid = hasKickSessionToken(await readKickSessionCookies(ses));
+        isValid = await look(async () => hasKickSessionToken(await readKickSessionCookies(ses)));
+        // A re-sync Kick did not confirm leaves its cookie here without an
+        // account; connecting it unasked would undo that.
+        unconfirmed = isValid && !config.accounts.kick;
       } else if (platform === 'youtube') {
         // Google no longer guarantees the legacy SID/SSID pair is present — modern
         // sessions can live entirely on the __Secure-*PSID family. Checking only
         // SID/SSID meant such a session looked like a logout and wiped the saved
         // account. Any stable sign-in identifier counts, on google.com too since
         // the session spans both hosts. Not the rotating LOGIN_INFO and
-        // __Secure-*PSIDTS/*PSIDCC alone: they are no session, they have no
-        // fingerprint, so an expiry could leave no marker and every launch
-        // re-added the account only for it to expire, and notify, again.
-        const cookies = await readYouTubeAuthCookies(ses);
-        const fingerprint = youtubeAuthFingerprint(cookies);
-        isValid = fingerprint !== null;
-        if (isValid && !config.accounts.youtube && config.youtubeExpiredFingerprint) {
-          if (fingerprint === config.youtubeExpiredFingerprint) {
-            knownExpired = true;
-          } else {
-            // Different cookies arrived since (a re-sync, a paste, a sign-in
-            // in a stream cell): judge them afresh.
-            delete config.youtubeExpiredFingerprint;
-            saveConfig();
-          }
-        }
+        // __Secure-*PSIDTS/*PSIDCC alone: they are no session.
+        isValid = await look(async () => youtubeAuthFingerprint(await readYouTubeAuthCookies(ses))) !== null;
+        // An expiry leaves its cookies here, and so does a re-sync that YouTube
+        // refused, or a Connect the app was closed in the middle of.
+        unconfirmed = isValid && !config.accounts.youtube;
       } else if (platform === 'rumble') {
         const cookies = await ses.cookies.get({ url: 'https://rumble.com' });
         isValid = cookies.some(c => c.name.includes('session') || c.name === 'u_s');
@@ -2530,30 +2873,33 @@ async function validateSavedSessions() {
     }
 
     if (checkErrored) continue;
-    if (!accountEpochs.isCurrent(snap, config.accounts)) {
+    if (!accountEpochs.isCurrent(snap, config.accounts) || manualImports.onTrial(platform)) {
       addLog(`[Auth] ${platform.toUpperCase()} was signed in or out while its session was being checked; leaving it as it is.`);
       continue;
     }
-    if (knownExpired) {
-      addLog('[Auth] YouTube: the saved cookies are the ones YouTube already reported signed out, so the account stays disconnected. Reconnect from Platform Logins.');
-      setTimeout(runSafely('recheckExpiredYouTube', recheckExpiredYouTube), 40000);
+    if (unconfirmed) {
+      const label = PLATFORM_LABEL[platform];
+      addLog(`[Auth] Found a ${label} sign-in no account is saved for. It connects once ${label} confirms it.`);
+      if (platform === 'twitch') twitchUnchecked = snap;
+      else if (platform === 'kick') kickUnchecked = snap;
+      else youtubeUnchecked = snap;
       continue;
     }
 
     if (!isValid) {
       if (config.accounts && config.accounts[platform]) {
-        if (platform === 'kick' && isPlaceholderName(config.accounts.kick)) {
-          // Older builds took Kick's visitor cookie for a login, so this was
-          // never a real account; say that rather than "expired".
+        // Older builds took Kick's visitor cookie for a login. Such an entry
+        // was never an account, so it is not one that expired.
+        const neverSignedIn = platform === 'kick' && config.kickFrom014 === true && isPlaceholderName(config.accounts.kick);
+        if (neverSignedIn) {
           addLog('[Auth] Kick was listed as connected, but the app holds no Kick sign-in (only the visitor cookie every Kick page sets). Clearing it; connect Kick from Platform Logins to use an account.');
         } else {
           addLog(`[Auth] Session expired for ${platform.toUpperCase()}. Marking as disconnected.`);
         }
-        delete config.accounts[platform];
-        accountEpochs.bump(platform);
-        saveConfig();
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('session-expired', { platform });
+        // Nothing is left to ask a second time, so one look ends it.
+        if (expireAccount(platform, { notify: !neverSignedIn && mayAnnounceAtLaunch(config.launchExpiryToldAt, platform) })) {
+          config.launchExpiryToldAt = { ...config.launchExpiryToldAt, [platform]: Date.now() };
+          saveConfig();
         }
       }
     } else {
@@ -2563,6 +2909,10 @@ async function validateSavedSessions() {
         notifyLoginSuccess(platform, config.accounts[platform]);
       }
       addLog(`[Auth] Session valid for ${platform.toUpperCase()} (${config.accounts[platform]}).`);
+    }
+    if (platform === 'kick' && config.kickFrom014) {
+      delete config.kickFrom014;
+      saveConfig();
     }
   }
 }
@@ -2578,9 +2928,13 @@ function noteDashboardExtensions(list) {
 
 // IPC Handler Registrations
 ipcMain.handle('get-config', () => {
+  dashboardCopy.refresh();
   noteDashboardExtensions(config.extensions);
   return config;
 });
+
+// The in-app sign-in windows on screen: platform -> BrowserWindow.
+const loginWindows = new Map();
 
 ipcMain.handle('open-login-modal', async (event, { platform }) => {
   return new Promise((resolve, reject) => {
@@ -2606,14 +2960,15 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
 
     addLog(`[Auth] Opening login modal for ${platform.toUpperCase()}...`);
 
-    // The Google session already in the jar when the window opened. Its SID
-    // is not a sign-in made here; a dead one (the expiry marker's) used to be
-    // "detected" on the first poll, which saved a placeholder, cleared the
-    // marker and turned off the extension's re-sync. Read before the page
-    // loads; undefined if the read fails (then only the marker is excluded).
-    const youtubeAtOpen = p === 'youtube'
-      ? readYouTubeAuthCookies().then(youtubeAuthFingerprint).catch(() => undefined)
-      : null;
+    // The session already in the jar when the window opened, which is not a
+    // sign-in made here: Re-authenticate on an account that still works finds
+    // it on the first poll. A dead Google one (the expiry marker's) used to be
+    // "detected" too, which saved a placeholder and cleared the marker. Read
+    // before the page loads; undefined if the read fails. While a Connect click
+    // has its cookies on trial the jar holds those, so it is read once that is
+    // over (detectLogin): the session put back would look like a new one.
+    let sessionAtOpen = manualImports.onTrial(p) ? null : readSessionId(p).catch(() => undefined);
+    let signedInHere = true;
 
     // Create the login modal window. Sandboxed: the sandbox changes no web API a
     // CAPTCHA can see, and twitch-preload.js requires nothing from Electron or
@@ -2635,6 +2990,7 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
       }
     });
     setContentsRole(loginWin.webContents, 'login');
+    loginWindows.set(p, loginWin);
 
     loginWin.setMenuBarVisibility(false);
     // Use the spoofed clean Chrome UA for every platform. It stays consistent with
@@ -2666,6 +3022,10 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
     // One poll: truthy (with the name when the proof carries one) once signed in.
     async function detectLogin() {
       if (loginWin.isDestroyed()) return null;
+      // The cookies in the jar are those of a Connect click or a paste, which
+      // may yet be refused and taken out again.
+      if (manualImports.onTrial(p)) return null;
+      if (!sessionAtOpen) sessionAtOpen = readSessionId(p).catch(() => undefined);
       const url = loginWin.webContents.getURL();
       if (!url || url === 'about:blank') return null;
 
@@ -2677,11 +3037,12 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
         // gets an empty answer.
         const cookies = await ses.cookies.get({ url: 'https://kick.com', name: 'session_token' });
         if (!hasKickSessionToken(cookies)) return null;
-        const token = cookies.find(c => c.name === 'session_token' && c.value).value;
+        const token = kickTokenIn(cookies);
         if (token === lastKickProof.token && Date.now() - lastKickProof.at < 6000) return null;
         lastKickProof = { token, at: Date.now() };
         const res = await run(KICK_USER_SCRIPT, 15000);
         const name = kickNameFrom(res, { requireApi: true });
+        if (manualImports.onTrial(p)) return null; // one started while Kick was asked
         if (name) return { name };
         const note = ((res && res.tried) || []).join(' | ') || 'no answer';
         if (note !== lastKickNote) {
@@ -2700,7 +3061,7 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
           const googleCookies = await ses.cookies.get({ url: 'https://youtube.com' });
           if (googleCookies.some(c => c.name === 'SID' || c.name === 'SSID')
             && isNewYouTubeSignIn(youtubeAuthFingerprint(await readYouTubeAuthCookies(ses)), {
-              atOpen: await youtubeAtOpen,
+              atOpen: await sessionAtOpen,
               expired: config.youtubeExpiredFingerprint,
             })) return {};
         } else if (p === 'rumble') {
@@ -2906,17 +3267,33 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
       accountEpochs.bump(p);
       if (p === 'youtube') delete config.youtubeExpiredFingerprint;
       saveConfig();
-      // The extension's re-sync would replace this session with the
-      // browser's, whichever account that is (F53).
-      setSignedOut(p, true, 'app-login');
+      // The extension's re-sync would replace a session made here with the
+      // browser's, whichever account that is (F53). One that was here before is
+      // as a rule the browser's own: turning its re-sync off would let it go
+      // stale. Where re-sync is off already, it stays off.
+      if (signedInHere || isSignedOutIn(config.signedOutPlatforms, p)) {
+        setSignedOut(p, true, 'app-login');
+      } else {
+        if (sessionJudges[p]) sessionJudges[p].reset();
+        addLog(`[Auth] ${label} was already signed in here, so nothing changed for the browser extension's re-sync.`);
+      }
       notifyLoginSuccess(p, username);
+    }
+
+    async function detectSession() {
+      const hit = await detectLogin();
+      if (hit) {
+        const found = await readSessionId(p).catch(() => '');
+        signedInHere = !found || (found !== await sessionAtOpen && !(p === 'kick' && found === importedKickToken));
+      }
+      return hit;
     }
 
     // One poll at a time, one claim, one save, and the IPC call always
     // resolves: on success, on close, on timeout, or when the name lookup
     // fails after a sign-in was detected (see login-flow.js).
     const flow = createLoginFlow({
-      detect: detectLogin,
+      detect: detectSession,
       extractName: async (hit) => {
         addLog(`[Auth] Successful login detected on ${label}! Extracting username...`);
         const value = await extractName(hit);
@@ -2929,7 +3306,10 @@ ipcMain.handle('open-login-modal', async (event, { platform }) => {
       log: (text) => addLog(`[Auth] Login modal for ${label}: ${text}`),
       deadlineMs: LOGIN_TIMEOUT_MS,
     });
-    loginWin.on('closed', () => flow.windowClosed());
+    loginWin.on('closed', () => {
+      if (loginWindows.get(p) === loginWin) loginWindows.delete(p);
+      flow.windowClosed();
+    });
     flow.start();
   });
 });
@@ -2963,10 +3343,19 @@ ipcMain.handle('logout-platform', async (event, { platform }) => {
   }
 });
 
+// Every cookie of a site, those of its subdomains included. Not the `domain`
+// filter of cookies.get: it returns what a request to that very host would
+// carry (Electron 44.13.3), so cookies of www.youtube.com or accounts.google.com
+// alone survived a Sign Out, and a refused Connect left its own there.
+async function readSiteCookies(site, ses = session.fromPartition('persist:default')) {
+  return (await ses.cookies.get({})).filter(c => isCookieDomainOf(c.domain, site));
+}
+
 // Deletes every cookie a platform's sign-in lives on. Used by Sign Out, and
 // again when an extension re-sync that was already writing when the user
 // signed out finishes after the first purge.
-async function purgePlatformCookies(p, { quiet = false } = {}) {
+// stop(): asked before every cookie, true once these are somebody else's.
+async function purgePlatformCookies(p, { quiet = false, stop = () => false } = {}) {
   const ses = session.fromPartition('persist:default');
 
   // Find all cookies for the platform's domain and delete them programmatically
@@ -2978,13 +3367,12 @@ async function purgePlatformCookies(p, { quiet = false } = {}) {
   if (!domainFilter) return;
 
   // Clear cookies from all Google-related domains for thorough logout
-  const domains = p === 'youtube'
-    ? [domainFilter, 'youtube.com', 'accounts.google.com', 'myaccount.google.com']
-    : [domainFilter];
+  const domains = p === 'youtube' ? [domainFilter, 'youtube.com'] : [domainFilter];
   for (const d of domains) {
-    const cookies = await ses.cookies.get({ domain: d });
+    const cookies = await readSiteCookies(d, ses);
     if (!quiet) addLog(`[Auth] Found ${cookies.length} session cookies for ${d}. Deleting...`);
     for (const cookie of cookies) {
+      if (stop()) return;
       const scheme = cookie.secure ? 'https' : 'http';
       const domain = cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain;
       const url = `${scheme}://${domain}${cookie.path}`;
@@ -3092,7 +3480,13 @@ let extensionSyncQueue = Promise.resolve();
 // live config (see config-boundary.js): accounts, watch time, the pairing
 // code and main's markers always stay main's, so a stale copy can no longer
 // revert them, and a compromised page can no longer set them.
+// Resolves { saved: true }, or { saved: false, error } when the settings are in
+// effect but not on disk (error says why; main keeps trying to write them).
 ipcMain.handle('save-config', (event, newConfig) => {
+  if (dashboardCopy.stale) {
+    addLog('[Config] Ignored a settings save from before the settings file was read.');
+    return { saved: false, error: 'the dashboard is reloading with your saved settings' };
+  }
   const oldInterval = config.checkInterval;
   // Taken before the merge: comparing after compared the new list with
   // itself, so a same-length change never reloaded.
@@ -3111,14 +3505,18 @@ ipcMain.handle('save-config', (event, newConfig) => {
   const next = { ...config, ...patch };
   // Before it replaces config or reaches disk (see sanitizeIncomingConfig).
   sanitizeIncomingConfig(next, 'settings');
-  saveConfig(next);
-  addLog('Settings saved.');
+  const turnedOn = platformsTurnedOn(config, next);
+  const saved = saveConfig(next);
+  if (saved) addLog('Settings saved.');
   applyStartupSettings();
 
   // If interval changed, reset the poller
   if (config.checkInterval !== oldInterval) {
     resetPoller();
   }
+
+  // Its cards show the made-up offline results of the last scan until a real one.
+  if (turnedOn.length) requestScan();
 
   // If extensions changed, bring the loaded set in line. A removed extension
   // is unloaded now, but what it injected stays in open pages until they
@@ -3132,7 +3530,7 @@ ipcMain.handle('save-config', (event, newConfig) => {
     }).catch((err) => reportFatal('loadExtensions', err)));
   }
 
-  return true;
+  return saved ? { saved: true } : { saved: false, error: saveProblem() };
 });
 
 ipcMain.handle('add-streamer', (event, { platform, username }) => {
@@ -3155,14 +3553,14 @@ ipcMain.handle('add-streamer', (event, { platform, username }) => {
   }
 
   config.streamers.push({ platform: platform.toLowerCase(), username: cleanUsername, mode: 'auto' });
-  saveConfig();
+  const saved = saveConfig();
   addLog(`Added streamer: ${cleanUsername} on ${platform.toUpperCase()}`);
   
   // Trigger scan for the new streamer. Several adds in a row share one
   // follow-up scan rather than starting one each.
   setTimeout(requestScan, 500);
 
-  return { success: true, streamers: config.streamers };
+  return { success: true, streamers: config.streamers, ...saveErrorField(saved) };
 });
 
 ipcMain.handle('delete-streamer', (event, { platform, username }) => {
@@ -3171,9 +3569,9 @@ ipcMain.handle('delete-streamer', (event, { platform, username }) => {
   config.streamers = config.streamers.filter(
     s => !(streamerPlatform(s) === p && streamerName(s).toLowerCase() === u)
   );
-  saveConfig();
+  const saved = saveConfig();
   addLog(`Removed streamer: ${username} from ${p.toUpperCase()}`);
-  return { success: true, streamers: config.streamers };
+  return { success: true, streamers: config.streamers, ...saveErrorField(saved) };
 });
 
 // Which config.extensions entries were not reachable at the last load, so the
@@ -3532,8 +3930,9 @@ ipcMain.handle('open-stream-container', (event, { platform, username }) => {
 // Pop a single stream out into its own always-on-top window (PiP-style). Reuses
 // the shared persist:default session so the user's login carries over. `url` is
 // the webview's current URL when available, so YouTube live-video state etc. is
-// preserved; otherwise we fall back to the channel page.
-ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
+// preserved; otherwise we fall back to the channel page. `theirs`: that page is
+// one the user had gone to in the cell, not the channel's.
+ipcMain.handle('popout-stream', (event, { platform, username, url, theirs }) => {
   const key = `${platform.toLowerCase()}:${username.toLowerCase()}`;
 
   const existing = popoutWindows.get(key);
@@ -3543,7 +3942,6 @@ ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
     return true;
   }
 
-  const ses = session.fromPartition('persist:default');
   const win = new BrowserWindow({
     width: 640,
     height: 360,
@@ -3562,21 +3960,44 @@ ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
   // Keep the "name · PLATFORM" label: this window has no address bar, so the
   // title is the only thing telling the user what they are looking at.
   win.on('page-title-updated', (e) => e.preventDefault());
-  win.webContents.setUserAgent(ses.getUserAgent());
+  win.webContents.setUserAgent(cellUserAgent(streamWatchUrl(platform, username), normalizedUserAgent, app.getVersion()));
   // `url` comes from the renderer (the cell's current page). Only a platform
   // page may be loaded into an always-on-top window on the logged-in session.
-  win.loadURL(isPlatformUrl(url) ? url : streamWatchUrl(platform, username));
+  const channelUrl = streamWatchUrl(platform, username);
+  const page = isPlatformUrl(url) ? url : channelUrl;
+  win.loadURL(page);
   popoutWindows.set(key, win);
   addLog(`[Pop-out] Opened floating window for ${username} on ${platform.toUpperCase()}.`);
+  keepPopoutPlaying(win, key, { platform, username, openedOn: theirs === true ? channelUrl : page, theirs: theirs === true });
 
   win.on('closed', () => {
     popoutWindows.delete(key);
+    playbackCredit.forget(key, 'popout');
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('stream-popout-closed', { platform, username });
     }
   });
   return true;
 });
+
+// Brings the player in a pop-out back when it dies, and counts it for the
+// stream's watch time (see popout-watch.js).
+function keepPopoutPlaying(win, key, { platform, username, openedOn, theirs }) {
+  loadPopoutRules().then((rules) => {
+    if (win.isDestroyed()) return;
+    popoutWatches.set(win, watchPopout(win, {
+      platform,
+      username,
+      openedOn,
+      theirs,
+      channelUrl: () => streamWatchUrl(platform, username),
+      rules,
+      isOnline: () => net.isOnline(),
+      report: (state) => playbackCredit.report([{ key, state }], Date.now(), (k) => activeWindows.has(k), 'popout'),
+      log: addLog,
+    }));
+  }).catch(err => addLog(`[Pop-out] ${username} is not being watched for a dead player: ${err.message}`));
+}
 
 ipcMain.handle('close-stream-container', (event, { platform, username }) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -3597,6 +4018,7 @@ ipcMain.handle('update-active-tabs', (event, tabsList) => {
       finalizeSession(key, start);
       sessionStarts.delete(key);
       streamLiveness.forget(key);
+      playbackCredit.forget(key);
     }
   }
   // Track start times for any open key we aren't already timing (e.g. restored).
@@ -3616,6 +4038,17 @@ ipcMain.handle('update-active-tabs', (event, tabsList) => {
   return true;
 });
 
+// What each open cell's player is doing, sent by the dashboard every 13 s (see
+// src/playback-watch.js). playback-credit.js drops anything that is not an
+// open cell or not a state it knows.
+ipcMain.handle('report-playback', (event, reports) => {
+  const taken = playbackCredit.report(reports, Date.now(), (key) => activeWindows.has(key));
+  // Twitch sends a cell there when it refuses the session the app holds. The
+  // check limits itself, so every such report may ask for it.
+  if (taken.some(r => r.state === 'login')) checkTwitchSessionHealth({ reason: 'login-page' });
+  return true;
+});
+
 // ── Config backup / transfer ───────────────────────────────────────────────
 // Lets the user move a setup between machines and keep a copy of their watch
 // history somewhere other than the app's own data directory.
@@ -3626,7 +4059,9 @@ ipcMain.handle('export-config', async () => {
     return { success: false, error: 'Your settings file could not be read at startup, so Stream Lurker is running without it and there is nothing to export until it can be read. Choose Retry, or restart Stream Lurker.' };
   }
   try {
-    const stamp = new Date().toISOString().slice(0, 10);
+    // The local date: the UTC one named an evening's and the next morning's
+    // backup alike west of Greenwich.
+    const stamp = todayKey();
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
       title: 'Export Stream Lurker Settings',
       defaultPath: path.join(app.getPath('documents'), `stream-lurker-backup-${stamp}.json`),
@@ -3680,16 +4115,14 @@ ipcMain.handle('import-config', async () => {
       return { success: false, error: 'That does not look like a Stream Lurker backup (missing streamers / watchTime).' };
     }
 
-    // Snapshot what's there now so a regretted import is recoverable, with
-    // the minutes the one-minute flush has not written yet.
-    if (watchTimeDirty) {
-      saveConfig();
-      watchTimeDirty = false;
-    }
-    const configPath = getConfigPath();
-    if (fs.existsSync(configPath)) {
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      try { writeFileDurably(`${configPath}.preimport-${stamp}.json`, fs.readFileSync(configPath)); } catch (e) { /* best effort */ }
+    // Snapshot what's there now so a regretted import is recoverable. Without
+    // one the import stops: the copy goes where the import would be saved, so
+    // that could not have worked either.
+    try {
+      writePreimportCopy(getConfigPath(), config);
+    } catch (e) {
+      addLog(`[Config] Import stopped: a copy of the current setup could not be written (${e.message}).`);
+      return { success: false, error: `Nothing was imported: a copy of your current setup could not be saved first (${e.code || e.message}).` };
     }
 
     const source = path.basename(filePaths[0]);
@@ -3699,7 +4132,7 @@ ipcMain.handle('import-config', async () => {
     // Entries the import refused are set aside with the ones the normalizer drops.
     sanitizeIncomingConfig(config, source, imported.dropped);
     capLongestSessions(config.watchTime);
-    saveConfig();
+    const saved = saveConfig();
 
     for (const r of imported.refused) addLog(`[Config] Kept this computer's ${r.key}: the value in ${source} is ${r.reason}.`);
     if (imported.ignored.length) {
@@ -3709,7 +4142,8 @@ ipcMain.handle('import-config', async () => {
     addLog(`[Config] Imported settings from ${filePaths[0]} (${count} streamer${count === 1 ? '' : 's'}).`);
     applyStartupSettings();
     resetPoller();
-    return { success: true, config, streamers: count, skipped: imported.dropped.length };
+    requestScan(); // the last results are for the list this replaced
+    return { success: true, config, streamers: count, skipped: imported.dropped.length, ...saveErrorField(saved) };
   } catch (err) {
     addLog(`[Config] Import failed: ${err.message}`);
     return { success: false, error: err.message };
@@ -3722,6 +4156,12 @@ ipcMain.handle('get-recent-logs', () => {
 
 ipcMain.handle('get-active-containers', () => {
   return Array.from(activeWindows.keys());
+});
+
+// Which of them have a pop-out window. The windows outlive a dashboard that
+// crashed, and the page that replaces it knows nothing of them.
+ipcMain.handle('get-popped-out-streams', () => {
+  return Array.from(popoutWindows.keys());
 });
 
 // The last scan's statuses, pulled by the dashboard at init. A push on load
@@ -3755,8 +4195,8 @@ autoUpdater.on('update-not-available', (info) => {
   sendUpdateEvent('update-status', { state: 'not-available', version: info && info.version });
 });
 autoUpdater.on('error', (err) => {
-  addLog(`[Updater] Error: ${err && err.message ? err.message : err}`);
-  sendUpdateEvent('update-status', { state: 'error', message: err && err.message ? err.message : String(err) });
+  addLog(`[Updater] Error: ${updateErrorLogLine(err)}`);
+  sendUpdateEvent('update-status', { state: 'error', message: describeUpdateError(err) });
 });
 autoUpdater.on('download-progress', (progress) => {
   sendUpdateEvent('update-status', {
@@ -3783,7 +4223,7 @@ ipcMain.handle('check-for-updates', async () => {
     const result = await autoUpdater.checkForUpdates();
     return { ok: true, currentVersion: app.getVersion(), updateInfo: result && result.updateInfo };
   } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) };
+    return { ok: false, error: describeUpdateError(err) };
   }
 });
 
@@ -3792,13 +4232,28 @@ ipcMain.handle('download-update', async () => {
     await autoUpdater.downloadUpdate();
     return { ok: true };
   } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) };
+    return { ok: false, error: describeUpdateError(err) };
   }
 });
 
-ipcMain.handle('install-update', () => {
-  // Quit and install. isSilent=false shows the installer UI; isForceRunAfter=true relaunches the app.
-  autoUpdater.quitAndInstall(false, true);
+// electron-updater says this once the installer is running, right before it
+// calls app.quit().
+nativeUpdater.on('before-quit-for-update', () => quitSave.neverAsk());
+
+let installWaiting = false;
+ipcMain.handle('install-update', async () => {
+  // A second click, while the first waits for an answer or the app is closing:
+  // electron-updater would forget that the installer runs already, and start
+  // another one on exit. Its flag is false again when the installer did not start.
+  if (installWaiting || autoUpdater.quitAndInstallCalled) return { ok: true };
+  installWaiting = true;
+  try {
+    await quitSave.beforeInstall();
+    // Quit and install. isSilent=false shows the installer UI; isForceRunAfter=true relaunches the app.
+    autoUpdater.quitAndInstall(false, true);
+  } finally {
+    installWaiting = false;
+  }
   return { ok: true };
 });
 
@@ -3818,8 +4273,6 @@ function startWatchTimeTracking() {
     if (!config.watchTime) {
       config.watchTime = { streamers: {}, platforms: { twitch: 0, kick: 0, youtube: 0, rumble: 0 }, sessions: 0 };
     }
-    if (!config.watchTime.streamers) config.watchTime.streamers = {};
-    if (!config.watchTime.platforms) config.watchTime.platforms = { twitch: 0, kick: 0, youtube: 0, rumble: 0 };
     if (config.watchTime.sessions == null) config.watchTime.sessions = 0;
     if (!config.watchTime.streamerSessions) config.watchTime.streamerSessions = {};
     if (!config.watchTime.daily) config.watchTime.daily = {};
@@ -3843,9 +4296,17 @@ function startWatchTimeTracking() {
       }
       if (!verdict.credit) continue;
 
-      const streamerKey = `${platform}:${username}`;
-      config.watchTime.streamers[streamerKey] = (config.watchTime.streamers[streamerKey] || 0) + 1;
-      config.watchTime.platforms[platform] = (config.watchTime.platforms[platform] || 0) + 1;
+      // Live is not the same as playing: an error screen, a login page or an
+      // age prompt earns nothing. Only on evidence, see playback-credit.js.
+      const player = playbackCredit.credit(key, now);
+      if (player.transition === 'paused') {
+        addLog(`[Watch time] Paused for ${key}: the player is not playing (${player.state}).`);
+      } else if (player.transition === 'resumed') {
+        addLog(`[Watch time] Resumed for ${key}.`);
+      }
+      if (!player.credit) continue;
+
+      creditMinute(config.watchTime, `${platform}:${username}`, now);
       // The session's length is these same minutes, so it matches the totals
       // by construction and cannot count sleep (see session-stats.js).
       if (sessionMinutes.has(key)) sessionMinutes.set(key, sessionMinutes.get(key) + 1);
@@ -3897,7 +4358,7 @@ ipcMain.handle('open-external', async (event, url) => {
 // browser and pastes their cookies. A token-ONLY import gets logged out on load
 // because the session is bound to the browser's device cookies (unique_id, etc.),
 // so we accept the FULL `document.cookie` string and replicate the whole session.
-ipcMain.handle('set-twitch-token', async (event, rawInput) => {
+ipcMain.handle('set-twitch-token', (event, rawInput) => importingByHand('twitch', async (hold) => {
   try {
     const raw = String(rawInput || '').trim();
 
@@ -3931,16 +4392,19 @@ ipcMain.handle('set-twitch-token', async (event, rawInput) => {
     // 1) Verify the token resolves a user BEFORE touching cookies (non-destructive).
     // A network failure is not a rejection: nothing is changed and the user is
     // told to retry, not to sign in again.
+    const ticket = importTicket('twitch', { hold });
     const check = await resolveTwitchUser(token);
     addLog(`[Auth] Token validation ${describeTwitchUserResult(check)}.`);
     const username = check.login;
     if (!username) {
       return { success: false, error: twitchUserFailureMessage(check, 'token') };
     }
+    if (!ticket.valid()) return ticket.refuse();
     // Kept from the extension's re-sync, which would put the browser's
     // Twitch session back over this one (F53). Before the writes below, so a
     // re-sync already running stops instead of finishing on top of them.
     setSignedOut('twitch', true, 'app-login');
+    ticket.claim();
 
     // Ensure a `login` cookie is present so the web client knows the username.
     if (!pairs.some(p => p.name.toLowerCase() === 'login')) {
@@ -3974,6 +4438,7 @@ ipcMain.handle('set-twitch-token', async (event, rawInput) => {
       }
     }
     const verify = await ses.cookies.get({ name: 'auth-token' });
+    if (!ticket.valid()) return ticket.undo();
     addLog(`[Auth] Imported Twitch session for ${username}: set ${setCount}/${pairs.length} cookies (auth-token present: ${verify.length > 0}).`);
 
     config.accounts = config.accounts || {};
@@ -3988,7 +4453,7 @@ ipcMain.handle('set-twitch-token', async (event, rawInput) => {
     addLog(`[Auth] Twitch token import failed: ${err.message}`);
     return { success: false, error: err.message };
   }
-});
+}));
 
 // Browser-assisted YouTube/Google login. Google blocks embedded sign-in
 // ("this browser may not be secure"), so the user exports their google.com +
@@ -4003,18 +4468,44 @@ ipcMain.handle('set-twitch-token', async (event, rawInput) => {
 // arriving meanwhile would write the browser's Google session over the pasted
 // one, and the card would then name the paste's account over the browser's
 // cookies. So while a paste runs, automatic YouTube imports are refused
-// (autoImportTicket), and one already running loses its ticket before the
-// paste copies or writes the jar (importGoogleSession). writeCookieList asks
+// (importTicket), and one already running loses its ticket before the
+// paste copies or writes the jar (ticket.claim). writeCookieList asks
 // that ticket before every cookie it removes or sets, so the re-sync stops at
 // its next cookie instead of interleaving the rest of its writes with the
 // paste's. Nothing is persisted: a paste that fails leaves re-sync as it was.
-let youtubePastesRunning = 0;
+//
+// Connect YouTube and Connect Kick in the extension wait for a page's verdict
+// and put the previous session back on a "no", exactly like a paste, so they
+// hold re-syncs off the same way (holdingOnClick). For the same reason only one
+// of them runs at a time per platform (createManualImports). Twitch too: two of
+// them would write their cookies into each other's.
+const manualImports = createManualImports({
+  onAbandoned: (platform) => {
+    syncTickets.bump(platform);
+    addLog(`[Auth] Checking a ${PLATFORM_LABEL[platform]} sign-in never finished; another one can be tried now.`);
+  },
+});
 
-ipcMain.handle('set-google-cookies', async (event, blob) => {
-  youtubePastesRunning++;
+async function importingByHand(platform, run) {
+  const hold = manualImports.begin(platform);
+  if (!hold) return { success: false, error: `Stream Lurker is still checking the ${PLATFORM_LABEL[platform]} sign-in you sent a moment ago. Wait a minute, then try again.` };
+  try {
+    return await run(hold);
+  } finally {
+    hold.end();
+  }
+}
+
+function holdingOnClick(platform, importer) {
+  return (cookies, opts) => (opts.auto
+    ? importer(cookies, opts)
+    : importingByHand(platform, (hold) => importer(cookies, { ...opts, hold })));
+}
+
+ipcMain.handle('set-google-cookies', (event, blob) => importingByHand('youtube', async (hold) => {
   try {
     const parsed = assignPastedYouTubeDomains(parseCookieBlob(blob));
-    const result = await importGoogleSession(parsed, { paste: true });
+    const result = await importGoogleSession(parsed, { paste: true, hold });
     // Connected by hand in the app: the extension's re-sync would replace
     // these cookies with the browser's (F53).
     if (result && result.success) setSignedOut('youtube', true, 'app-login');
@@ -4022,10 +4513,8 @@ ipcMain.handle('set-google-cookies', async (event, blob) => {
   } catch (err) {
     addLog(`[Auth] Google cookie import failed: ${err.message}`);
     return { success: false, error: err.message };
-  } finally {
-    youtubePastesRunning--;
   }
-});
+}));
 
 // ───────────────────────────────────────────────────────────────────────────
 // 1-click login: companion browser extension posts the user's platform cookies
@@ -4039,14 +4528,14 @@ ipcMain.handle('set-google-cookies', async (event, blob) => {
 // which existing same-named cookies go first (Chromium blocks a JS-readable
 // cookie from overwriting an httpOnly one). All clearing happens before the
 // first write, so one import never deletes a cookie it just wrote.
-// stillValid: an automatic import's ticket.valid. It is asked before every
-// cookie is removed or set (applyCookiePlan), so a re-sync ended mid-write
-// stops there instead of finishing on top of a paste or a login made in the
-// app; the importer's check right after then undoes it. Returns how many
-// cookies were set.
-async function writeCookieList(cookieList, defaultDomain, { stillValid } = {}) {
+// stillValid: the import's ticket.valid. It is asked before every
+// cookie is removed or set (applyCookiePlan), so an import ended mid-write
+// stops there instead of finishing on top of a Sign Out, a paste or a login made
+// in the app; the importer's check right after then undoes it. keepSession: see
+// cookieSetDetails. Returns how many cookies were set.
+async function writeCookieList(cookieList, defaultDomain, { stillValid, keepSession } = {}) {
   const ses = session.fromPartition('persist:default');
-  const plan = planCookieWrites(cookieList, { defaultDomain });
+  const plan = planCookieWrites(cookieList, { defaultDomain, keepSession });
   const { set } = await applyCookiePlan(plan, ses.cookies, {
     stillValid,
     onSetError: (details, e) => addLog(`[Ext] Could not set cookie ${details.name}: ${e.message}`),
@@ -4057,55 +4546,70 @@ async function writeCookieList(cookieList, defaultDomain, { stillValid } = {}) {
 // Every cookie on the hosts a YouTube import writes to (see youtubeJarCookies).
 async function readYouTubeJar(ses = session.fromPartition('persist:default')) {
   return youtubeJarCookies([
-    ...await ses.cookies.get({ domain: 'youtube.com' }),
-    ...await ses.cookies.get({ domain: 'google.com' }),
+    ...await readSiteCookies('youtube.com', ses),
+    ...await readSiteCookies('google.com', ses),
   ]);
 }
 
-// Undoes a paste YouTube reported signed out: the YouTube/Google cookies go
-// back to `jarBefore` (readYouTubeJar before the paste), cookies the probe
-// page set since included, and the expiry marker to what it was. When that
-// cannot be done completely, YouTube is disconnected instead, so the card
-// never shows it connected over a jar that is signed out. Returns
-// { message, userMessage } saying which happened.
-async function restorePastedOver(jarBefore, markerBefore) {
+// Every Kick cookie the jar holds.
+async function readKickJar(ses = session.fromPartition('persist:default')) {
+  return readSiteCookies('kick.com', ses);
+}
+
+// Undoes a paste, or a Connect click in the extension, that the platform
+// answered with "signed out": its cookies go back to `jarBefore` (what the jar
+// held before the import), cookies the probe page set since included, and
+// YouTube's expiry marker to what it was. When that cannot be done completely,
+// the platform is disconnected instead, so the card never shows it connected
+// over a jar that is signed out. Returns the sentence that says which happened.
+// stillValid: the import's ticket.valid. A Sign Out while this runs ends it, or
+// the session the user just signed out of would be written back; the caller
+// then undoes the import (ticket.undo).
+async function restoreJar(platform, jarBefore, stillValid, markerBefore) {
+  const label = PLATFORM_LABEL[platform];
+  const readJar = platform === 'youtube' ? readYouTubeJar : readKickJar;
+  const hasAccount = () => !!(config.accounts && config.accounts[platform]);
   if (jarBefore) {
     try {
       const ses = session.fromPartition('persist:default');
-      for (const c of await readYouTubeJar(ses)) {
+      for (const c of await readJar(ses)) {
+        if (!stillValid()) return '';
         await ses.cookies.remove(removalUrl(c), c.name);
       }
-      const back = jarBefore.length ? await writeCookieList(jarBefore, '.youtube.com') : 0;
+      const back = jarBefore.length ? await writeCookieList(jarBefore, `.${platform}.com`, { stillValid, keepSession: true }) : 0;
+      if (!stillValid()) return '';
       if (back === jarBefore.length) {
-        if (markerBefore) config.youtubeExpiredFingerprint = markerBefore;
-        else delete config.youtubeExpiredFingerprint;
+        if (platform === 'youtube') {
+          if (markerBefore) config.youtubeExpiredFingerprint = markerBefore;
+          else delete config.youtubeExpiredFingerprint;
+        }
+        // A health check that started meanwhile looked at the refused cookies.
+        accountEpochs.bump(platform);
         saveConfig();
-        return jarBefore.length
-          ? { message: `put back the ${back} cookies that were there before`, userMessage: 'Nothing from the paste was kept: your previous YouTube session was put back as it was.' }
-          : { message: 'removed them again', userMessage: 'Nothing from the paste was kept.' };
+        return hasAccount() ? `Nothing was changed: your previous ${label} session was put back as it was.` : 'Nothing was changed.';
       }
-      addLog(`[Auth] Put back only ${back} of the ${jarBefore.length} YouTube cookies the paste had replaced.`);
+      addLog(`[Auth] Put back only ${back} of the ${jarBefore.length} ${label} cookies the import had replaced.`);
     } catch (e) {
-      addLog(`[Auth] Could not put back the YouTube cookies the paste replaced: ${e.message}`);
+      addLog(`[Auth] Could not put back the ${label} cookies the import replaced: ${e.message}`);
     }
   }
-  // The jar may still hold the pasted, dead session: mark it like an expiry
-  // (validateSavedSessions) and show YouTube disconnected.
-  try {
-    const fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies());
-    if (fingerprint) config.youtubeExpiredFingerprint = fingerprint;
-  } catch (e) { /* no marker */ }
-  const hadAccount = !!(config.accounts && config.accounts.youtube);
-  if (hadAccount) delete config.accounts.youtube;
-  accountEpochs.bump('youtube');
-  saveConfig();
-  if (hadAccount && mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('session-expired', { platform: 'youtube' });
+  // The jar may still hold the refused, dead session: mark it like an expiry
+  // (expireYouTubeAccount) and show the platform disconnected.
+  if (platform === 'youtube') {
+    try {
+      const fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies());
+      if (fingerprint && stillValid()) config.youtubeExpiredFingerprint = fingerprint;
+    } catch (e) { /* no marker */ }
   }
-  return {
-    message: 'the previous session could not be put back, so YouTube is now disconnected',
-    userMessage: 'Your previous YouTube session could not be put back, so YouTube now shows as disconnected.',
-  };
+  if (!stillValid()) return '';
+  if (hasAccount()) {
+    // No notification: the user is looking at the answer this returns.
+    expireAccount(platform, { notify: false });
+  } else {
+    accountEpochs.bump(platform);
+    saveConfig();
+  }
+  return `Your previous ${label} session could not be put back, so ${label} now shows as disconnected.`;
 }
 
 function notifyLoginSuccess(platform, username) {
@@ -4133,7 +4637,7 @@ const AUTO_IMPORT_PROBE_BUDGET_MS = 15000;
 // Import functions used by the extension receiver. Each takes an array of cookie
 // objects (as returned by chrome.cookies.getAll) for that platform.
 async function importTwitchSession(cookieList, opts = {}) {
-  const ticket = autoImportTicket('twitch', opts);
+  const ticket = importTicket('twitch', opts);
   const list = (cookieList || [])
     // A real hostname within twitch.tv; a suffix match alone let
     // 'evil.com?.twitch.tv' through (see isCookieDomainOf).
@@ -4151,12 +4655,16 @@ async function importTwitchSession(cookieList, opts = {}) {
     return { success: false, error: twitchUserFailureMessage(check, 'session') };
   }
   if (!ticket.valid()) return ticket.refuse();
+  // Not before Twitch accepted the token: a re-sync ended halfway through its
+  // writes needs these to follow.
+  ticket.claim();
   accountEpochs.bump('twitch');
   if (!list.some(c => c.name.toLowerCase() === 'login')) {
     list.push({ name: 'login', value: username, domain: '.twitch.tv', path: '/', secure: true, httpOnly: false, sameSite: 'no_restriction' });
   }
   const setCount = await writeCookieList(list, '.twitch.tv', { stillValid: ticket.valid });
   if (!ticket.valid()) return ticket.undo();
+  sessionJudges.twitch.signedIn(); // Twitch just named this token's account
   config.accounts = config.accounts || {};
   const previous = config.accounts.twitch;
   config.accounts.twitch = username;
@@ -4171,10 +4679,37 @@ async function importTwitchSession(cookieList, opts = {}) {
   return { success: true, username, cookiesSet: setCount };
 }
 
+const YOUTUBE_SIGNED_OUT_ERROR = 'YouTube shows this session as signed out in Stream Lurker, so YouTube stays disconnected. Sign in again on youtube.com, then click Connect YouTube.';
+const YOUTUBE_UNCONFIRMED_ERROR = 'YouTube did not confirm this session just now, so YouTube stays disconnected. The next automatic sync tries again.';
+
+// Applies YouTube's verdict on the cookies a background re-sync wrote, the way
+// the periodic check judges the account (resyncOutcome). expired: YouTube had
+// already ended this account. stale(): the import lost its right to finish.
+// Returns the error to answer with when that leaves YouTube disconnected,
+// '' otherwise; the caller asks stale() again after it.
+async function applyYouTubeVerdict(state, setCount, { expired, stale }) {
+  const outcome = resyncOutcome({ state, stored: !!config.accounts.youtube, expired, judge: sessionJudges.youtube });
+  if (outcome === 'keep') return '';
+  if (outcome === 'expire') {
+    await expireYouTubeAccount(accountEpochs.snapshot('youtube', config.accounts));
+    return config.accounts.youtube ? '' : YOUTUBE_SIGNED_OUT_ERROR; // '': signed in again meanwhile
+  }
+  // Remembered like a health-check expiry, so a later re-sync that YouTube does
+  // not answer does not connect them either (importGoogleSession).
+  let fingerprint = null;
+  try { fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
+  if (stale()) return '';
+  if (fingerprint) config.youtubeExpiredFingerprint = fingerprint;
+  saveConfig();
+  addLog(`[Ext] Wrote ${setCount} Google/YouTube cookies, but YouTube ${state === 'signed-out' ? 'shows them signed out' : 'did not confirm them'}; not connecting the account.`);
+  return state === 'signed-out' ? YOUTUBE_SIGNED_OUT_ERROR : YOUTUBE_UNCONFIRMED_ERROR;
+}
+
 // opts.auto: the extension's background re-sync. opts.paste: the Import &
-// Verify modal, which must not report success for cookies YouTube rejects.
+// Verify modal. Neither that nor a click in the extension (no opts) may report
+// success for cookies YouTube rejects.
 async function importGoogleSession(cookieList, opts = {}) {
-  const ticket = autoImportTicket('youtube', opts);
+  const ticket = importTicket('youtube', opts);
   // C1: youtube.com (any subdomain), and exactly google.com / accounts.google.com.
   const relevant = (cookieList || []).filter(c => c && c.name && isYouTubeCookieDomain(c.domain));
   if (!relevant.length) {
@@ -4190,17 +4725,16 @@ async function importGoogleSession(cookieList, opts = {}) {
       : 'Missing the Google sign-in session cookies (e.g. __Secure-1PSID/SID).' };
   }
   if (!ticket.valid()) return ticket.refuse();
-  // Ends an automatic re-sync already running, before this paste copies the
-  // jar or writes to it: it stops at its next cookie remove or set
+  // Ends an automatic re-sync already running, before this paste or click
+  // copies the jar or writes to it: it stops at its next cookie remove or set
   // (writeCookieList) and returns through ticket.undo() without touching the
-  // account (see set-google-cookies). A paste's own ticket is never
-  // automatic, so it stays valid.
-  if (opts.paste) syncTickets.bump('youtube');
-  // A paste YouTube then rejects must not leave the user worse off: the jar
-  // it is about to change is kept here and put back (restorePastedOver).
-  // null when it could not be read.
+  // account (see set-google-cookies). Nothing for a re-sync itself.
+  ticket.claim();
+  // Cookies YouTube then rejects must not leave the user worse off: the jar
+  // about to change is kept here and put back (restoreJar). null when it
+  // could not be read.
   let jarBefore = null;
-  if (opts.paste) {
+  if (!opts.auto) {
     try { jarBefore = await readYouTubeJar(); } catch (e) { addLog(`[Auth] Could not keep a copy of the current YouTube cookies: ${e.message}`); }
   }
   const markerBefore = config.youtubeExpiredFingerprint;
@@ -4209,61 +4743,73 @@ async function importGoogleSession(cookieList, opts = {}) {
   if (!ticket.valid()) return ticket.undo();
   if (!setCount) {
     // The same-named cookies were cleared before the writes failed.
-    const restored = opts.paste ? await restorePastedOver(jarBefore, markerBefore) : null;
-    return { success: false, error: `None of those cookies could be saved (see the activity log).${restored ? ` ${restored.userMessage}` : ''} Export them again and paste the whole export.` };
+    const restored = opts.auto ? '' : ` ${await restoreJar('youtube', jarBefore, ticket.valid, markerBefore)}`;
+    if (!ticket.valid()) return ticket.undo();
+    return { success: false, error: `None of those cookies could be saved (see the activity log).${restored}${opts.paste ? ' Export them again and paste the whole export.' : ''}` };
   }
 
   // No net.fetch check here on purpose: fetching youtube.com with the cookie jar
   // reports signed-out for sessions that work perfectly in a browser, so it
   // can't verify anything. The probe below asks a real page instead.
   config.accounts = config.accounts || {};
-  youtubeSignedOutStreak = 0; // fresh cookies — give it a clean slate
-  delete config.youtubeExpiredFingerprint; // new cookies; the old verdict no longer applies
 
   // The account name only exists inside a loaded YouTube page. Skip the page
-  // load on routine re-syncs where we already have a real name. fresh(): a
-  // probe that loaded before these cookies were written would describe the
-  // old session. A re-sync waits for it only AUTO_IMPORT_PROBE_BUDGET_MS and
-  // then answers; a later verdict is applied by applyLateYouTubeProbe.
+  // load on routine re-syncs where we already have a real name, unless the
+  // last look at YouTube said signed out: then these are the cookies to ask
+  // about. Clearing that verdict because new cookies came in hid every dead
+  // session the browser kept re-syncing; counting on without asking would end
+  // an account the new cookies just revived. fresh(): a probe that loaded
+  // before these cookies were written would describe the old session. A re-sync
+  // waits for it only AUTO_IMPORT_PROBE_BUDGET_MS and then answers; a later
+  // verdict is applied by applyLateYouTubeProbe.
   let probe = null;
   let lateProbe = null;
-  if (opts.paste || !opts.auto || isPlaceholderName(config.accounts.youtube)) {
+  const suspect = sessionJudges.youtube.suspect && !!config.accounts.youtube;
+  if (!opts.auto || suspect || isPlaceholderName(config.accounts.youtube)) {
     const pending = youtubeProbe.fresh();
     const answer = opts.auto ? await settleWithin(pending, AUTO_IMPORT_PROBE_BUDGET_MS) : { settled: true, value: await pending };
     if (!ticket.valid()) return ticket.undo();
     if (answer.settled) probe = answer.value;
     else lateProbe = pending;
   }
-  // A real page says these cookies are signed out. A paste must not report
-  // success, and a background re-sync must not bring back an account the
-  // health check already expired (it would expire, and notify, all over again).
-  if (probe && probe.state === 'signed-out' && opts.paste) {
-    // The dead cookies came from the paste, so the user's previous session
-    // (possibly a working one) goes back in their place. If that fails, the
-    // account is disconnected instead, so the card never shows YouTube
-    // connected over a jar that is signed out. Either way the error says which.
-    const restored = await restorePastedOver(jarBefore, markerBefore);
-    addLog(`[Auth] Wrote ${setCount} pasted Google/YouTube cookies, but YouTube shows them signed out; ${restored.message}.`);
-    return { success: false, error: `YouTube still shows you as signed out with those cookies. ${restored.userMessage} Sign in on youtube.com in your browser, export the cookies again, and paste the whole export.` };
+  // For many users this import is the only way to sign in, so one odd page
+  // load does not refuse it: YouTube is asked a second time, about the cookies
+  // written again, because a page that refuses a session deletes them.
+  if (!opts.auto && probe && probe.state === 'signed-out') {
+    await writeCookieList(relevant, '.youtube.com', { stillValid: ticket.valid });
+    if (!ticket.valid()) return ticket.undo();
+    probe = await youtubeProbe.fresh();
+    if (!ticket.valid()) return ticket.undo();
   }
-  if (probe && probe.state === 'signed-out' && opts.auto && !config.accounts.youtube) {
-    // Remembered like a health-check expiry, so the next launch does not
-    // rebuild the account from them either (validateSavedSessions).
-    try {
-      const fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies());
-      if (fingerprint) config.youtubeExpiredFingerprint = fingerprint;
-    } catch (e) { /* no marker */ }
-    saveConfig();
-    addLog(`[Ext] Wrote ${setCount} Google/YouTube cookies, but YouTube shows them signed out; not connecting the account.`);
-    return { success: false, error: 'YouTube shows this session as signed out in Stream Lurker, so YouTube stays disconnected. Sign in again on youtube.com, then click Connect YouTube.' };
+  if (!opts.auto && probe && probe.state === 'signed-out') {
+    // The dead cookies came from this import, so the user's previous session
+    // (possibly a working one) goes back in their place, and the error says so.
+    const restored = await restoreJar('youtube', jarBefore, ticket.valid, markerBefore);
+    if (!ticket.valid()) return ticket.undo();
+    addLog(`[${opts.paste ? 'Auth' : 'Ext'}] Wrote ${setCount} ${opts.paste ? 'pasted ' : ''}Google/YouTube cookies, but YouTube shows them signed out. ${restored}`);
+    return { success: false, error: opts.paste
+      ? `YouTube still shows you as signed out with those cookies. ${restored} Sign in on youtube.com in your browser, export the cookies again, and paste the whole export.`
+      : `YouTube shows this session as signed out inside Stream Lurker. ${restored} Open youtube.com in this browser, make sure you are signed in, then click Connect YouTube again.` };
+  }
+  const wasExpired = !!markerBefore;
+  if (opts.auto && probe) {
+    const error = await applyYouTubeVerdict(probe.state, setCount, { expired: wasExpired, stale: () => !ticket.valid() });
+    if (!ticket.valid()) return ticket.undo();
+    if (error) return { success: false, error };
   }
   const previous = config.accounts.youtube;
-  if (probe) config.accounts.youtube = probe.name || config.accounts.youtube || placeholderName('youtube');
+  // A re-sync only names a placeholder: a real name changes on a repeated,
+  // trustworthy answer (youtubeRenameDecision in the periodic check).
+  if (probe && (!opts.auto || isPlaceholderName(previous))) config.accounts.youtube = probe.name || previous || placeholderName('youtube');
   // No account and no verdict in time: connecting now could bring back an
   // account YouTube reports signed out (the case above). It is connected, or
   // left disconnected, once the verdict arrives (applyLateYouTubeProbe).
   const awaitingVerdict = !!lateProbe && !config.accounts.youtube;
   if (!config.accounts.youtube && !awaitingVerdict) config.accounts.youtube = placeholderName('youtube');
+  // Only now does YouTube's old verdict no longer apply. Dropped any earlier, a
+  // re-sync cut short by a Connect click or a quit took it along, and the next
+  // one YouTube did not answer connected the dead session again.
+  if (!awaitingVerdict) delete config.youtubeExpiredFingerprint;
 
   saveConfig();
   // A routine re-sync loads no page and so cannot tell who the cookies belong
@@ -4273,9 +4819,9 @@ async function importGoogleSession(cookieList, opts = {}) {
   if (awaitingVerdict) {
     addLog(`[Ext] Re-synced ${setCount}/${relevant.length} Google/YouTube cookies; YouTube is still checking them, and the account connects once it reports them signed in.`);
   } else {
-    addLog(`[${opts.paste ? 'Auth' : 'Ext'}] ${how} Google/YouTube session as ${config.accounts.youtube} (${setCount}/${relevant.length} cookies${probe ? `, YouTube reports ${probe.state}` : ''}${lateProbe ? ', account name still being looked up' : ''}).`);
+    addLog(`[${opts.paste ? 'Auth' : 'Ext'}] ${how} Google/YouTube session as ${config.accounts.youtube} (${setCount}/${relevant.length} cookies${probe ? `, YouTube reports ${probe.state}` : ''}${lateProbe ? ', YouTube is still checking them' : ''}).`);
   }
-  if (lateProbe) applyLateYouTubeProbe(lateProbe, ticket, setCount);
+  if (lateProbe) applyLateYouTubeProbe(lateProbe, ticket, setCount, wasExpired);
   const result = { success: true, username: config.accounts.youtube, cookiesSet: setCount };
   if (probe) result.verified = probe.state === 'live';
   return result;
@@ -4283,11 +4829,10 @@ async function importGoogleSession(cookieList, opts = {}) {
 
 // The verdict of a YouTube probe that outlived an automatic import's answer
 // (AUTO_IMPORT_PROBE_BUDGET_MS), applied as the import would have applied it
-// in time: a name for the placeholder it kept; for an account it had not
-// connected, connected on 'live' or 'unknown' and left disconnected with the
-// expiry marker on 'signed-out'. Dropped if YouTube was signed in or out, or
-// re-synced again, meanwhile (the import's ticket and the account epoch).
-function applyLateYouTubeProbe(pending, ticket, setCount) {
+// in time (applyYouTubeVerdict): a name for the placeholder it kept, or the
+// account it had not connected yet. Dropped if YouTube was signed in or out,
+// or re-synced again, meanwhile (the import's ticket and the account epoch).
+function applyLateYouTubeProbe(pending, ticket, setCount, wasExpired) {
   const snap = accountEpochs.snapshot('youtube', config.accounts);
   const stale = () => !ticket.valid() || !accountEpochs.isCurrent(snap, config.accounts);
   // A probe that threw reads as inconclusive, as it does in time (settleWithin).
@@ -4298,28 +4843,25 @@ function applyLateYouTubeProbe(pending, ticket, setCount) {
     }
     const state = probe ? probe.state : 'unknown';
     const name = probe && probe.name ? probe.name : null;
+    const error = await applyYouTubeVerdict(state, setCount, { expired: wasExpired, stale });
+    if (error) {
+      // What Platform Logins shows for the last re-sync: the answer the
+      // extension got was sent before this verdict.
+      recordAutoSync({ platform: 'youtube', ok: false, error });
+      return;
+    }
+    if (stale()) return;
     if (snap.name) {
-      if (!name || name === snap.name) return;
+      if (!name || !isPlaceholderName(snap.name) || name === snap.name) return;
       config.accounts.youtube = name;
       saveConfig();
       if (!sameAccountName(snap.name, name)) notifyLoginSuccess('youtube', name);
       addLog(`[Ext] Resolved the re-synced YouTube account name: ${name}`);
       return;
     }
-    if (state === 'signed-out') {
-      let fingerprint = null;
-      try { fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
-      if (stale()) return;
-      if (fingerprint) config.youtubeExpiredFingerprint = fingerprint;
-      saveConfig();
-      addLog(`[Ext] Wrote ${setCount} Google/YouTube cookies, but YouTube shows them signed out; not connecting the account.`);
-      // What Platform Logins shows for the last re-sync: the answer the
-      // extension got was sent before this verdict.
-      recordAutoSync({ platform: 'youtube', ok: false, error: 'YouTube shows this session as signed out in Stream Lurker, so YouTube stays disconnected. Sign in again on youtube.com, then click Connect YouTube.' });
-      return;
-    }
     config.accounts = config.accounts || {};
     config.accounts.youtube = name || placeholderName('youtube');
+    delete config.youtubeExpiredFingerprint;
     accountEpochs.bump('youtube');
     saveConfig();
     notifyLoginSuccess('youtube', config.accounts.youtube);
@@ -4333,8 +4875,34 @@ function applyLateYouTubeProbe(pending, ticket, setCount) {
 const KICK_NAME_RECHECK_MS = 12 * 60 * 60 * 1000;
 let kickNameCheckedAt = 0;
 
+const KICK_REFUSED_ERROR = 'Kick did not accept this browser\'s session, so Kick stays disconnected. Sign in again on kick.com, then click Connect Kick.';
+const KICK_UNCONFIRMED_ERROR = 'Kick did not confirm this session just now, so Kick stays disconnected. The next automatic sync tries again.';
+
+// kickSessionState for the page load that gave `found`. A jar that cannot be
+// read says nothing about the session.
+async function readKickState(found) {
+  let tokenLeft = true;
+  try { tokenLeft = hasKickSessionToken(await readKickSessionCookies()); } catch (e) { /* unknown */ }
+  return kickSessionState(found, tokenLeft);
+}
+
+// Applies Kick's verdict on a background re-sync, as applyYouTubeVerdict does
+// for YouTube. Without it a dead session in the browser would be connected
+// again, and expire and notify again, on every re-sync. expired is always true:
+// no marker says that Kick ended this account, and with none stored one page
+// that did not load is no reason to connect one. The next re-sync asks again.
+function applyKickVerdict(state) {
+  const outcome = resyncOutcome({ state, stored: !!config.accounts.kick, expired: true, judge: sessionJudges.kick });
+  if (outcome === 'keep') return '';
+  if (outcome === 'expire') {
+    addLog('[Auth] Kick session has expired. Reconnect from Platform Logins.');
+    expireAccount('kick');
+  }
+  return state === 'signed-out' ? KICK_REFUSED_ERROR : KICK_UNCONFIRMED_ERROR;
+}
+
 async function importKickSession(cookieList, opts = {}) {
-  const ticket = autoImportTicket('kick', opts);
+  const ticket = importTicket('kick', opts);
   // A real hostname within kick.com (see isCookieDomainOf).
   const relevant = (cookieList || []).filter(c => c && isCookieDomainOf(c.domain, 'kick.com'));
   if (!relevant.length) return { success: false, error: 'No kick.com cookies found. Open kick.com (logged in) first.' };
@@ -4349,6 +4917,14 @@ async function importKickSession(cookieList, opts = {}) {
       : 'You are not signed in to kick.com in this browser. Sign in there, then click Connect Kick again.' };
   }
   if (!ticket.valid()) return ticket.refuse();
+  // Kept, and re-syncs ended, for a Connect click that Kick then refuses, as
+  // importGoogleSession does.
+  ticket.claim();
+  importedKickToken = kickTokenIn(relevant);
+  let jarBefore = null;
+  if (!opts.auto) {
+    try { jarBefore = await readKickJar(); } catch (e) { addLog(`[Auth] Could not keep a copy of the current Kick cookies: ${e.message}`); }
+  }
   accountEpochs.bump('kick');
   const setCount = await writeCookieList(relevant, '.kick.com', { stillValid: ticket.valid });
   if (!ticket.valid()) return ticket.undo();
@@ -4356,20 +4932,34 @@ async function importKickSession(cookieList, opts = {}) {
   const previous = config.accounts.kick;
 
   // Ask Kick who we are rather than showing "Kick User". Worth a page load on
-  // a real connect, when we still don't have a proper name, and now and then
-  // on a re-sync, which can swap in another account's session unnoticed.
-  // (Comparing cookie values cannot tell: Kick rotates them on every request.)
+  // a real connect, when we still don't have a proper name, when the session
+  // was gone at the last look, and now and then on a re-sync, which can swap
+  // in another account's session unnoticed.
+  // (Comparing the cookies cannot tell: Kick sets most of them anew on every
+  // request, and one account can have several tokens.)
   // A re-sync waits for the lookup only AUTO_IMPORT_PROBE_BUDGET_MS, then
   // answers under the name it has; a later answer is applied by
   // applyLateKickName.
   const recheck = opts.auto && Date.now() - kickNameCheckedAt >= KICK_NAME_RECHECK_MS;
+  const suspect = sessionJudges.kick.suspect && !!config.accounts.kick;
   let lateLookup = null;
-  if (!opts.auto || isPlaceholderName(config.accounts.kick) || recheck) {
+  let verified = false;
+  if (!opts.auto || suspect || isPlaceholderName(config.accounts.kick) || recheck) {
     const lookup = kickNameProbe.fresh();
     const answer = opts.auto ? await settleWithin(lookup, AUTO_IMPORT_PROBE_BUDGET_MS) : { settled: true, value: await lookup };
     if (answer.settled) kickNameCheckedAt = Date.now();
+    const state = answer.settled ? await readKickState(answer.value) : 'unknown';
     if (!ticket.valid()) return ticket.undo();
     if (answer.settled) {
+      if (!opts.auto && state === 'signed-out') {
+        const restored = await restoreJar('kick', jarBefore, ticket.valid);
+        if (!ticket.valid()) return ticket.undo();
+        addLog(`[Ext] Wrote ${setCount} Kick cookies, but Kick did not accept the session. ${restored}`);
+        return { success: false, error: `Kick did not accept this session. ${restored} Sign in again on kick.com, then click Connect Kick.` };
+      }
+      const error = opts.auto ? applyKickVerdict(state) : '';
+      if (error) return { success: false, error };
+      verified = state === 'live';
       const found = answer.value;
       // A name read off the page (not Kick's API) never replaces a real one:
       // with a stale session it is a featured streamer's.
@@ -4380,16 +4970,22 @@ async function importKickSession(cookieList, opts = {}) {
       lateLookup = lookup;
     }
   }
-  if (!config.accounts.kick) config.accounts.kick = placeholderName('kick');
+  // No account and no answer in time: connected, or not, once it arrives
+  // (applyLateKickName), as for YouTube.
+  const awaitingVerdict = !!lateLookup && !config.accounts.kick;
+  if (!config.accounts.kick && !awaitingVerdict) config.accounts.kick = placeholderName('kick');
 
   saveConfig();
   if (!opts.auto || !sameAccountName(previous, config.accounts.kick)) notifyLoginSuccess('kick', config.accounts.kick);
   if (opts.auto && previous && !isPlaceholderName(previous) && !sameAccountName(previous, config.accounts.kick)) {
     addLog(`[Ext] The Kick account changed from ${previous} to ${config.accounts.kick} with a background re-sync from the browser extension.`);
   }
-  addLog(`[Ext] ${opts.auto ? 'Re-synced' : 'Imported'} Kick session as ${config.accounts.kick} (${setCount} cookies${lateLookup ? ', account name still being looked up' : ''}).`);
+  if (awaitingVerdict) addLog(`[Ext] Re-synced ${setCount} Kick cookies; Kick is still checking them, and the account connects once it accepts them.`);
+  else addLog(`[Ext] ${opts.auto ? 'Re-synced' : 'Imported'} Kick session as ${config.accounts.kick} (${setCount} cookies${lateLookup ? ', account name still being looked up' : ''}).`);
   if (lateLookup) applyLateKickName(lateLookup, ticket);
-  return { success: true, username: config.accounts.kick, cookiesSet: setCount };
+  const result = { success: true, username: config.accounts.kick, cookiesSet: setCount };
+  if (!opts.auto) result.verified = verified;
+  return result;
 }
 
 // A Kick name lookup that outlived an automatic import's answer
@@ -4398,22 +4994,29 @@ async function importKickSession(cookieList, opts = {}) {
 // re-synced again, meanwhile (the import's ticket and the account epoch).
 function applyLateKickName(lookup, ticket) {
   const snap = accountEpochs.snapshot('kick', config.accounts);
-  lookup.then((found) => {
+  lookup.catch(() => null).then(async (found) => {
     kickNameCheckedAt = Date.now();
+    const state = await readKickState(found);
     if (!ticket.valid() || !accountEpochs.isCurrent(snap, config.accounts)) {
       addLog('[Ext] The Kick account changed while a re-sync was still looking up its name; ignoring that lookup.');
       return;
     }
-    const resolved = kickNameToStore(snap.name, found);
-    if (!resolved || resolved === snap.name) return;
+    const error = applyKickVerdict(state);
+    if (error) {
+      recordAutoSync({ platform: 'kick', ok: false, error });
+      return;
+    }
+    const resolved = kickNameToStore(snap.name, found) || snap.name || placeholderName('kick');
+    if (resolved === snap.name) return;
     config.accounts.kick = resolved;
+    if (!snap.name) accountEpochs.bump('kick');
     saveConfig();
     if (sameAccountName(snap.name, resolved)) return;
     notifyLoginSuccess('kick', resolved);
     addLog(isPlaceholderName(snap.name)
       ? `[Ext] Resolved the re-synced Kick account name: ${resolved}`
       : `[Ext] The Kick account changed from ${snap.name} to ${resolved} with a background re-sync from the browser extension.`);
-  }, () => { kickNameCheckedAt = Date.now(); }).catch((err) => addLog(`[Ext] Could not apply the Kick name lookup of a re-sync: ${err && err.message}`));
+  }).catch((err) => addLog(`[Ext] Could not apply the Kick name lookup of a re-sync: ${err && err.message}`));
 }
 
 // Stable pairing code (persisted) the extension must present to import cookies,
@@ -4442,14 +5045,28 @@ const PLATFORM_LABEL = { twitch: 'Twitch', kick: 'Kick', youtube: 'YouTube', rum
 function setSignedOut(platform, signedOut, reason = 'signed-out') {
   const p = String(platform || '').toLowerCase();
   if (!SIGN_OUT_PLATFORMS.includes(p)) return;
-  // Also ends any automatic import already running for it.
+  // Every sign-in and sign-out by hand comes through here, and what was seen
+  // of the session before it says nothing about the one after.
+  if (sessionJudges[p]) sessionJudges[p].reset();
+  if (config.launchExpiryToldAt && config.launchExpiryToldAt[p]) {
+    delete config.launchExpiryToldAt[p];
+    saveConfig();
+  }
+  // Nor does a failed re-sync from before: Platform Logins would go on telling
+  // the user to do what they just did.
+  const resynced = !!extensionAutoSync[p];
+  if (resynced && !extensionAutoSync[p].ok) {
+    delete extensionAutoSync[p];
+    if (extensionLastAutoSync && extensionLastAutoSync.platform === p) extensionLastAutoSync = null;
+  }
+  // Also ends any import already running for it.
   if (signedOut) syncTickets.bump(p);
   const current = signedOutReasonIn(config.signedOutPlatforms, p);
   if (signedOut ? current === reason : current === null) return;
   config.signedOutPlatforms = withSignedOut(config.signedOutPlatforms, p, signedOut, Date.now(), reason);
   saveConfig();
   // Only worth saying to someone whose extension re-syncs this platform.
-  if (signedOut && reason === 'app-login' && extensionAutoSync[p]) {
+  if (signedOut && reason === 'app-login' && resynced) {
     addLog(`[Ext] The browser extension will no longer re-sync ${PLATFORM_LABEL[p]}, so it cannot replace the session you just connected here. Click Connect ${PLATFORM_LABEL[p]} in the extension to turn it back on.`);
   }
 }
@@ -4457,39 +5074,57 @@ function setSignedOut(platform, signedOut, reason = 'signed-out') {
 // See createSyncTickets (account-state.js).
 const syncTickets = createSyncTickets();
 
-// For one import: valid() while it may still write, refuse() before anything
-// was written, undo() after. A Sign Out's own purge may have run before this
-// import's writes landed, so undo() purges again; a login made in the app
-// meanwhile keeps its cookies.
-function autoImportTicket(platform, opts) {
+// For one import: valid() while it may still write, claim() right before a
+// sign-in by hand first does, refuse() before anything was written, undo()
+// after. A Sign Out's own purge may have run before this import's writes landed,
+// so undo() purges again; a login made in the app meanwhile keeps its cookies,
+// and so does another sign-in by hand that took the platform over. opts.hold: a
+// sign-in by hand's (importingByHand).
+function importTicket(platform, opts) {
+  const { auto = false, hold = null } = opts || {};
+  const label = PLATFORM_LABEL[platform];
   const ticket = syncTickets.take(platform, {
-    auto: !!(opts && opts.auto),
-    // A YouTube paste in progress holds re-sync off until it has its answer
-    // (see set-google-cookies); checked on every valid(), so it also stops a
-    // re-sync that was already past its first check.
-    isBlocked: (p) => isSignedOutIn(config.signedOutPlatforms, p) || (p === 'youtube' && youtubePastesRunning > 0),
+    auto,
+    // A paste or a Connect click in progress holds re-sync off until it has
+    // its answer (see set-google-cookies); checked on every valid(), so it
+    // also stops a re-sync that was already past its first check.
+    isBlocked: (p) => isSignedOutIn(config.signedOutPlatforms, p) || manualImports.onTrial(p),
   });
   // SIGNED_OUT only while re-sync is still off: had the user already clicked
   // Connect in the extension again, it would make the extension drop the
-  // platform they just reconnected.
+  // platform they just reconnected. SUPERSEDED: a sign-in by hand held this
+  // re-sync off or took over from it, which is no failure (recordAutoSync).
   const refuse = () => {
+    if (!auto) {
+      return { success: false, error: hold && !hold.current
+        ? `Checking this ${label} sign-in took too long, so Stream Lurker gave up on it. Try again.`
+        : `You signed out of ${label} in Stream Lurker while this sign-in was still being checked, so it was not used. Try again if you want ${label} connected.` };
+    }
     const reason = signedOutReasonIn(config.signedOutPlatforms, platform);
     return reason
       ? { success: false, code: 'SIGNED_OUT', error: autoSyncRefusalFor(reason) }
-      : { success: false, error: `Your ${PLATFORM_LABEL[platform]} sign-in in Stream Lurker changed while this re-sync ran, so it was not applied.` };
+      : { success: false, code: 'SUPERSEDED', error: `A ${label} sign-in made by hand came first, so this re-sync was skipped. The next one runs as usual.` };
   };
   return {
     valid: ticket.valid,
+    claim() {
+      if (auto) return;
+      ticket.claim();
+      hold.claim();
+    },
     refuse,
     async undo() {
-      if (signedOutReasonIn(config.signedOutPlatforms, platform) === 'signed-out') {
+      const taken = () => manualImports.takenFrom(platform, hold);
+      if (signedOutReasonIn(config.signedOutPlatforms, platform) === 'signed-out' && !taken()) {
         try {
-          await purgePlatformCookies(platform, { quiet: true });
+          await purgePlatformCookies(platform, { quiet: true, stop: taken });
         } catch (err) {
-          addLog(`[Ext] Could not remove the cookies of a ${PLATFORM_LABEL[platform]} re-sync that finished after Sign Out: ${err.message}`);
+          addLog(`[Ext] Could not remove the ${label} cookies of an import that finished after Sign Out: ${err.message}`);
         }
       }
-      addLog(`[Ext] Dropped a ${PLATFORM_LABEL[platform]} re-sync from the browser extension that was still running when its automatic re-sync was turned off.`);
+      addLog(auto
+        ? `[Ext] Dropped a ${label} re-sync from the browser extension that was still running when its automatic re-sync was turned off.`
+        : `[Auth] Dropped a ${label} sign-in that was still being checked when it was signed out or given up on.`);
       return refuse();
     },
   };
@@ -4510,8 +5145,8 @@ function recordAutoSync({ platform, ok, error, status }) {
   if (!ok && autoSyncLogThrottle.shouldLog(`${platform}|${entry.error}`)) {
     addLog(`[Ext] Auto re-sync of ${PLATFORM_LABEL[platform] || platform} rejected: ${entry.error}`);
   }
-  // A 409 is the user's own Sign Out (or in-app login) taking effect, and the
-  // extension stops re-syncing that platform: nothing to warn them about.
+  // A 409 is the user's own Sign Out, in-app login or Connect click taking
+  // effect: nothing to warn them about.
   if (status === 409) return;
   extensionAutoSync[platform] = entry;
   extensionLastAutoSync = { platform, ...entry };
@@ -4533,15 +5168,25 @@ let cookieReceiverStarting = false;
 let cookieReceiverError = '';
 const pairingGuard = createPairingGuard();
 
+// A Connect click in the extension went through. An in-app sign-in window still
+// open for that platform (the user tried it first) has nothing left to do, and
+// would take the session just connected for one made in it.
+function connectedByExtension(platform) {
+  setSignedOut(platform, false);
+  const loginWin = loginWindows.get(platform);
+  if (loginWin && !loginWin.isDestroyed()) loginWin.close();
+}
+
 // Every check on a request (Host, Origin, content type, pairing code, lockout,
 // SIGNED_OUT) is in cookie-receiver.js.
 const handleReceiverRequest = createReceiverHandler({
   getPort: () => cookieReceiverPort,
   getPairingCode,
   guard: pairingGuard,
-  importers: { twitch: importTwitchSession, youtube: importGoogleSession, kick: importKickSession },
+  importers: { twitch: holdingOnClick('twitch', importTwitchSession), youtube: holdingOnClick('youtube', importGoogleSession), kick: holdingOnClick('kick', importKickSession) },
   isSignedOut: (platform) => autoSyncRefusalFor(signedOutReasonIn(config.signedOutPlatforms, platform)),
-  onManualImport: (platform) => setSignedOut(platform, false),
+  isChecking: (platform) => manualImports.running(platform),
+  onManualImport: connectedByExtension,
   onAutoAttempt: recordAutoSync,
   onCodeRejected: () => { extensionCodeRejectedAt = Date.now(); },
   log: addLog,
@@ -4686,12 +5331,15 @@ ipcMain.handle('open-clip-window', async (event, url) => {
 // back its whole config snapshot from page load, which on a timer would
 // revert everything main changed since. Resolves { events, failed, ok, saved }.
 ipcMain.handle('sync-platform-schedules', async () => {
-  const result = await scheduleSync.syncSchedules({
+  // Read before the first request, and again after the last answer: a backup
+  // imported in between replaces both the channels and their calendar.
+  const current = () => ({
     twitch: monitoredUsernames('twitch'),
     youtube: monitoredUsernames('youtube'),
     kick: monitoredUsernames('kick'),
     previous: config.syncedCalendarEvents,
   });
+  const result = await scheduleSync.syncSchedules({ ...current(), current });
   const saved = shouldStoreSchedule(result);
   if (saved) {
     config.syncedCalendarEvents = result.events;

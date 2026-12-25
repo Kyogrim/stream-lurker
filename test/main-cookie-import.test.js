@@ -84,6 +84,23 @@ test('F38: JSON expiry: -1, 0, milliseconds, date strings, session flag', () => 
   assert.equal(cookieSetDetails({ name: 'x', value: '1', domain: '.a.com', expirationDate: -1 }, { nowS: NOW_S }).expirationDate, NOW_S + ONE_YEAR_S);
 });
 
+test('keepSession: a session cookie read from the app\'s jar goes back as one; an import never brings one', () => {
+  // As Electron's cookies.get gives them.
+  const own = [
+    { name: 'YSC', value: 'y', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, sameSite: 'no_restriction', hostOnly: false, session: true },
+    { name: 'SID', value: 's', domain: '.youtube.com', path: '/', secure: true, httpOnly: true, sameSite: 'lax', hostOnly: false, session: false, expirationDate: 1830000000.5 },
+    { name: '__Host-GAPS', value: 'g', domain: 'accounts.google.com', path: '/', secure: true, httpOnly: true, sameSite: 'unspecified', hostOnly: true, session: true },
+  ];
+  const back = planCookieWrites(own, { defaultDomain: '.youtube.com', nowS: NOW_S, keepSession: true }).writes;
+  assert.deepEqual(back.map((d) => 'expirationDate' in d), [false, true, false], 'left out, not undefined');
+  assert.equal(back[1].expirationDate, 1830000000.5);
+  assert.deepEqual(back.map((d) => d.domain), ['.youtube.com', '.youtube.com', undefined]);
+  const imported = planCookieWrites(own, { defaultDomain: '.youtube.com', nowS: NOW_S }).writes;
+  assert.deepEqual(imported.map((d) => d.expirationDate), [NOW_S + ONE_YEAR_S, 1830000000.5, NOW_S + ONE_YEAR_S], 'a re-sync outlives a restart');
+  // Only what the jar itself calls a session cookie: a missing date says nothing.
+  assert.equal(cookieSetDetails({ name: 'x', value: '1', domain: '.a.com' }, { nowS: NOW_S, keepSession: true }).expirationDate, NOW_S + ONE_YEAR_S);
+});
+
 // The parser's output, field by field: the defaults for what an exporter
 // leaves out, both httpOnly spellings, a value that is not a string, and
 // hostOnly copied only when the source gives a real boolean.

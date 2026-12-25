@@ -1,11 +1,11 @@
 // "Live right now" glance — a top-bar pill showing how many monitored streamers
 // are currently live, with a popover to open any of them in one click.
 
-import { state, getPlatformSVG, formatViewerCount, isPlatformEnabled, platformColorVar, escapeHtml } from './state.js';
+import { state, getPlatformSVG, formatViewerCount, visibleStatuses, platformColorVar, escapeHtml } from './state.js';
 
 function liveStreamers() {
-  return state.currentStatuses
-    .filter(s => s.isLive && isPlatformEnabled(s.platform))
+  return visibleStatuses()
+    .filter(s => s.isLive)
     .sort((a, b) => (b.viewerCount || 0) - (a.viewerCount || 0));
 }
 

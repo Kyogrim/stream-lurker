@@ -15,11 +15,20 @@ const path = require('path');
 
 const READ_ATTEMPTS = 5;
 const READ_RETRY_DELAY_MS = 200;
+const LOCKED_MAIN_ATTEMPTS = 15; // about 3 s, see loadConfigFromDisk
+const SAVE_ATTEMPTS = 5;
+const SAVE_RETRY_DELAY_MS = 200;
+const SAVE_ALARM_AFTER = 5;
 
 // loadConfig runs synchronously during startup, so a blocking wait is fine and
 // keeps it synchronous.
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// The <stamp> in the names of the recovery copies.
+function isoStamp() {
+  return new Date().toISOString().replace(/[:.]/g, '-');
 }
 
 function isPlainObject(v) {
@@ -28,7 +37,9 @@ function isPlainObject(v) {
 
 // { status: 'ok', data, raw } | { status: 'missing' } |
 // { status: 'ioerror', err } | { status: 'corrupt', raw }
-// 'corrupt' means the bytes were read and are not a JSON object.
+// 'corrupt' means the bytes were read and are not a JSON object. A leading
+// byte order mark is skipped: Windows PowerShell and Notepad write one into a
+// hand-edited config or backup, and JSON.parse refuses it.
 function readConfigFileResult(filePath, fsImpl = fs) {
   let raw;
   try {
@@ -38,7 +49,7 @@ function readConfigFileResult(filePath, fsImpl = fs) {
     return { status: 'ioerror', err };
   }
   try {
-    const data = JSON.parse(raw.toString('utf8'));
+    const data = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
     return isPlainObject(data) ? { status: 'ok', data, raw } : { status: 'corrupt', raw };
   } catch (e) {
     return { status: 'corrupt', raw };
@@ -184,6 +195,24 @@ function replaceFileDurably(filePath, data, fsImpl = fs) {
   return flushed;
 }
 
+// Runs `op`, which renames a file over `filePath`, one of the app's own config
+// files. Windows refuses that when the file is marked read-only (restored from
+// a backup medium, say), on every save, so the mark is cleared and `op` runs
+// once more. Not part of replaceFileDurably: Export uses that on files the
+// user chose.
+function overOwnFile(filePath, op, fsImpl) {
+  try {
+    return op();
+  } catch (e) {
+    if (process.platform !== 'win32' || !e || (e.code !== 'EPERM' && e.code !== 'EACCES')) throw e;
+    let readOnly = false;
+    try { readOnly = (fsImpl.statSync(filePath).mode & 0o200) === 0; } catch (e2) { /* not there */ }
+    if (!readOnly) throw e;
+    fsImpl.chmodSync(filePath, 0o666);
+    return op();
+  }
+}
+
 // POSIX needs the directory flushed for a rename to survive a crash. On
 // Windows the directory opens but flushing it fails (EPERM), which is
 // ignored: there replaceFileDurably's second flush commits the rename.
@@ -230,7 +259,8 @@ function dailyIsDue(dailyPath, now, fsImpl) {
 //      the incident. The daily copies are older: on the save that refreshes
 //      .daily.bak, .daily.prev.bak still holds one a day old, moved by a
 //      rename, which rewrites no data.
-// Every replace is replaceFileDurably, so no file is truncated in place.
+// Every replace is replaceFileDurably, so no file is truncated in place, and a
+// read-only mark on any of the four never stops one (overOwnFile).
 // Returns { backupError, flushSkipped }: backupError when a backup copy could
 // not be written, or config.json could not be read to make one (the save
 // itself worked); flushSkipped when something was saved without being forced
@@ -244,23 +274,85 @@ function saveConfigFile(configPath, json, { fs: fsImpl = fs, now = Date.now(), p
   let backupError = current.status === 'ioerror' ? current.err : null;
   if (current.status === 'ok') {
     try {
-      flushed = replaceFileDurably(`${configPath}.bak`, current.raw, fsImpl) && flushed;
+      const bak = `${configPath}.bak`;
+      flushed = overOwnFile(bak, () => replaceFileDurably(bak, current.raw, fsImpl), fsImpl) && flushed;
     } catch (e) {
       backupError = e;
     }
   }
-  flushed = replaceFileDurably(configPath, json, fsImpl) && flushed;
+  flushed = overOwnFile(configPath, () => replaceFileDurably(configPath, json, fsImpl), fsImpl) && flushed;
   const dailyPath = `${configPath}.daily.bak`;
+  const dailyPrevPath = `${configPath}.daily.prev.bak`;
   if (dailyIsDue(dailyPath, now, fsImpl)) {
     try {
-      if (readConfigFileResult(dailyPath, fsImpl).status === 'ok') fsImpl.renameSync(dailyPath, `${configPath}.daily.prev.bak`);
-      flushed = replaceFileDurably(dailyPath, json, fsImpl) && flushed;
+      if (readConfigFileResult(dailyPath, fsImpl).status === 'ok') {
+        overOwnFile(dailyPrevPath, () => fsImpl.renameSync(dailyPath, dailyPrevPath), fsImpl);
+      }
+      flushed = overOwnFile(dailyPath, () => replaceFileDurably(dailyPath, json, fsImpl), fsImpl) && flushed;
     } catch (e) {
       backupError = backupError || e;
     }
   }
   syncDir(path.dirname(configPath), fsImpl);
   return { backupError, flushSkipped: !flushed };
+}
+
+// The first save after .bak stood in for a config.json that could not be read
+// (loadConfigFromDisk: 'recovered' from 'ioerror') must not replace that file
+// without a trace: it is healthy, only locked, and one save newer than the
+// .bak in memory. Keeps it as config.json.unread-<stamp>.json. Readable by
+// now: copied, so config.json is in place at every moment. Still unreadable (a
+// bad sector, a broken permission): moved, which needs no read; .bak is then
+// what the next start finds until the save lands. Returns the copy's path, or
+// null when config.json is gone. Throws, changing nothing, while the file is
+// still locked or the copy cannot be written: the save has to fail then too.
+function keepUnreadConfig(configPath, { fs: fsImpl = fs, stamp = isoStamp() } = {}) {
+  const main = readConfigFileResult(configPath, fsImpl);
+  if (main.status === 'missing') return null;
+  const kept = `${configPath}.unread-${stamp}.json`;
+  if (main.status === 'ioerror') fsImpl.renameSync(configPath, kept);
+  else replaceFileDurably(kept, main.raw, fsImpl);
+  return kept;
+}
+
+// The current setup, kept as config.json.preimport-<stamp>.json before an
+// import replaces it. From memory, not from config.json: the file can be
+// locked at that moment, and it is behind by the minutes not yet saved.
+// Throws when no whole copy could be written (none is left behind).
+function writePreimportCopy(configPath, config, { fs: fsImpl = fs, stamp = isoStamp() } = {}) {
+  const copy = `${configPath}.preimport-${stamp}.json`;
+  replaceFileDurably(copy, JSON.stringify(config, null, 2), fsImpl);
+  return copy;
+}
+
+// The last save before the app exits. `save` returns true once the config is
+// on disk. A lock held by a backup or antivirus tool usually clears within a
+// second; bounded, because Windows gives a session that is ending about five.
+function saveWithRetry(save, { attempts = SAVE_ATTEMPTS, delayMs = SAVE_RETRY_DELAY_MS, sleep = sleepSync } = {}) {
+  for (let i = 0; i < attempts; i++) {
+    if (i) sleep(delayMs);
+    if (save()) return true;
+  }
+  return false;
+}
+
+// Told how each minute save went; true once per run of failures, on the
+// `after`th in a row, when the user has to hear that nothing is being saved.
+function createSaveAlarm(after = SAVE_ALARM_AFTER) {
+  let failed = 0;
+  return (saved) => {
+    failed = saved ? 0 : failed + 1;
+    return failed === after;
+  };
+}
+
+// Why a save failed, for the dashboard: not err.message, which holds the
+// profile path twice.
+function saveErrorReason(err) {
+  const code = (err && err.code) || '';
+  if (code === 'ENOSPC') return 'the disk is full';
+  if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') return 'another program is holding the settings file, or it is protected';
+  return code ? `it could not be written (${code})` : 'it could not be written';
 }
 
 // Everything loadConfig needs to know, without touching the app's state.
@@ -272,10 +364,13 @@ function saveConfigFile(configPath, json, { fs: fsImpl = fs, now = Date.now(), p
 //               preserved), so starting from defaults loses nothing
 //   'locked'    something exists that could not be read: run on defaults in
 //               memory and never write
+// from (with 'recovered') says how config.json read. 'ioerror': it is still
+// there and probably healthy, so the caller must not write over it before
+// keepUnreadConfig.
 function loadConfigFromDisk(configPath, opts = {}) {
   const fsImpl = opts.fs || fs;
   const log = opts.log || (() => {});
-  const stamp = opts.stamp || new Date().toISOString().replace(/[:.]/g, '-');
+  const stamp = opts.stamp || isoStamp();
   const readOpts = { fs: fsImpl, attempts: opts.attempts, delayMs: opts.delayMs, sleep: opts.sleep };
   const backupPath = `${configPath}.bak`;
 
@@ -293,7 +388,15 @@ function loadConfigFromDisk(configPath, opts = {}) {
   }
 
   const backup = readConfigWithRetry(backupPath, readOpts);
-  if (backup.status === 'ok') return { status: 'recovered', data: backup.data, from: main.status, source: 'bak' };
+  if (backup.status === 'ok') {
+    // .bak is one save behind (up to a minute of history, or the last list
+    // edit), so a locked config.json gets a few more seconds before it stands in.
+    if (main.status === 'ioerror') {
+      const again = readConfigWithRetry(configPath, { ...readOpts, attempts: LOCKED_MAIN_ATTEMPTS });
+      if (again.status === 'ok') return { status: 'loaded', data: again.data };
+    }
+    return { status: 'recovered', data: backup.data, from: main.status, source: 'bak' };
+  }
   if (backup.status === 'corrupt') {
     const kept = preserveDamaged(backupPath, backup.raw, stamp, { fs: fsImpl });
     if (kept) log(`[Config] config.json.bak was unreadable too — preserved a copy as ${path.basename(kept)}.`);
@@ -333,4 +436,9 @@ module.exports = {
   writeFileDurably,
   replaceFileDurably,
   saveConfigFile,
+  keepUnreadConfig,
+  writePreimportCopy,
+  saveWithRetry,
+  createSaveAlarm,
+  saveErrorReason,
 };

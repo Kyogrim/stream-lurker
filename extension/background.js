@@ -6,6 +6,8 @@
 // previously-working YouTube login quietly stops working. This worker re-pushes
 // the current cookies on a timer so the app tracks the browser.
 //
+// It also finds out how a Connect click went whose popup closed too early.
+//
 // It only ever syncs platforms you have already connected by hand, only while
 // the pairing code is present, and only to a listener that has just proved it
 // holds that code (see findApp in connector.js). It never connects anything on
@@ -26,7 +28,20 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM) resyncAll();
+  if (alarm.name === SL.CONNECT_ALARM) settleConnects();
 });
+
+const deps = {
+  storage: chrome.storage.local,
+  cookies: chrome.cookies,
+  fetch: self.fetch.bind(self),
+  crypto: self.crypto,
+};
+
+async function settleConnects() {
+  const running = await SL.settleConnects(deps);
+  if (running.length) chrome.alarms.create(SL.CONNECT_ALARM, { delayInMinutes: 1 });
+}
 
 // The popup's "Sync now" button.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -41,12 +56,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 let inflight = null;
 function resyncAll() {
   if (!inflight) {
-    inflight = SL.runResync({
-      storage: chrome.storage.local,
-      cookies: chrome.cookies,
-      fetch: self.fetch.bind(self),
-      crypto: self.crypto,
-    }).finally(() => { inflight = null; });
+    inflight = SL.runResync(deps).finally(() => { inflight = null; });
   }
   return inflight;
 }

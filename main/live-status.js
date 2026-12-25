@@ -151,15 +151,17 @@ function failedCheck(result) {
 }
 
 // A platform switched off in the settings: the scan answers "offline" for its
-// channels without asking (`skipped`), which is no answer about them.
-function notAsked(result) {
-  return result.skipped === true;
+// channels without asking (`skipped`), which is no answer about them. One
+// switched off while the scan ran counts too: `isOff(platform)` goes by the
+// settings as they are now.
+function notAsked(result, isOff) {
+  return result.skipped === true || isOff(String(result.platform || '').trim().toLowerCase()) === true;
 }
 
 // The file's contents. `streamers` is config.streamers (order and
 // membership); `previous` maps channelKey -> entry from the last file, for
 // channels this scan could not check.
-function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous = new Map(), onDropped }) {
+function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous = new Map(), onDropped, isOff = () => false }) {
   const at = Number.isFinite(scannedAt) ? scannedAt : Date.now();
   const atIso = new Date(at).toISOString();
   const rank = new Map();
@@ -172,7 +174,7 @@ function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous =
   const unanswered = [];        // channels only a failed or skipped check covered
   for (const result of Array.isArray(results) ? results : []) {
     if (!result || typeof result !== 'object') continue;
-    if (notAsked(result) || failedCheck(result)) { unanswered.push({ key: channelKey(result.platform, result.username), result }); continue; }
+    if (notAsked(result, isOff) || failedCheck(result)) { unanswered.push({ key: channelKey(result.platform, result.username), result }); continue; }
     answered.add(channelKey(result.platform, result.username));
     const entry = toLiveEntry(result, onDropped);
     if (!entry) continue;
@@ -195,7 +197,7 @@ function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous =
     const prev = previous.get(key);
     const confirmed = prev ? Date.parse(prev.confirmedAt) : NaN;
     const age = at - confirmed;
-    if (limitMs && !notAsked(result) && Number.isFinite(age) && age >= 0 && age <= limitMs) {
+    if (limitMs && !notAsked(result, isOff) && Number.isFinite(age) && age >= 0 && age <= limitMs) {
       picked.set(key, { entry: { ...prev, unconfirmed: true }, r });
     } else {
       unchecked.set(key, { result, r });

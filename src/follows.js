@@ -55,13 +55,22 @@ export function renderFollowsList() {
           renderMonitoredList();
           updateStats();
           renderFollowsList();
-          appendLogMessage(`[System] Added streamer: ${username} from ${state.activeFollowsTab.toUpperCase()} follows.`);
+          const added = `[System] Added streamer: ${username} from ${state.activeFollowsTab.toUpperCase()} follows`;
+          appendLogMessage(res.saveError ? `${added}, but not saved to disk yet: ${res.saveError}.` : `${added}.`);
         }
       });
     }
 
     host.appendChild(item);
   });
+}
+
+// After the monitored list changed elsewhere (added, removed, imported): moves
+// each button between Add and Monitored. Not before a scan has listed
+// something, or the panel's "Click Scan Live" hint would turn into "No live
+// channels discovered".
+export function refreshFollowsList() {
+  if (state.followsCache[state.activeFollowsTab]?.length) renderFollowsList();
 }
 
 // Programmatic version of switching tabs that does not rely on .click() to

@@ -75,17 +75,21 @@ function buildHeatmap(daily) {
   for (const k in daily) if (daily[k] > max) max = daily[k];
 
   let cells = '';
-  const cursor = new Date(start);
+  const todayKey = keyFromDate(today);
   for (let i = 0; i < WEEKS * 7; i++) {
+    // Noon, and days compared by key: where the clocks go forward at midnight
+    // (Chile, Egypt, Cuba) that midnight does not exist, and a cursor stepped
+    // from midnight sat at 01:00 from that day on, later than today's 00:00,
+    // so today was drawn as a future day.
+    const cursor = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i, 12);
     const k = keyFromDate(cursor);
     const mins = daily[k] || 0;
-    const future = cursor > today;
+    const future = k > todayKey;
     const level = future ? -1 : (mins === 0 ? 0 : Math.min(4, Math.ceil((mins / (max || 1)) * 4)));
     const label = future
       ? ''
       : `${cursor.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}: ${mins ? fmtDuration(mins) : 'no activity'}`;
     cells += `<div class="lb-hm-cell" data-level="${level}"${label ? ` title="${escapeHtml(label)}"` : ''}></div>`;
-    cursor.setDate(cursor.getDate() + 1);
   }
 
   // Wrapped so the legend right-aligns to the heatmap itself rather than to the
@@ -106,9 +110,27 @@ function buildHeatmap(daily) {
   `;
 }
 
+// The session count and the longest session without the platforms that are
+// turned off, to match the filtered watch time they are shown beside.
+// The hidden sessions are subtracted from the total rather than the shown ones
+// summed: the total also holds sessions from before per-streamer counts were
+// kept. With nothing hidden the stored totals stand as they are.
+function enabledSessionStats(watchTime) {
+  const hidden = (key) => !isPlatformEnabled(key.split(':')[0]);
+  const hiddenSessions = Object.entries(watchTime.streamerSessions || {})
+    .reduce((sum, [key, n]) => sum + (hidden(key) ? n : 0), 0);
+  const longest = Object.entries(watchTime.streamerLongestMs || {});
+  const shown = longest.filter(([key]) => !hidden(key)).map(([, ms]) => ms);
+  return {
+    sessions: Math.max(0, (watchTime.sessions || 0) - hiddenSessions),
+    longestSessionMs: shown.length < longest.length ? Math.max(0, ...shown) : watchTime.longestSessionMs || 0,
+  };
+}
+
 // Pull the raw watch-time figures out of config and shape them into the derived
 // numbers both the panel and the modal need. Streamer entries are filtered to
-// currently-enabled platforms so disabling a platform hides its history.
+// currently-enabled platforms so disabling a platform hides its history. The
+// daily buckets carry no platform, so the heatmap and streaks count them all.
 function getStats() {
   const watchTime = state.currentConfig?.watchTime || { streamers: {}, platforms: { ...EMPTY_HOURS }, sessions: 0 };
   const platforms = { ...EMPTY_HOURS, ...(watchTime.platforms || {}) };
@@ -122,7 +144,7 @@ function getStats() {
     .sort((a, b) => b.minutes - a.minutes);
 
   const totalMinutes = streamers.reduce((sum, s) => sum + s.minutes, 0);
-  const sessions = watchTime.sessions || 0;
+  const { sessions, longestSessionMs } = enabledSessionStats(watchTime);
   const daily = watchTime.daily || {};
   const streaks = computeStreaks(daily);
 
@@ -141,7 +163,7 @@ function getStats() {
     totalMinutes,
     daily,
     streaks,
-    longestSessionMin: (watchTime.longestSessionMs || 0) / 60000,
+    longestSessionMin: longestSessionMs / 60000,
     streamerCount: streamers.length,
     avgPerSession: sessions > 0 ? totalMinutes / sessions : 0,
     avgPerStreamer: streamers.length > 0 ? totalMinutes / streamers.length : 0,
@@ -359,6 +381,15 @@ export function setupLeaderboard() {
     const row = e.target.closest('.lb-row-clickable');
     if (row?.dataset.key) { e.preventDefault(); renderStreamerDetail(row.dataset.key); }
   });
+
+  // Watch-time updates stop when no stream is open, while the streak, the
+  // heatmap and "x ago" go on ageing: redraw when the tab is opened, when the
+  // window comes back from the tray on it, and when calendar.js sees a new day.
+  document.querySelector('.nav-btn[data-tab="leaderboard"]')?.addEventListener('click', renderLeaderboard);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') renderLeaderboard();
+  });
+  document.addEventListener('day-changed', renderLeaderboard);
 
   renderLeaderboard();
 }

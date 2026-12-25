@@ -169,7 +169,10 @@ const regDomain = (h) => hostOf(h).split('.').slice(-2).join('.');
 // The details for ses.cookies.set, or null for a cookie with nowhere to go.
 // defaultDomain is for cookies that carry no domain of their own (a pasted
 // header string, a synthesized cookie): those stay domain cookies, as before.
-function cookieSetDetails(c, { defaultDomain = '', nowS = Math.floor(Date.now() / 1000) } = {}) {
+// keepSession: for cookies read from the app's own jar and put back. One that
+// was to end with this run (Electron's `session`) is written without an expiry
+// again; an imported one gets a year, so a re-sync outlives a restart.
+function cookieSetDetails(c, { defaultDomain = '', nowS = Math.floor(Date.now() / 1000), keepSession = false } = {}) {
   if (!c || !c.name) return null;
   const name = String(c.name);
   const ownDomain = String(c.domain || '').trim();
@@ -193,8 +196,8 @@ function cookieSetDetails(c, { defaultDomain = '', nowS = Math.floor(Date.now() 
     secure,
     httpOnly: !!c.httpOnly,
     sameSite,
-    expirationDate: normalizeExpiry(c.expirationDate) || (nowS + ONE_YEAR_S),
   };
+  if (!keepSession || c.session !== true) details.expirationDate = normalizeExpiry(c.expirationDate) || (nowS + ONE_YEAR_S);
   // Omitted, not undefined: Electron treats any domain key as a Domain attribute.
   if (!hostOnly) details.domain = domain;
   return details;

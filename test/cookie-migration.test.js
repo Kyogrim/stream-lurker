@@ -47,8 +47,13 @@ const ROWS = [
   ['.google.com', 'https://youtube.com', 'part_cross', 'p2', '/', 1, 0, 0, 2],    // partitioned, cross-site
 ];
 
+const madeDirs = [];
+test.after(() => { for (const d of madeDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
 function tmpdir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'sl-cookie-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sl-cookie-test-'));
+  madeDirs.push(dir);
+  return dir;
 }
 
 function makeV21(file, { version = 21, rows = ROWS, table = V21_TABLE } = {}) {

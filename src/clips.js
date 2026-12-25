@@ -139,6 +139,19 @@ function getMonitoredTwitchStreamers() {
   return monitoredStreamers().filter(s => s.platform.toLowerCase() === 'twitch').map(s => s.username);
 }
 
+// Why an answer is not a clips answer, or null when it is one. A refused query
+// is HTTP 200 with `errors`; a renamed or deleted channel is a null user
+// without them, which really is "no clips". Clips that came back beside an
+// error are kept.
+function clipsFailure(data) {
+  const entry = Array.isArray(data) ? data[0] : null;
+  if (entry?.data?.user?.clips) return null;
+  if (Array.isArray(entry?.errors) && entry.errors.length) {
+    return `Twitch refused the query (${String(entry.errors[0]?.message || 'no reason given').slice(0, 80)})`;
+  }
+  return entry?.data && typeof entry.data === 'object' ? null : 'unexpected answer';
+}
+
 async function fetchTrendingClips() {
   if (!clipsGrid) return;
   // Before the no-streamers early return, so a slower older run can't paint
@@ -170,6 +183,7 @@ async function fetchTrendingClips() {
     </div>`;
 
   const allClips = [];
+  let failed = 0;
 
   for (const login of streamers) {
     try {
@@ -211,9 +225,12 @@ async function fetchTrendingClips() {
         signal: clipsRequestSignal(controller.signal),
       });
 
+      if (res.ok === false) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (stale()) return;
-      const userNode = data[0]?.data?.user;
+      const failure = clipsFailure(data);
+      if (failure) throw new Error(failure);
+      const userNode = data[0].data.user;
       if (userNode && userNode.clips && userNode.clips.edges) {
         for (const edge of userNode.clips.edges) {
           if (edge?.node && typeof edge.node === 'object') allClips.push(edge.node);
@@ -223,6 +240,7 @@ async function fetchTrendingClips() {
       // A superseded run was aborted on purpose; logging it would add a line
       // per streamer to the console on every filter switch.
       if (stale()) return;
+      failed++;
       appendLogMessage(`[Clips] Failed to fetch clips for ${login}: ${e.message}`);
     }
   }
@@ -235,10 +253,17 @@ async function fetchTrendingClips() {
     allClips.sort((a, b) => b.viewCount - a.viewCount);
   }
 
+  const unchecked = `${failed} of ${streamers.length} streamers could not be checked.`;
+
   if (allClips.length === 0) {
+    // "No clips" is a statement about the streamers, so it is only made when
+    // Twitch answered for them.
+    let message = `No ${filter} clips found for your monitored streamers.`;
+    if (failed === streamers.length) message = 'Could not reach Twitch. Check your connection and click Refresh.';
+    else if (failed) message = `No ${filter} clips found; ${unchecked}`;
     clipsGrid.innerHTML = `
       <div class="no-clips-message" style="grid-column: 1 / -1; text-align: center; padding: 40px; color: var(--text-muted);">
-        <p>No ${escapeHtml(filter)} clips found for your monitored streamers.</p>
+        <p>${escapeHtml(message)}</p>
       </div>`;
     return;
   }
@@ -248,7 +273,7 @@ async function fetchTrendingClips() {
     clipsGrid.appendChild(createClipCard(clip));
   });
   
-  appendLogMessage(`[Clips] Loaded ${Math.min(allClips.length, 30)} ${filter} clips.`);
+  appendLogMessage(`[Clips] Loaded ${Math.min(allClips.length, 30)} ${filter} clips${failed ? `; ${unchecked}` : '.'}`);
 }
 
 // ── Cards ────────────────────────────────────────────────────────────────────

@@ -2,6 +2,15 @@
 
 import { appendLogMessage, gridCellIdForTab } from './state.js';
 
+// Inactive tabs are only parked off screen (style.css), so their streams keep
+// playing, and that left every control on them in the Tab order: from the
+// Monitor Panel a keyboard user reached Sign Out without seeing it. inert
+// takes them out of it, and out of the accessibility tree. It does not touch
+// playback, sound or the scripts the app runs in a stream's page.
+function syncInertTabs() {
+  document.querySelectorAll('.tab-content').forEach(c => { c.inert = !c.classList.contains('active'); });
+}
+
 export function switchTab(tabName) {
   document.querySelectorAll('.nav-btn, .stream-tab-btn').forEach(b => b.classList.remove('active'));
   // Stream tab names embed a username, which may contain a quote.
@@ -31,12 +40,17 @@ export function switchTab(tabName) {
     }
   }
 
+  syncInertTabs();
+
   if (tabName === 'dashboard') {
     appendLogMessage('[System] Displaying main Monitor Panel.');
   }
 }
 
 export function setupTabs() {
+  // The tab index.html starts on is never switched to.
+  syncInertTabs();
+
   document.querySelectorAll('.nav-btn').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });

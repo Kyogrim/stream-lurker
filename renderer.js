@@ -3,24 +3,26 @@ console.log('=== RENDERER.JS RUNNING ===');
 // the dashboard once on DOMContentLoaded and bridges main-process events to UI
 // updates.
 
-import { state, appendLogMessage, gridCellId, monitoredStreamers } from './src/state.js';
+import { state, appendLogMessage, gridCellId, isPlatformEnabled, monitoredStreamers } from './src/state.js';
 import { setupTabs } from './src/tabs.js';
 import {
   createStreamTab,
   removeStreamTab,
   closeAllStreamTabs,
   reloadAllStreamContainers,
+  refreshStreamTab,
   setupGlobalGhostButton,
   setCellPoppedOut,
   refreshGridCellMeta,
   syncActiveTabs,
+  startPlaybackWatch,
 } from './src/multi-lurk.js';
 import { setupLiveNow, renderLiveNow } from './src/live-now.js';
 import { setupOnboarding, maybeShowOnboarding } from './src/onboarding.js';
 import { renderStreamsGrid, updateStats } from './src/dashboard.js';
 import { renderMonitoredList } from './src/streamers.js';
 import { renderExtensionsList, renderExtensionCatalog } from './src/extensions.js';
-import { renderFollowsList, setupFollowsHandlers } from './src/follows.js';
+import { refreshFollowsList, setupFollowsHandlers } from './src/follows.js';
 import { renderLeaderboard, setupLeaderboard } from './src/leaderboard.js';
 import { populateCalendarFormDays, renderCalendar, setupCalendarHandlers, startCalendarAutoRefresh } from './src/calendar.js';
 import { setupLoginPortalListeners } from './src/login.js';
@@ -54,14 +56,26 @@ function setupUpdater() {
     if (versionEl) versionEl.textContent = `v${v}`;
   }).catch(() => {});
 
-  const setStatus = (msg) => { if (statusText) statusText.textContent = msg; };
+  const setStatus = (msg) => { if (statusText && statusText.textContent !== msg) statusText.textContent = msg; };
   const showProgress = (show) => progressWrapper?.classList.toggle('hidden', !show);
   const setProgress = (pct) => {
     if (progressBar) progressBar.style.width = `${pct}%`;
     if (progressText) progressText.textContent = `${pct.toFixed(1)}%`;
   };
 
+  // A failed check or download is reported twice, by the updater's error event
+  // and by the call's own answer, and either can be the only one: a failed
+  // install has no answer, and a page that reloaded meanwhile gets the event
+  // alone. Both say what was asked for, so they read as one message.
+  let asked = 'Update';
+  const showFailure = (what, message) => {
+    showProgress(false);
+    setStatus(`${what} failed: ${message}`);
+    if (downloadBtn) downloadBtn.disabled = false;
+  };
+
   checkBtn.addEventListener('click', async () => {
+    asked = 'Update check';
     checkBtn.disabled = true;
     downloadBtn?.classList.add('hidden');
     installBtn?.classList.add('hidden');
@@ -72,23 +86,24 @@ function setupUpdater() {
     if (res && res.dev) {
       setStatus('Auto-update is disabled when running from source. Build a release to test.');
     } else if (res && !res.ok && res.error) {
-      setStatus(`Update check failed: ${res.error}`);
+      showFailure('Update check', res.error);
     }
   });
 
   downloadBtn?.addEventListener('click', async () => {
+    asked = 'Download';
     downloadBtn.disabled = true;
     setStatus('Downloading update…');
     showProgress(true);
     setProgress(0);
     const res = await window.api.downloadUpdate();
     if (res && !res.ok && res.error) {
-      setStatus(`Download failed: ${res.error}`);
-      downloadBtn.disabled = false;
+      showFailure('Download', res.error);
     }
   });
 
   installBtn?.addEventListener('click', () => {
+    asked = 'Install';
     setStatus('Restarting to install update…');
     window.api.installUpdate();
   });
@@ -119,9 +134,7 @@ function setupUpdater() {
         downloadBtn?.classList.add('hidden');
         break;
       case 'error':
-        showProgress(false);
-        setStatus(`Updater error: ${payload.message}`);
-        if (downloadBtn) downloadBtn.disabled = false;
+        showFailure(asked, payload.message);
         break;
       case 'dev':
         setStatus(payload.message || 'Auto-update only available in packaged builds.');
@@ -169,6 +182,17 @@ function setupAddStreamerForm() {
     const platform = document.querySelector('input[name="platform"]:checked')?.value;
     const username = usernameInput.value.trim();
     if (!platform || !username) return;
+    const showError = (text) => {
+      if (!errorEl) return;
+      errorEl.textContent = text;
+      errorEl.classList.remove('hidden');
+    };
+    // With every platform off, a hidden option is still the checked one: the
+    // channel would be added where neither the list nor a scan shows it.
+    if (!isPlatformEnabled(platform)) {
+      showError('That platform is turned off. Turn it on in System Settings to add channels.');
+      return;
+    }
 
     const res = await window.api.addStreamer(platform, username);
     if (res.success) {
@@ -176,10 +200,11 @@ function setupAddStreamerForm() {
       usernameInput.value = '';
       renderMonitoredList();
       updateStats();
+      refreshFollowsList();
       appendLogMessage('[System] Monitored streamers list updated.');
-    } else if (errorEl) {
-      errorEl.textContent = res.error || 'Failed to add streamer';
-      errorEl.classList.remove('hidden');
+      if (res.saveError) showError(`Added, but not saved to disk yet: ${res.saveError}.`);
+    } else {
+      showError(res.error || 'Failed to add streamer');
     }
   });
 }
@@ -213,6 +238,10 @@ function setupAddExtensionButton() {
 // are not synced: a sync then would send main a list without the streams still
 // to be restored, and main would end their sessions.
 let restoringStreams = true;
+// Streams main says have a pop-out window, and the ones it closed since: a
+// window closed during init must not leave its cell marked for good.
+let poppedOutStreams = [];
+const popoutsClosed = new Set();
 
 // Re-create grid cells for containers the main process still considers open.
 // Runs on every dashboard load, so after a manual refresh or an automatic
@@ -237,6 +266,9 @@ function restoreOpenStreamTabs() {
           s => s.platform.toLowerCase() === platform && s.username.toLowerCase() === username
         );
         createStreamTab(platform, tracked ? tracked.username : username, { sync: false });
+        // Its window outlived the page this one replaces. The cell is again the
+        // hidden copy it was, until that window closes.
+        if (poppedOutStreams.includes(key) && !popoutsClosed.has(key)) setCellPoppedOut(platform, username, true);
       } catch (err) {
         reportInitFailure(`Restoring ${key}`, err);
       }
@@ -274,6 +306,7 @@ function setupBackendListeners() {
 
   window.api.onOpenStreamTab(({ platform, username }) => createStreamTab(platform, username, { sync: !restoringStreams }));
   window.api.onCloseStreamTab(({ platform, username }) => removeStreamTab(platform, username, { sync: !restoringStreams }));
+  window.api.onRefreshStreamTab(({ platform, username, videoId }) => refreshStreamTab(platform, username, videoId));
   window.api.onCloseAllStreamTabs(() => closeAllStreamTabs({ sync: !restoringStreams }));
   // Sent whenever the loaded extensions changed, including a folder that was
   // unreachable at startup loading late: its "Unavailable" badge goes too.
@@ -281,7 +314,10 @@ function setupBackendListeners() {
     reloadAllStreamContainers();
     renderExtensionsList();
   });
-  window.api.onStreamPopoutClosed(({ platform, username }) => setCellPoppedOut(platform, username, false));
+  window.api.onStreamPopoutClosed(({ platform, username }) => {
+    if (restoringStreams) popoutsClosed.add(`${platform}:${username}`.toLowerCase());
+    setCellPoppedOut(platform, username, false);
+  });
 
   window.api.onWatchTimeUpdate((data) => {
     if (state.currentConfig) {
@@ -384,6 +420,12 @@ async function init() {
   } catch (err) {
     reportInitFailure('Refreshing open streams', err);
   }
+  try {
+    const popped = await window.api.getPoppedOutStreams();
+    if (Array.isArray(popped)) poppedOutStreams = popped;
+  } catch (err) {
+    reportInitFailure('Finding the pop-out windows', err);
+  }
   // The same for the scan results: a scan that finished after the first read
   // (the first one runs 3 s after startup) sent its status-update to nobody,
   // and the cards would stay "Checking..." until the next scan, up to an hour
@@ -402,6 +444,7 @@ async function init() {
   initStep('Restoring open streams', restoreOpenStreamTabs);
   initStep('Live Now count', renderLiveNow);
   initStep('Points poller', startPointsPoller);
+  initStep('Playback watch', startPlaybackWatch);
   initStep('Clips', initClipsManager);
   console.log('Dashboard initialization completed fully!');
 

@@ -111,7 +111,7 @@ test('G1.1-G1.3: both sessions are locked down before extensions or any window l
 test('F10/F19/G1.4: the web-contents-created choke point installs every guard', () => {
   const start = mainJs.indexOf("app.on('web-contents-created'");
   const body = mainJs.slice(start, mainJs.indexOf('\n});', start));
-  for (const hook of ['setWindowOpenHandler', "'will-attach-webview'", "'will-navigate'", "'will-redirect'", "'will-frame-navigate'", "'did-start-navigation'", "'input-event'", "'before-mouse-event'", "'before-input-event'", "'select-bluetooth-device'"]) {
+  for (const hook of ['setWindowOpenHandler', "'will-attach-webview'", "'will-navigate'", "'will-redirect'", "'will-frame-navigate'", "'did-start-navigation'", "'input-event'", "'before-mouse-event'", "'before-input-event'", "'select-bluetooth-device'", "'will-prevent-unload'"]) {
     assert.ok(body.includes(hook), hook);
   }
   // The webview-only early return must come after the guards, or they would
@@ -179,7 +179,8 @@ function webContentsCreatedBody() {
 test('r2-21: only activation input opens the external-link gate (not the app\'s own Alt+T)', () => {
   const body = webContentsCreatedBody();
   const note = body.slice(body.indexOf('const noteGesture = '), body.indexOf("contents.on('input-event', noteGesture);"));
-  assert.match(note, /if \(isUserGestureInput\(input\)\) externalOpenGate\.noteGesture\(contents\);/);
+  // With the input: the gate tells a release from a press (audit-32).
+  assert.match(note, /if \(isUserGestureInput\(input\)\) externalOpenGate\.noteGesture\(contents, input\);/);
   // The old type-only set counted every key press, the synthesized Alt+T included.
   assert.doesNotMatch(mainJs, /USER_GESTURE_INPUTS/);
   for (const hook of ["contents.on('input-event', noteGesture);", "contents.on('before-mouse-event', noteGesture);", "contents.on('before-input-event', noteGesture);"]) {
@@ -207,6 +208,30 @@ test('r2-23: every surface answers a Web Bluetooth chooser with no device', () =
   assert.ok(handler.indexOf('e.preventDefault();') < handler.indexOf("callback('')"));
 });
 
+test('audit-29: a server asking for a client certificate gets none, from any surface', () => {
+  // With no listener Electron signs with the first certificate in the Windows
+  // store, for any frame of any page, without asking.
+  const at = mainJs.indexOf("app.on('select-client-certificate'");
+  assert.ok(at > 0, 'listener installed on the app, so it covers every window, cell and session');
+  assert.ok(at < mainJs.indexOf('app.whenReady()'), 'before any page exists');
+  assert.equal((mainJs.match(/select-client-certificate'/g) || []).length, 1);
+  const handler = mainJs.slice(at, mainJs.indexOf('\n});', at));
+  assert.match(handler, /event\.preventDefault\(\);\s*callback\(\);/, 'answered at once, with no certificate');
+  const params = /\(event, (_\w+), url, (_\w+), callback\) =>/.exec(handler);
+  assert.ok(params, 'the contents (null for net requests from Electron 45) and the list are declared unused');
+  for (const unused of params.slice(1)) assert.equal(handler.split(unused).length, 2, `${unused} is never read`);
+});
+
+test('audit-30: no page but the dashboard can refuse to be closed or reloaded', () => {
+  const body = webContentsCreatedBody();
+  const at = body.indexOf("contents.on('will-prevent-unload'");
+  assert.ok(at > 0 && at < body.indexOf("contents.getType() !== 'webview'"), 'on windows as well as cells');
+  // In Electron preventDefault here means "leave anyway".
+  assert.match(body.slice(at), /^contents\.on\('will-prevent-unload', \(e\) => \{\s*if \(contentsRole\(contents\) !== 'dashboard'\) e\.preventDefault\(\);\s*\}\);/);
+  // And our own pages never ask to stay: the dashboard's answer would stand.
+  for (const { file, text } of rendererSources()) assert.doesNotMatch(text, /beforeunload/, file);
+});
+
 test('r2-24: a login window may open sign-in and platform popups in-app, sandboxed; everything else is denied', () => {
   const open = mainJs.slice(mainJs.indexOf('function handleWindowOpen('), mainJs.indexOf('function guardTopLevelNavigation('));
   assert.match(open, /if \(contentsRole\(contents\) === 'login' && isLoginPopupUrl\(url\)\) \{/);
@@ -231,8 +256,13 @@ test('G1.4: a pop-out is a stream surface, keeps its label, and loads only a pla
   // No address bar: the "name · PLATFORM" title is the only cue to what it shows.
   assert.match(pop, /win\.on\('page-title-updated', \(e\) => e\.preventDefault\(\)\);/);
   // `url` comes from the renderer.
-  assert.match(pop, /win\.loadURL\(isPlatformUrl\(url\) \? url : streamWatchUrl\(platform, username\)\);/);
+  assert.match(pop, /const channelUrl = streamWatchUrl\(platform, username\);\s*const page = isPlatformUrl\(url\) \? url : channelUrl;\s*win\.loadURL\(page\);/);
   assert.equal((pop.match(/\.loadURL\(/g) || []).length, 1, 'no other load in the handler');
+});
+
+test('the pop-out button\'s whole message reaches main', () => {
+  assert.match(read('preload.js'), /popoutStream: \(platform, username, url, theirs\) => ipcRenderer\.invoke\('popout-stream', \{ platform, username, url, theirs \}\)/);
+  assert.match(mainJs, /ipcMain\.handle\('popout-stream', \(event, \{ platform, username, url, theirs \}\) =>/);
 });
 
 test('r2-20: every window main.js creates carries its web-content role before it loads anything', () => {

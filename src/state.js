@@ -24,6 +24,20 @@ export function monitoredStreamers(cfg = state.currentConfig) {
     && typeof s.platform === 'string' && typeof s.username === 'string');
 }
 
+// Which channel an entry of the monitored list, or a scan result, is about.
+export function streamKeyOf(s) {
+  return `${s.platform.toLowerCase()}:${s.username.toLowerCase()}`;
+}
+
+// The last scan's results that are about the monitored list as it is now: a
+// channel removed, imported away or switched off since then is left out.
+// state.currentStatuses has more: an open cell of a removed channel still reads
+// its viewers, uptime and address there, and every scan covers it.
+export function visibleStatuses() {
+  const monitored = new Set(monitoredStreamers().map(streamKeyOf));
+  return state.currentStatuses.filter(s => isPlatformEnabled(s.platform) && monitored.has(streamKeyOf(s)));
+}
+
 export function isPlatformEnabled(platform) {
   const cfg = state.currentConfig;
   if (!cfg) return true;
@@ -128,7 +142,8 @@ export function streamUrl(platform, username, status) {
   const u = username.toLowerCase();
   switch (platform.toLowerCase()) {
     case 'twitch': return `https://www.twitch.tv/${u}`;
-    case 'kick': return `https://kick.com/${u}`;
+    // Kick's URL name can differ from the name it shows (main/kick-scan.js).
+    case 'kick': return status?.resolvedUrl || `https://kick.com/${u}`;
     case 'youtube': return `https://www.youtube.com/${u.startsWith('@') ? u : '@' + u}/live`;
     case 'rumble': return status?.resolvedUrl || `https://rumble.com/c/${u}`;
     default: return '';

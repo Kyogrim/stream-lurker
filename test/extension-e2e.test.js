@@ -24,7 +24,8 @@ function close(server) {
 // The real receiver, wired like main.js: signedOut maps a platform to its
 // refusal reason ('signed-out' or 'app-login'); a manual import clears it.
 // setCode is the app's New code button.
-async function startApp({ signedOut = {}, code = CODE } = {}) {
+// importer: answers instead of the one that accepts everything.
+async function startApp({ signedOut = {}, code = CODE, importer = null } = {}) {
   const imported = [];
   let port = 0;
   let pairingCode = code;
@@ -34,6 +35,7 @@ async function startApp({ signedOut = {}, code = CODE } = {}) {
     guard: rx.createPairingGuard(),
     importers: Object.fromEntries(PLATFORMS.map((p) => [p, async (cookies, { auto }) => {
       imported.push({ platform: p, auto, cookies });
+      if (importer) return importer(p);
       return { success: true, username: 'alice', cookiesSet: cookies.length };
     }])),
     isSignedOut: (p) => rx.autoSyncRefusalFor(signedOut[p] || null),
@@ -222,4 +224,27 @@ test('SIGNED_OUT end to end: the popup shows the app\'s reason, app-login includ
   const manual = await SL.postImport({ ...deps, port: app.port, code: CODE, platform: 'youtube', cookies: [{ name: 'SID', value: 'v', domain: '.youtube.com', path: '/' }] });
   assert.equal(manual.success, true);
   assert.equal(app.signedOut.youtube, undefined);
+});
+
+test('a Connect whose popup closed early, end to end: the worker learns how it went', async (t) => {
+  let finish;
+  const app = await startApp({ importer: () => new Promise((r) => { finish = r; }) });
+  t.after(() => close(app.server));
+  const findOptions = { ports: [app.port], timeoutMs: 2000 };
+  const storage = memoryStorage({ pairingCode: CODE, connectedPlatforms: [] });
+  for (const [answer, connected] of [[{ success: false, error: 'YouTube shows this session as signed out.' }, []], [{ success: true, cookiesSet: 1, username: 'alice' }, ['youtube']]]) {
+    finish = null;
+    // The popup's page is torn down, and its request with it.
+    const popup = new AbortController();
+    const connectId = await SL.startConnect({ ...deps, storage, now: () => Date.now() - 60_000 }, 'youtube');
+    const click = SL.postImport({ ...deps, fetch: (url, init) => fetch(url, { ...init, signal: popup.signal }), port: app.port, code: CODE, platform: 'youtube', cookies: [], connectId }).catch(() => 'closed');
+    while (!finish) await new Promise((r) => setTimeout(r, 5));
+    popup.abort();
+    assert.equal(await click, 'closed');
+    assert.deepEqual(await SL.settleConnects({ ...deps, storage, findOptions }), ['youtube']);
+    finish(answer);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(await SL.settleConnects({ ...deps, storage, findOptions }), []);
+    assert.deepEqual(storage.data.connectedPlatforms, connected);
+  }
 });

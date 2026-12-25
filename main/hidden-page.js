@@ -23,7 +23,11 @@ function isCrossDocumentMainFrameNavigation(details, legacyInPlace, legacyIsMain
 // load failed, the renderer died or hung, the document was replaced while the
 // script ran (a Cloudflare/Kasada reload, a redirect), or time ran out.
 // A navigation during the settle is fine: executeJavaScript runs in whatever
-// document is there once loading stops.
+// document is there once loading stops. So is one during the load, which
+// loadURL reports as ERR_ABORTED: YouTube reloads itself as /?themeRefresh=1
+// when the PREF cookie names the other light/dark theme (the extension copies
+// the browser's), and Kick reloads itself on a dead session_token. That used to
+// count as a failed load, so exactly those checks never got an answer.
 function runPageScript(win, {
   url, script, settleMs = 5000, deadlineMs = HIDDEN_PAGE_DEADLINE_MS, loadOptions, timers = defaultTimers,
 }) {
@@ -60,8 +64,22 @@ function runPageScript(win, {
       if (scriptStarted && isCrossDocumentMainFrameNavigation(details, legacyInPlace, legacyIsMainFrame)) finish(null);
     });
 
+    // Until the page that replaced the first one has a document. Not
+    // did-finish-load: it still fires for the replaced page after the abort.
+    // Not did-stop-loading alone: YouTube keeps loading for up to 30 s.
+    const replacementReady = () => new Promise((r) => {
+      listen('dom-ready', r);
+      listen('did-stop-loading', r);
+      if (!contents.isLoadingMainFrame()) r();
+    });
+
     (async () => {
-      await win.loadURL(url, loadOptions);
+      try {
+        await win.loadURL(url, loadOptions);
+      } catch (e) {
+        if (done || !e || e.code !== 'ERR_ABORTED') throw e;
+        await replacementReady();
+      }
       if (done) return null;
       await new Promise((r) => { settleTimer = timers.setTimeout(r, settleMs); });
       if (done) return null;

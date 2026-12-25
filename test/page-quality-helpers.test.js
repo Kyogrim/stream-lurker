@@ -161,6 +161,42 @@ test('a pick that never takes is retried, then counted toward the give-up', () =
   assert.equal(done.log, 'Quality set to 160p on /chan.');
 });
 
+test('cells#3: with no new frames a pending pick is neither failed nor retried, and the wait starts over', () => {
+  const st0 = m.qualityRecord(m.qualityStep(null, obs()).st, { picked: { label: '160p', height: 160, checked: false } }, 1_000_000).st;
+  // A minute in a cell nobody is looking at: 1080 is the height before the pick.
+  let st = st0;
+  let t = 1_003_000;
+  for (; t <= 1_063_000; t += 3000) {
+    const r = m.qualityStep(st, obs({ now: t, decoding: false }));
+    assert.equal(r.action, 'idle');
+    assert.equal(r.log, '');
+    assert.notEqual(r.st.pending, st.pending, 'state is copied, not mutated');
+    st = r.st;
+  }
+  assert.equal(st.attempts, 1);
+  assert.equal(st0.pending.at, 1_000_000);
+  // Frames again, still 1080: the player gets its 20 s from here, then fails as before.
+  assert.equal(m.qualityStep(st, obs({ now: t + 15_000, decoding: true })).action, 'idle');
+  const late = m.qualityStep(st, obs({ now: t + 21_000, decoding: true }));
+  assert.equal(late.action, 'attempt');
+  assert.match(late.log, /the player stayed at 1080p after picking 160p/);
+  // Or the pick shows, which needs no fresh frame to believe.
+  assert.equal(m.qualityStep(st, obs({ now: t, videoHeight: 160, decoding: false })).action, 'resolved');
+});
+
+test('inject#1: a menu that cannot open costs no attempt, and the budget resumes where it was', () => {
+  let st = m.qualityRecord(m.qualityStep(null, obs()).st, { fail: 'x' }, 1_000_000).st;
+  for (let t = 1_015_000; t < 4_600_000; t += 3000) {
+    const r = m.qualityStep(st, obs({ now: t, menuStuck: true }));
+    assert.equal(r.action, 'idle');
+    st = r.st;
+  }
+  assert.equal(st.attempts, 1);
+  const r = m.qualityStep(st, obs({ now: 4_600_000, menuStuck: false }));
+  assert.equal(r.action, 'attempt');
+  assert.equal(r.st.attempts, 2);
+});
+
 test('a source pick or a source-only channel resolves without a height match', () => {
   let s = m.qualityStep(null, obs({ quality: 'source', videoHeight: 480 }));
   let st = m.qualityRecord(s.st, { picked: { label: '1080p60', height: null, checked: false } }, 1_000_000).st;

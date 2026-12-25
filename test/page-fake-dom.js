@@ -117,6 +117,7 @@ class FakeEvent {
 class FakeMouseEvent extends FakeEvent {}
 class FakePointerEvent extends FakeMouseEvent {}
 class FakeKeyboardEvent extends FakeEvent {}
+class FakeAnimationEvent extends FakeEvent {}
 
 class EventTargetish {
   constructor() { this._listeners = new Map(); }
@@ -362,7 +363,7 @@ function makePage({ host, pathname = '/', width = 1280, height = 720 } = {}) {
   const windowEvents = new EventTargetish();
   const ctx = {
     document: doc,
-    location: { host, pathname, href: `https://${host}${pathname}` },
+    location: { host, hostname: host, pathname, href: `https://${host}${pathname}` },
     innerWidth: width,
     innerHeight: height,
     console: {
@@ -380,6 +381,8 @@ function makePage({ host, pathname = '/', width = 1280, height = 720 } = {}) {
     MouseEvent: FakeMouseEvent,
     PointerEvent: FakePointerEvent,
     KeyboardEvent: FakeKeyboardEvent,
+    AnimationEvent: FakeAnimationEvent,
+    getComputedStyle: (el) => el.style,
     localStorage: {
       getItem: (k) => (store.has(k) ? store.get(k) : null),
       setItem: (k, v) => { store.set(k, String(v)); },

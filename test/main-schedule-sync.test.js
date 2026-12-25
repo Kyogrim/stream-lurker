@@ -4,9 +4,11 @@
 // their JSON strings (F81). Run: npm test
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const {
   createScheduleSync, parseTwitchSchedule, parseYoutubeSchedule, failureSummary, SCHEDULE_CONCURRENCY,
-  MAX_TITLE, twitchScheduleFailure, streamerKey, inCalendarWindow, mergeSchedules, shouldStoreSchedule,
+  MAX_TITLE, twitchWeekVariables, twitchScheduleFailure, streamerKey, inCalendarWindow, mergeSchedules, shouldStoreSchedule,
 } = require('../main/schedule-sync');
 const { extractYtVideoTitle, parseYoutubeLivePage } = require('../main/youtube-live');
 
@@ -171,7 +173,7 @@ test('F81: no title, a bad escape, or a title only far past videoDetails falls b
 });
 
 test('F81: the scanner\'s live title uses the same decoding', () => {
-  const html = `<link rel="canonical" href="https://www.youtube.com/watch?v=abcdefghijk"><script>{"videoDetails":{"videoId":"abcdefghijk","title":"Tom \\u0026 Jerry \\"live\\" {24/7}","isLiveContent":true},"viewCount":"12"}</script>`;
+  const html = `<link rel="canonical" href="https://www.youtube.com/watch?v=abcdefghijk"><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abcdefghijk","title":"Tom \\u0026 Jerry \\"live\\" {24/7}","isLiveContent":true},"viewCount":"12"}</script>`;
   assert.equal(parseYoutubeLivePage(html).title, 'Tom & Jerry "live" {24/7}');
 });
 
@@ -219,7 +221,25 @@ test('G4.5: one streamer failing keeps its old events; the others are replaced',
   assert.equal(shouldStoreSchedule(result), true);
   assert.deepEqual(result.events.map(e => e.id).sort(), ['a-new', 'b-old', 'c-old']);
   assert.ok(logs.some(l => /Sync failed for 2 streamers, kept previous schedule for them\./.test(l)), logs.join('\n'));
-  assert.ok(logs.some(l => /YouTube schedules failed for 1 of 1 streamer: Chan \(not a YouTube channel page\)/.test(l)), logs.join('\n'));
+  assert.ok(logs.some(l => /YouTube schedules failed for 1 of 1 streamer: Chan \(YouTube sent its cookie consent page\)/.test(l)), logs.join('\n'));
+});
+
+test('config#2: what is stored goes by the channels and the calendar as they are once the answers are in', async () => {
+  const answers = { 'twitch:both': 500, 'twitch:gone': twitchBody('gone', [seg('gone-new')]), 'twitch:kept': twitchBody('kept', [seg('kept-new')]), 'youtube:@lost': 503 };
+  const asked = { twitch: ['both', 'gone', 'kept'], youtube: ['@lost'], previous: [stored('twitch', 'both', 'both-before'), stored('youtube', 'lost', 'lost-before')] };
+  // Imported while the requests were out: "gone" and "@lost" are off the list,
+  // "new" is on it, and it comes with a calendar of its own.
+  const latest = {
+    twitch: ['Kept', 'BOTH', 'new'], youtube: ['fresh'],
+    previous: ['both', 'kept', 'new', 'nobody'].map(u => stored('twitch', u, `${u}-imported`)).concat(stored('youtube', '@Fresh', 'fresh-imported')),
+  };
+  const result = await syncWith(answers).syncSchedules({ ...asked, current: () => latest, now: NOW });
+  assert.deepEqual(result.events.map(e => e.id).sort(), ['both-imported', 'fresh-imported', 'kept-new', 'new-imported']);
+  assert.equal(shouldStoreSchedule(result), true);
+  // Nothing changed meanwhile: as without it.
+  const same = await syncWith(answers).syncSchedules({ ...asked, current: () => asked, now: NOW });
+  assert.deepEqual(same.events, (await syncWith(answers).syncSchedules({ ...asked, now: NOW })).events);
+  assert.deepEqual(same.events.map(e => e.id).sort(), ['both-before', 'gone-new', 'kept-new', 'lost-before']);
 });
 
 test('G4.5: a GQL 200 with errors is a failure; an unknown user or no segments is a real empty schedule', async () => {
@@ -246,6 +266,26 @@ test('G4.5: a YouTube channel page with nothing scheduled is empty; a consent or
   const result = await sync.syncSchedules({ youtube: ['empty', 'consent', 'up'], previous, now: NOW });
   assert.deepEqual(result.failed, ['youtube:consent']);
   assert.deepEqual(result.events.map(e => e.id).sort(), ['c-old', `yt-up-${SOON_SEC}`]);
+});
+
+test('6: the YouTube request answers the cookie question, so an EU address gets the channel page', async () => {
+  // As YouTube treats a request from the EU: the page itself only with an
+  // answered SOCS cookie, which reaches it from the header only when the
+  // stored cookies are left out.
+  const inits = [];
+  const sync = createScheduleSync({
+    fetch: async (url, init) => {
+      inits.push(init);
+      const answered = init.credentials === 'omit' && /SOCS=CAE=/.test((init.headers || {}).Cookie || '');
+      return response(200, answered ? ytUpcoming(SOON_SEC) : CONSENT_PAGE);
+    },
+    userAgent: () => 'UA', clientId: 'cid', runParallel, log: () => {}, timeoutMs: 50,
+  });
+  const result = await sync.syncSchedules({ youtube: ['up'], now: NOW });
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.events.map(e => e.id), [`yt-up-${SOON_SEC}`]);
+  assert.equal(inits.length, 1);
+  assert.equal(inits[0].headers['User-Agent'], 'UA');
 });
 
 test('G4.5: with no Twitch or YouTube streamers left, the sync stores an empty list', async () => {
@@ -318,4 +358,75 @@ test('streamerKey: platform plus lowercased name, a YouTube @ optional', () => {
   assert.equal(streamerKey('youtube', '@Chan'), streamerKey('youtube', 'chan'));
   assert.notEqual(streamerKey('twitch', '@x'), streamerKey('twitch', 'x'), 'only YouTube names carry an optional @');
   assert.equal(streamerKey('kick', null), 'kick:');
+});
+
+// ── Audit 40: the Twitch week is the calendar's week, not Sunday to Saturday ──
+
+// What Twitch answers for a channel that streams every day at 18:00 UTC:
+// without arguments its own Sunday to Saturday week (UTC here), with them the
+// 168 hours from the last `startingWeekday` midnight, at `utcOffsetMinutes`,
+// at or before `relativeDate`. The rule was measured against gql.twitch.tv.
+function dailyChannel(now) {
+  const DAY = 24 * 60 * 60 * 1000;
+  const NAMES = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+  return ({ variables, query }) => {
+    const uses = (name) => new RegExp(`segments\\([^)]*\\b${name}: \\$${name}\\b`).test(query);
+    const rolling = ['startingWeekday', 'utcOffsetMinutes', 'relativeDate'].every(uses);
+    const offsetMs = rolling ? variables.utcOffsetMinutes * 60000 : 0;
+    const from = new Date((rolling ? Date.parse(variables.relativeDate) : now.getTime()) + offsetMs);
+    const back = (from.getUTCDay() - (rolling ? NAMES.indexOf(variables.startingWeekday) : 0) + 7) % 7;
+    const start = Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate() - back) - offsetMs;
+    const segments = [];
+    for (let at = Date.UTC(2026, 8, 1, 18); at < start + 7 * DAY; at += DAY) {
+      if (at >= start) segments.push({ id: new Date(at).toISOString().slice(0, 10), startAt: new Date(at).toISOString(), endAt: null, title: 'daily', isCancelled: false });
+    }
+    return segments;
+  };
+}
+
+test('audit 40: a Friday sync fills all seven days, the next Thursday included', async () => {
+  const friday = new Date(2026, 11, 25, 12); // local noon, in whatever zone the tests run
+  const answer = dailyChannel(friday);
+  const bodies = [];
+  const sync = createScheduleSync({
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body);
+      bodies.push(body);
+      return response(200, twitchBody('x', answer(body[0])));
+    },
+    userAgent: 'UA', clientId: 'cid', runParallel,
+  });
+  let reads = 0;
+  // A clock that jumps two days on every read after the first: the whole sync,
+  // requests and merge, works from one reading.
+  const now = () => new Date(friday.getTime() + 48 * 3600 * 1000 * reads++);
+  const { events } = await sync.syncSchedules({ twitch: ['a', 'b'], now });
+  assert.equal(reads, 1);
+  const days = events.filter(e => e.streamer === 'a').map(e => new Date(e.startAt).getDate());
+  assert.deepEqual(days, [25, 26, 27, 28, 29, 30, 31]);
+  assert.equal(events.length, 14);
+  // One operation per request: in a batch, Twitch answers the first schedule
+  // query and returns the rest empty.
+  assert.deepEqual(bodies.map(b => b.length), [1, 1]);
+  const asSent = (v) => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(bodies[0][0].variables, asSent({ channelLogin: 'a', ...twitchWeekVariables(friday) }));
+});
+
+test('audit 40: weekday and offset follow the local day, wherever the PC is', () => {
+  // TZ applies per process, so each zone gets its own.
+  const inZone = (tz, iso) => {
+    const code = `const { twitchWeekVariables } = require(process.argv[1]); console.log(JSON.stringify(twitchWeekVariables(new Date(process.argv[2]))));`;
+    const r = spawnSync(process.execPath, ['-e', code, path.join(__dirname, '..', 'main', 'schedule-sync.js'), iso], { env: { ...process.env, TZ: tz }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const cases = [
+    ['America/Los_Angeles', '2026-12-27T03:00:00Z', 'SATURDAY', -480], // Sat 19:00, already Sunday in UTC
+    ['Asia/Tokyo', '2026-12-26T23:00:00Z', 'SUNDAY', 540],             // Sun 08:00, still Saturday in UTC
+    ['America/Chicago', '2027-03-14T06:30:00Z', 'SUNDAY', -360],       // 00:30, before the clocks change
+    ['America/Chicago', '2027-03-14T17:00:00Z', 'SUNDAY', -300],       // noon, after
+  ];
+  for (const [tz, iso, startingWeekday, utcOffsetMinutes] of cases) {
+    assert.deepEqual(inZone(tz, iso), { startingWeekday, utcOffsetMinutes, relativeDate: new Date(iso).toISOString() }, `${tz} ${iso}`);
+  }
 });

@@ -33,8 +33,13 @@ function sameAccountName(a, b) {
 // kick_session is Laravel's per-visitor cookie: every logged-out visitor, and
 // every Kick stream cell, gets one. Matching on the substring "session" also
 // hits that, and the staff-only impersonate_session_token.
+function kickTokenIn(cookies) {
+  const cookie = (cookies || []).find(c => c && c.name === 'session_token' && typeof c.value === 'string' && c.value.length > 0);
+  return cookie ? cookie.value : '';
+}
+
 function hasKickSessionToken(cookies) {
-  return (cookies || []).some(c => c && c.name === 'session_token' && typeof c.value === 'string' && c.value.length > 0);
+  return kickTokenIn(cookies) !== '';
 }
 
 // The Google sign-in identifiers that only change on a new sign-in. The
@@ -43,10 +48,10 @@ function hasKickSessionToken(cookies) {
 const YOUTUBE_STABLE_AUTH_COOKIE = /^(SID|HSID|SSID|APISID|SAPISID|__Secure-[13]PSID|__Secure-[13]PAPISID)$/;
 
 // Identifies one set of Google session cookies without storing them: a short
-// hash, recorded when YouTube confirms that set is signed out. Any new cookies
-// (an extension re-sync, a paste, a real sign-in) hash differently, so the
-// marker clears itself however they arrived. null when there is nothing to
-// fingerprint.
+// hash, recorded when YouTube confirms that set is signed out. That it was
+// recorded at all is what counts afterwards: YouTube's page deletes half of a
+// session it refuses, so the same dead one hashes differently once a re-sync
+// has written it again. null when there is nothing to fingerprint.
 function youtubeAuthFingerprint(cookies) {
   const parts = new Set();
   for (const c of cookies || []) {
@@ -116,21 +121,24 @@ function createAccountEpochs() {
   };
 }
 
-// Counts, per platform, the moments the extension's automatic re-sync was
-// switched off (a sign-out, a login made in the app). The receiver checks that
-// state when a request arrives, but an import then awaits Twitch's account
-// check, a probe page and every cookie write, and a Sign Out clicked meanwhile
-// used to be undone by the import finishing (F53). An automatic import takes a
-// ticket first and asks valid() before it writes, before every cookie it
-// removes or sets, and again before it saves the account; a manual import (a
-// click in the extension) is always valid.
+// Counts, per platform, the moments a running import lost its right to go on: a
+// sign-out, a login made in the app, a sign-in by hand taking the platform over.
+// The receiver checks what is switched off when a request arrives, but an import
+// then awaits Twitch's account check, a probe page and every cookie write, and a
+// Sign Out clicked meanwhile used to be undone by the import finishing (F53). An
+// import takes a ticket first and asks valid() before it writes, before every
+// cookie it removes or sets, and again before it saves the account. Only an
+// automatic one can be blocked: a click or a paste is the user deciding, and is
+// stopped by what they do after it, never by what was switched off before.
+// claim(): this import takes the platform over, so every other one running for
+// it ends and it goes on.
 function createSyncTickets() {
   const counts = new Map();
   const current = (p) => counts.get(p) || 0;
   return {
     bump(platform) { counts.set(platform, current(platform) + 1); },
     take(platform, { auto, isBlocked }) {
-      const at = current(platform);
+      let at = current(platform);
       // Once false, false for good. An import that stopped part way through
       // its cookie writes must go on to undo; if the block that stopped it
       // had lifted by its next check (a paste that failed), it would save
@@ -138,12 +146,70 @@ function createSyncTickets() {
       let lost = false;
       return {
         valid: () => {
-          if (!auto) return true;
-          if (!lost && (isBlocked(platform) || current(platform) !== at)) lost = true;
+          if (!lost && ((auto && isBlocked(platform)) || current(platform) !== at)) lost = true;
           return !lost;
+        },
+        claim: () => {
+          at = current(platform) + 1;
+          counts.set(platform, at);
         },
       };
     },
+  };
+}
+
+// Longer than a sign-in by hand can take: two pages of 45 s (hidden-page.js)
+// and the cookie writes around them.
+const MANUAL_IMPORT_MAX_MS = 3 * 60 * 1000;
+// Counted in steps, so a PC that sleeps through one of them uses up that step
+// only, not the time a check still needs after it wakes.
+const MANUAL_IMPORT_STEP_MS = 15 * 1000;
+const defaultTimers = { setTimeout, clearTimeout };
+
+// One sign-in by hand at a time per platform: a Connect click in the extension
+// or a paste. It tries its cookies in the jar and puts the previous ones back
+// when the platform refuses them, so a second one that started meanwhile took
+// the first one's cookies for the previous session and restored those, or had
+// its own wiped by the first one's restore. The extension's popup closes as soon
+// as it loses focus while the import goes on here, so a second click is easy.
+// begin() gives the hold, or null while another one runs. Between claim() and
+// end() the jar holds cookies on trial (onTrial): re-syncs stay out and health
+// checks do not judge the account by them. An import that never ends (Chromium
+// drops a cookie call for good when its network service crashes) lets go after
+// MANUAL_IMPORT_MAX_MS, and onAbandoned(platform) takes its right to write away.
+function createManualImports({
+  onAbandoned = () => {}, timers = defaultTimers, maxMs = MANUAL_IMPORT_MAX_MS, stepMs = MANUAL_IMPORT_STEP_MS,
+} = {}) {
+  const running = new Map(); // platform -> its hold
+  const onTrial = (platform) => running.has(platform) && running.get(platform).claimed;
+  return {
+    begin(platform) {
+      if (running.has(platform)) return null;
+      let left = maxMs;
+      let timer = null;
+      const hold = {
+        claimed: false,
+        claim() { hold.claimed = true; },
+        get current() { return running.get(platform) === hold; },
+        end() {
+          timers.clearTimeout(timer);
+          if (hold.current) running.delete(platform);
+        },
+      };
+      const step = () => {
+        left -= stepMs;
+        if (left > 0) { timer = timers.setTimeout(step, stepMs); return; }
+        hold.end();
+        onAbandoned(platform);
+      };
+      running.set(platform, hold);
+      timer = timers.setTimeout(step, stepMs);
+      return hold;
+    },
+    onTrial,
+    running: (platform) => running.has(platform),
+    // Whether an import other than `hold`'s now has its cookies in the jar.
+    takenFrom: (platform, hold) => onTrial(platform) && running.get(platform) !== hold,
   };
 }
 
@@ -155,10 +221,13 @@ module.exports = {
   placeholderName,
   isPlaceholderName,
   sameAccountName,
+  kickTokenIn,
   hasKickSessionToken,
   youtubeAuthFingerprint,
   isNewYouTubeSignIn,
   youtubeRenameDecision,
   createAccountEpochs,
   createSyncTickets,
+  MANUAL_IMPORT_MAX_MS,
+  createManualImports,
 };

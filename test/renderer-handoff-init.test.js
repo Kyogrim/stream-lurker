@@ -12,6 +12,8 @@
 //   F83   the dead portal refresh buttons are gone
 //   F32   init logs no whole config or state objects
 //   22    a rejected Scan Now still gives the button back
+//   8-D8  the playback watch is running once the dashboard has started
+//   5-D3  a dashboard loaded again knows which streams are in a pop-out window
 // Run: node --test test/renderer-handoff-init.test.js
 
 'use strict';
@@ -71,6 +73,8 @@ test('G4.8 + F77: one boot of the dashboard against a main with three open strea
   const statuses = [
     { platform: 'twitch', username: 'Alpha', isLive: true, viewerCount: 1234, title: 'hi', category: 'Just Chatting', liveSince: new Date(Date.now() - 3600e3).toISOString() },
     { platform: 'twitch', username: 'offline', isLive: false },
+    { platform: 'kick', username: 'beta', isLive: false },
+    { platform: 'youtube', username: '@Gamma', isLive: false },
   ];
 
   const registered = new Set();
@@ -118,7 +122,7 @@ test('G4.8 + F77: one boot of the dashboard against a main with three open strea
   // The monitor grid shows the scan's answer, not placeholders.
   assert.doesNotMatch(grid.textContent, /Checking\.\.\./, 'no "Checking..." cards after a reload');
   const cards = grid.querySelectorAll('.stream-card');
-  assert.equal(cards.length, 2);
+  assert.equal(cards.length, 4);
   assert.ok(cards[0].classList.contains('live-twitch'), cards[0].className);
   assert.match(cards[0].textContent, /1\.2K Lurkers/);
 
@@ -142,6 +146,21 @@ test('G4.8 + F77: one boot of the dashboard against a main with three open strea
   for (const args of consoleCalls) {
     for (const a of args) assert.ok(a === null || typeof a !== 'object', `console got an object: ${String(args[0])}`);
   }
+
+  // 8-D8: everything that brings a dead player back hangs on one line of
+  // renderer.js. A look at an open cell reaches main as a report.
+  const { PLAYBACK_POLL_MS } = await import(pathToFileURL(path.join(ROOT, 'src/playback-watch.js')).href);
+  const video = { t: 5, rs: 4, paused: false, ended: false, muted: false, ahead: 3 };
+  Object.assign(doc.getElementById('grid-cell-twitch-alpha').querySelector('webview'), {
+    isCrashed: () => false,
+    isLoadingMainFrame: () => false,
+    getURL: () => 'https://www.twitch.tv/alpha',
+    executeJavaScript: () => Promise.resolve({ doc: 1, videos: [video], main: video, player: 'playing' }),
+  });
+  t.mock.timers.tick(PLAYBACK_POLL_MS);
+  await flush();
+  const reports = invoked.filter(c => c[0] === 'reportPlayback').map(c => c[1]);
+  assert.deepEqual(reports, [[{ key: 'twitch:alpha', state: 'starting' }]], 'renderer.js starts the playback watch');
 
   // 22: forceScan now waits for the real scan; a rejection must not leave
   // the button stuck on "Scanning...".
@@ -286,6 +305,21 @@ test('r2-11: streams main opens or closes while the dashboard boots are all acco
   // After the restore, stream events sync at once again.
   listeners.onOpenStreamTab({ platform: 'twitch', username: 'Next' });
   assert.deepEqual(syncs().at(-1), ['kick:beta', 'twitch:alpha', 'twitch:late', 'twitch:next']);
+  // A refresh reaches its own cell and leaves the open list alone (finding 8).
+  const loads = {};
+  for (const id of cells()) doc.getElementById(id).querySelector('webview').loadURL = (u) => { (loads[id] ||= []).push(u); return Promise.resolve(); };
+  const syncCount = syncs().length;
+  listeners.onRefreshStreamTab({ platform: 'twitch', username: 'late' });
+  await flush();
+  assert.deepEqual(loads, { 'grid-cell-twitch-late': ['https://www.twitch.tv/late'] });
+  assert.equal(syncs().length, syncCount);
+  // It comes with the video it is for: a page that is on it is left alone.
+  Object.assign(doc.getElementById('grid-cell-twitch-late').querySelector('webview'), {
+    isCrashed: () => false, isLoadingMainFrame: () => false, executeJavaScript: () => Promise.resolve('BBBBBBBBBBB'),
+  });
+  listeners.onRefreshStreamTab({ platform: 'twitch', username: 'late', videoId: 'BBBBBBBBBBB' });
+  await flush();
+  assert.equal(loads['grid-cell-twitch-late'].length, 1);
   listeners.onCloseStreamTab({ platform: 'kick', username: 'beta' });
   assert.deepEqual(syncs().at(-1), ['twitch:alpha', 'twitch:late', 'twitch:next']);
   listeners.onCloseAllStreamTabs();
@@ -392,6 +426,74 @@ test('G4.8: a scan that finishes while the dashboard boots still reaches the scr
   listeners.onStatusUpdate([{ ...scan[0], isLive: false }, scan[1]]);
   assert.equal(String(liveCount.textContent), '0');
   assert.equal(grid.querySelectorAll('.stream-card.live-twitch').length, 0);
+});
+
+test('5-D3: a dashboard loaded again after a crash knows which streams are popped out', async (t) => {
+  // A fifth boot. Three windows outlived the last page; one of them closes
+  // while this one is starting, after main has said that it is open.
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  Object.defineProperty(FakeElement.prototype, 'isConnected', {
+    configurable: true,
+    get() { for (let n = this; n; n = n.parentNode) if (n.tagName === 'HTML') return true; return false; },
+  });
+  const click = FakeElement.prototype.click;
+  FakeElement.prototype.click = function () { this.dispatch('click'); };
+  t.after(() => { FakeElement.prototype.click = click; });
+  globalThis.ResizeObserver = class { observe() {} unobserve() {} };
+  globalThis.CSS = { escape: s => String(s).replace(/["\\]/g, '\\$&') };
+  globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+  const doc = createDocument();
+  doc.querySelector = (qs => sel => (/:/.test(sel) ? null : qs(sel)))(doc.querySelector);
+  doc.querySelectorAll = (qsa => sel => (/:/.test(sel) ? [] : qsa(sel)))(doc.querySelectorAll);
+  doc.readyState = 'complete';
+  doc.hasFocus = () => false;
+  doc.add('div', 'active-lurk-tabs');
+  doc.add('div', 'multi-lurk-grid', 'multi-lurk-grid');
+  doc.add('section', 'tab-multi-lurk', 'tab-content');
+  doc.add('section', 'tab-dashboard', 'tab-content active');
+  globalThis.document = doc;
+
+  const open = ['twitch:floating', 'kick:closing', 'youtube:@both', 'twitch:plain'];
+  const listeners = {};
+  const invoked = [];
+  let statusReads = 0;
+  globalThis.window = {
+    api: new Proxy({}, {
+      get(_, name) {
+        if (typeof name !== 'string') return undefined;
+        if (/^on[A-Z]/.test(name)) return (fn) => { listeners[name] = fn; };
+        return (...args) => {
+          invoked.push([name, ...args]);
+          if (name === 'getConfig') return Promise.resolve({ streamers: [{ platform: 'twitch', username: 'Floating' }], watchTime: { streamers: {} }, accounts: {}, extensions: [], calendarEvents: [], syncedCalendarEvents: [] });
+          if (name === 'getActiveContainers') return Promise.resolve(open);
+          if (name === 'getPoppedOutStreams') return Promise.resolve(['twitch:floating', 'kick:closing', 'youtube:@both', 'twitch:not-open']);
+          if (name === 'getStatuses' && ++statusReads === 2) listeners.onStreamPopoutClosed({ platform: 'kick', username: 'Closing' });
+          return Promise.resolve([]);
+        };
+      },
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const saved = { log: console.log, error: console.error, warn: console.warn };
+  console.log = () => {};
+  console.error = () => {};
+  console.warn = () => {};
+  t.after(() => Object.assign(console, saved));
+
+  await import(`${pathToFileURL(path.join(ROOT, 'renderer.js')).href}?fifth-boot`);
+  await flush();
+
+  const state = () => Object.fromEntries(doc.querySelectorAll('#multi-lurk-grid .stream-grid-cell').map(c => [
+    `${c.dataset.platform}:${c.dataset.username}`, [c.dataset.poppedOut === 'true', c.dataset.ghostMode === 'true', c.querySelector('.popout-btn').classList.contains('active')],
+  ]));
+  const [poppedOut, plain] = [[true, true, true], [false, false, false]];
+  assert.deepEqual(state(), { 'twitch:Floating': poppedOut, 'kick:closing': plain, 'youtube:@both': poppedOut, 'twitch:plain': plain });
+  assert.equal(invoked.filter(c => c[0] === 'updateActiveTabs').length, 1, 'still told to main in one pass');
+  // The windows close later on.
+  listeners.onStreamPopoutClosed({ platform: 'twitch', username: 'Floating' });
+  listeners.onStreamPopoutClosed({ platform: 'youtube', username: '@both' });
+  assert.ok(Object.values(state()).every(s => !s.some(Boolean)), JSON.stringify(state()));
 });
 
 test('F83: the portal refresh buttons are gone from renderer.js and index.html', () => {

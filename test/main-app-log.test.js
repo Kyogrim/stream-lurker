@@ -11,8 +11,13 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { createFatalReporter, createLoadGuard, describeError, formatConsoleMessage } = require('../main/app-log');
 
+const madeDirs = [];
+test.after(() => { for (const d of madeDirs) fs.rmSync(d, { recursive: true, force: true }); });
+
 function tempFile() {
-  return path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sl-app-log-')), 'logs', 'main-errors.log');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sl-app-log-'));
+  madeDirs.push(dir);
+  return path.join(dir, 'logs', 'main-errors.log');
 }
 
 test('records to the log, the console and the file', () => {

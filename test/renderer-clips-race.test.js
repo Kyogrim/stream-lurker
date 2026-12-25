@@ -1,4 +1,5 @@
-// F92: a slower, older clips fetch must never paint over a newer one. Runs the
+// F92: a slower, older clips fetch must never paint over a newer one.
+// Audit 74: a check that failed is never shown as "no clips found". Runs the
 // real src/clips.js on the fake DOM from renderer-fake-dom.js with a fetch the
 // test releases by hand.
 // Run: node --test test/renderer-clips-race.test.js
@@ -41,6 +42,7 @@ globalThis.fetch = (url, opts) => new Promise((resolve, reject) => {
     period: /period: (\w+)/.exec(body.query)[1],
     signal: opts.signal,
     answer: (titles) => resolve({ json: async () => [{ data: { user: { clips: { edges: titles.map((title, i) => ({ node: { id: `${req.period}-${title}`, title, viewCount: 100 - i, createdAt: new Date(2026, 0, 1 + i).toISOString() } })) } } } }] }),
+    respond: (response) => resolve(response),
     fail: (err) => reject(err),
   };
   if (honourAbort) opts.signal?.addEventListener('abort', () => reject(opts.signal.reason));
@@ -160,5 +162,67 @@ test('F92: the current run still reports its own failures, and requests carry a 
   take('b').answer(['only-b']);
   await run;
   assert.deepEqual(shown(), ['only-b']);
-  assert.deepEqual(logs(), ['[Clips] Failed to fetch clips for a: network down', '[Clips] Loaded 1 trending clips.']);
+  assert.deepEqual(logs(), ['[Clips] Failed to fetch clips for a: network down', '[Clips] Loaded 1 trending clips; 1 of 2 streamers could not be checked.']);
+});
+
+// ── Audit 74: a failed check is not "no clips" ──────────────────────────────
+
+const json = (status, body) => ({ ok: status < 400, status, json: async () => (typeof body === 'string' ? JSON.parse(body) : body) });
+const UNREACHABLE = 'Could not reach Twitch. Check your connection and click Refresh.';
+const EMPTY = 'No trending clips found for your monitored streamers.';
+const noClips = [{ data: { user: { clips: { edges: [] } } } }];
+
+// Refreshes with streamers a and b, answering each from `replies`: an Error
+// rejects the request, anything else is the response.
+async function refreshWith(replies) {
+  reset();
+  const run = refresh.dispatch('click');
+  for (const login of ['a', 'b']) {
+    const req = take(login);
+    if (replies[login] instanceof Error) req.fail(replies[login]); else req.respond(replies[login]);
+    await flush();
+  }
+  await run;
+  return grid.textContent.trim();
+}
+
+test('audit 74: when every request fails the grid says so, whatever kind of failure it was', T, async () => {
+  const failures = {
+    offline: [new TypeError('Failed to fetch'), 'Failed to fetch'],
+    'HTTP error with a JSON body': [json(503, [{ data: { user: null } }]), 'HTTP 503'],
+    'HTTP error with an HTML body': [json(502, '<html>Bad gateway</html>'), 'HTTP 502'],
+    'GraphQL refusal': [json(200, [{ errors: [{ message: 'service timeout' }], data: { user: null } }]), 'Twitch refused the query (service timeout)'],
+    'not a batch answer': [json(200, { error: 'Bad Request' }), 'unexpected answer'],
+  };
+  for (const [kind, [reply, reason]] of Object.entries(failures)) {
+    assert.equal(await refreshWith({ a: reply, b: reply }), UNREACHABLE, kind);
+    assert.deepEqual(logs(), ['a', 'b'].map(l => `[Clips] Failed to fetch clips for ${l}: ${reason}`), kind);
+  }
+});
+
+test('audit 74: channels that really have no clips, or no longer exist, still read as empty', T, async () => {
+  assert.equal(await refreshWith({ a: json(200, noClips), b: json(200, [{ data: { user: null } }]) }), EMPTY);
+  assert.deepEqual(logs(), []);
+});
+
+test('audit 74: with some failures the count is given, and clips beside an error are kept', T, async () => {
+  assert.equal(await refreshWith({ a: json(200, noClips), b: json(500, {}) }), 'No trending clips found; 1 of 2 streamers could not be checked.');
+  const partial = [{ errors: [{ message: 'one field failed' }], data: { user: { clips: { edges: [{ node: { id: 'c', title: 'kept', viewCount: 1 } }] } } } }];
+  await refreshWith({ a: json(200, partial), b: json(200, noClips) });
+  assert.deepEqual(shown(), ['kept']);
+  assert.deepEqual(logs(), ['[Clips] Loaded 1 trending clips.']);
+});
+
+test('audit 74: a superseded run that fails neither writes nor counts', T, async () => {
+  reset(['a']);
+  const first = refresh.dispatch('click');
+  const old = take('a');
+  const second = refresh.dispatch('click');
+  old.respond(json(503, {}));
+  await first;
+  assert.match(grid.textContent, /Fetching trending clips/);
+  take('a').answer([]);
+  await second;
+  assert.equal(grid.textContent.trim(), EMPTY);
+  assert.deepEqual(logs(), []);
 });

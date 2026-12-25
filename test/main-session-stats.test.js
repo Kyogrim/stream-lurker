@@ -4,7 +4,7 @@
 // inflated records are repaired. Run: npm test
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { MINUTE_MS, GLOBAL_LONGEST_KEY, sessionLengthMs, capLongestSessions } = require('../main/session-stats');
+const { MINUTE_MS, GLOBAL_LONGEST_KEY, sessionLengthMs, creditMinute, capLongestSessions } = require('../main/session-stats');
 
 const T0 = Date.UTC(2026, 8, 27);
 const HOUR = 60 * MINUTE_MS;
@@ -22,6 +22,28 @@ test('uncredited sessions (dead dashboard, stale liveness) are zero; a missing c
   assert.equal(sessionLengthMs({ startMs: T0, endMs: T0 + HOUR, creditedMinutes: 0 }), 0);
   assert.equal(sessionLengthMs({ startMs: T0, endMs: T0 + HOUR, creditedMinutes: undefined }), 0);
   assert.equal(sessionLengthMs({ startMs: T0, endMs: T0 - 5, creditedMinutes: 3 }), 0, 'clock stepped back');
+});
+
+test('finding 42: every credited minute moves "Last Lurked", not only the opening of the stream', () => {
+  const wt = {
+    streamers: { 'twitch:a': 10, 'kick:b': 4 },
+    platforms: { twitch: 10, kick: 4, youtube: 0, rumble: 0 },
+    streamerLastSeen: { 'twitch:a': T0 - 72 * HOUR, 'kick:b': T0 },
+  };
+  for (let i = 1; i <= 3; i++) creditMinute(wt, 'twitch:a', T0 + i * MINUTE_MS);
+  assert.deepEqual(wt, {
+    streamers: { 'twitch:a': 13, 'kick:b': 4 },
+    platforms: { twitch: 13, kick: 4, youtube: 0, rumble: 0 },
+    streamerLastSeen: { 'twitch:a': T0 + 3 * MINUTE_MS, 'kick:b': T0 },
+  });
+  // A config from before any of these maps, and a name with a colon in it.
+  const old = {};
+  creditMinute(old, 'youtube:@a:b', T0);
+  assert.deepEqual(old, {
+    streamers: { 'youtube:@a:b': 1 },
+    platforms: { twitch: 0, kick: 0, youtube: 1, rumble: 0 },
+    streamerLastSeen: { 'youtube:@a:b': T0 },
+  });
 });
 
 test('capLongestSessions lowers only records longer than the streamer total', () => {

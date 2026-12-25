@@ -1,6 +1,6 @@
 // Weekly calendar view with manual events and platform-synced schedules.
 
-import { state, appendLogMessage, platformColorVar, escapeHtml } from './state.js';
+import { state, appendLogMessage, platformColorVar, escapeHtml, monitoredStreamers, isPlatformEnabled } from './state.js';
 
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -131,7 +131,10 @@ export function renderCalendar() {
   daysColumnsContainer.innerHTML = '';
 
   const now = new Date();
-  renderedDayKey = dayKey(now);
+  // Only the first render sets the day. A later one can land in the second
+  // before the midnight timer (a sync finishing, an event added); if it moved
+  // the day on, refreshCalendarIfDayChanged would find nothing to do.
+  if (!currentDayKey) currentDayKey = dayKey(now);
   const today = now.getDay();
   const baseColStyle = `
     display: flex;
@@ -238,8 +241,9 @@ export function renderCalendar() {
 
     if (!isAuto) {
       const delBtn = eventCard.querySelector('.delete-event-btn');
-      eventCard.addEventListener('mouseenter', () => { delBtn.style.opacity = '1'; });
-      eventCard.addEventListener('mouseleave', () => { delBtn.style.opacity = '0'; });
+      delBtn.setAttribute('aria-label', `Remove ${view.streamer} ${view.time}`);
+      for (const on of ['mouseenter', 'focusin']) eventCard.addEventListener(on, () => { delBtn.style.opacity = '1'; });
+      for (const off of ['mouseleave', 'focusout']) eventCard.addEventListener(off, () => { delBtn.style.opacity = '0'; });
       delBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         state.currentConfig.calendarEvents = state.currentConfig.calendarEvents.filter(event => event.id !== ev.id);
@@ -259,15 +263,23 @@ export function renderCalendar() {
 // each local midnight, and again whenever the window or the tab comes back in
 // case a throttled or suspended timer fired late.
 
-let renderedDayKey = '';
+let currentDayKey = '';
 let midnightTimer = null;
 
 export function msUntilNextLocalMidnight(now = new Date()) {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1) - now;
 }
 
+// Whichever caller notices the new day first (the timer, or the window coming
+// back after the PC slept through midnight) does all of it. Announced on
+// document, so other views that count in days need no midnight timer of their
+// own (Lurk Stats: streak, heatmap).
 export function refreshCalendarIfDayChanged() {
-  if (!renderedDayKey || renderedDayKey === dayKey(new Date())) return false;
+  const today = dayKey(new Date());
+  if (!currentDayKey || currentDayKey === today) return false;
+  currentDayKey = today;
+  document.dispatchEvent(new Event('day-changed'));
+  syncForNewDay();
   populateCalendarFormDays();
   renderCalendar();
   return true;
@@ -335,7 +347,18 @@ function setSyncStatus(text) {
   if (el) el.textContent = text;
 }
 
-// Resolves to { ok, learned }. ok: every streamer answered. learned: the
+// What the Sync button says after a sync that worked. Kick publishes no
+// schedule, and only the activity log said so.
+function syncedStatus() {
+  const hasKick = isPlatformEnabled('kick')
+    && monitoredStreamers().some(s => s.platform.toLowerCase() === 'kick');
+  return hasKick ? 'Kick has no schedule to sync.' : '';
+}
+
+const SYNC_FAILED = 'Sync failed; kept the previous schedule.';
+
+// Resolves to { ok, learned, status }. status: what the Sync button says about
+// this run, whoever started it. ok: every streamer answered. learned: the
 // stored schedule was updated, which includes a sync where some streamers
 // failed, since main merged and saved the rest. learned is false only when
 // the sync told us nothing (offline skip, every fetch failed, an empty
@@ -346,7 +369,7 @@ async function runScheduleSync(manual) {
   const previous = Array.isArray(state.platformSchedules) ? state.platformSchedules : [];
   if (!manual && navigator.onLine === false) {
     appendLogMessage('[Calendar] Offline; skipped the background schedule sync until the network is back.');
-    return { ok: false, learned: false };
+    return { ok: false, learned: false, status: SYNC_FAILED };
   }
   if (!manual) appendLogMessage('[Calendar] Running background scheduled calendar sync...');
 
@@ -357,8 +380,7 @@ async function runScheduleSync(manual) {
       ? `failed for all ${update.failed.length} streamers`
       : update.reason === 'empty' ? 'came back empty (network trouble?)' : 'gave an unreadable answer';
     appendLogMessage(`[Calendar] Schedule sync ${why}; kept the previous schedule.`);
-    if (manual) setSyncStatus('Sync failed; kept the previous schedule.');
-    return { ok: false, learned: false };
+    return { ok: false, learned: false, status: SYNC_FAILED };
   }
 
   state.platformSchedules = update.events;
@@ -373,13 +395,15 @@ async function runScheduleSync(manual) {
     ? `; ${update.failed.length} streamer(s) failed and kept their previous schedule`
     : '';
   appendLogMessage(`[Calendar] ${manual ? 'Synced' : 'Background sync complete:'} ${update.events.length} platform scheduled streams${failedNote}.`);
-  if (manual) {
-    setSyncStatus(update.failed.length ? `${update.failed.length} streamer(s) could not be synced.` : '');
-  }
-  return { ok: update.failed.length === 0, learned: true };
+  return {
+    ok: update.failed.length === 0,
+    learned: true,
+    status: update.failed.length ? `${update.failed.length} streamer(s) could not be synced.` : syncedStatus(),
+  };
 }
 
-// One sync at a time: a click while the timer's sync runs joins that run.
+// One sync at a time: a click while the timer's sync runs joins that run, and
+// says how that one went.
 export function syncPlatformSchedules({ manual = false } = {}) {
   if (!syncInFlight) {
     syncInFlight = runScheduleSync(manual).finally(() => { syncInFlight = null; });
@@ -400,6 +424,7 @@ export function nextScheduleSyncDelay(consecutiveFailures) {
 
 let syncFailures = 0;
 let backgroundRun = null;
+let autoRefreshStarted = false;
 
 async function backgroundSyncOnce() {
   let learned = false;
@@ -420,6 +445,16 @@ function runBackgroundSync() {
   return backgroundRun;
 }
 
+// The platforms are asked for exactly the seven days on the board, so a new day
+// brings a last column that no earlier sync covered. A sync still running
+// asked for yesterday's seven, so this follows it rather than joining it.
+function syncForNewDay() {
+  if (!autoRefreshStarted) return;
+  const running = backgroundRun || syncInFlight;
+  if (running) running.catch(() => {}).then(runBackgroundSync);
+  else runBackgroundSync();
+}
+
 function armOnlineRetry() {
   if (onlineRetryArmed) return;
   onlineRetryArmed = true;
@@ -436,6 +471,7 @@ function armOnlineRetry() {
 // then every SCHEDULE_SYNC_INTERVAL_MS, or sooner after a sync that learned
 // nothing (see nextScheduleSyncDelay). Also arms the midnight rollover.
 export function startCalendarAutoRefresh({ firstSyncDelayMs = 5000 } = {}) {
+  autoRefreshStarted = true;
   scheduleMidnightRefresh();
   syncFailures = 0;
   clearTimeout(syncTimer);
@@ -459,10 +495,10 @@ export function setupCalendarHandlers() {
       syncBtn.innerHTML = `<span class="pulse-dot"></span> Syncing...`;
       setSyncStatus('');
       try {
-        await syncPlatformSchedules({ manual: true });
+        setSyncStatus((await syncPlatformSchedules({ manual: true })).status);
       } catch (err) {
         appendLogMessage(`[Calendar] Sync failed: ${err.message}`);
-        setSyncStatus('Sync failed; kept the previous schedule.');
+        setSyncStatus(SYNC_FAILED);
       } finally {
         syncBtn.disabled = false;
         syncBtn.innerHTML = `
