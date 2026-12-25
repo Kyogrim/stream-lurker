@@ -22,10 +22,11 @@ const {
 } = require('./main/twitch-scan');
 const { createKickSlugs, checkKickChannel } = require('./main/kick-scan');
 const { youtubePageRequest, parseYoutubeLivePage } = require('./main/youtube-live');
+const { pagePlaysVideo } = require('./main/youtube-player');
 const { createStreamLiveness } = require('./main/stream-liveness');
 const { createPlaybackCredit } = require('./main/playback-credit');
 const { loadRules: loadPopoutRules, watchPopout } = require('./main/popout-watch');
-const { applyScanResults, streamerMode, scanTargets, listedResults } = require('./main/scan-planner');
+const { applyScanResults, streamerMode, scanTargets, listedResults, dashboardResults } = require('./main/scan-planner');
 const { createSingleFlight } = require('./main/scan-runner');
 const { createFatalReporter, createLoadGuard, formatConsoleMessage } = require('./main/app-log');
 const {
@@ -219,8 +220,8 @@ const notifiedSessions = new Map(); // key -> last seen timestamp; alert dedupe,
 // Per open stream: when a scan last confirmed it live. Gates auto-close and
 // watch-time credit (see stream-liveness.js).
 const streamLiveness = createStreamLiveness();
-// Per YouTube channel: the video ids its open cell has been on, so a new
-// broadcast is loaded into it once (see scan-planner.js).
+// Per YouTube channel: the broadcasts its open cell has been on, so it follows
+// the channel to the next one (see scan-planner.js).
 const cellSessions = new Map();
 // Kick channels whose URL name is not the name they are monitored under.
 const kickSlugs = createKickSlugs();
@@ -1672,6 +1673,22 @@ function monitoredUsernames(platform) {
   return config.streamers.filter(s => streamerPlatform(s) === platform).map(streamerName).filter(Boolean);
 }
 
+// The pop-out half of a refresh (see scan-planner.js): a page of its own, on
+// the same broadcast as the cell was, unless it has moved on by itself.
+async function refreshPopout(platform, username, videoId) {
+  const key = `${platform.toLowerCase()}:${username.toLowerCase()}`;
+  const popout = popoutWindows.get(key);
+  if (!popout || popout.isDestroyed()) return;
+  try {
+    if (await pagePlaysVideo(popout.webContents, videoId)) return;
+    // Closed, or closed and opened again, while its page was being asked.
+    if (popoutWindows.get(key) !== popout || popout.isDestroyed()) return;
+    await popout.loadURL(streamWatchUrl(platform, username));
+  } catch (err) {
+    addLog(`[Pop-out] Loading the new broadcast of ${username} failed: ${err.message}`);
+  }
+}
+
 // Main Polling Scan Logic. Runs through scanRunner only, one scan at a time.
 async function doScan() {
   addLog('Starting stream status scan...');
@@ -1747,19 +1764,20 @@ async function doScan() {
     }
   }
 
-  // The dashboard gets the channels that are on the list now, after the scan:
-  // one removed while it ran must not come back as a card.
+  // Read after the scan: a channel removed while it ran must not come back as a
+  // card.
   const listed = listedResults(results, config.streamers);
   addLog(`Scan complete. Found ${listed.filter(r => r.isLive).length} live streamers.`);
   logMissingLogins(listed, loggedMissingLogins, addLog);
 
   // Kept for get-statuses: a dashboard that reloads between scans would
   // otherwise show every card as 'Checking...' until the next one.
-  lastScanResults = listed;
+  const shown = dashboardResults(results, config.streamers, activeWindows);
+  lastScanResults = shown;
 
   // Send status update to UI
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('status-update', listed);
+    mainWindow.webContents.send('status-update', shown);
   }
 
   // Auto-close, go-live alerts, auto-open and tab-limit preemption: see
@@ -1788,16 +1806,11 @@ async function doScan() {
       closePopout(platform, username);
       sendStreamStatusToUI();
     },
-    refresh: (platform, username) => {
+    refresh: (platform, username, videoId) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('refresh-stream-tab', { platform, username });
+        mainWindow.webContents.send('refresh-stream-tab', { platform, username, videoId });
       }
-      // A pop-out is a page of its own, on the same finished broadcast.
-      const popout = popoutWindows.get(`${platform.toLowerCase()}:${username.toLowerCase()}`);
-      if (popout && !popout.isDestroyed()) {
-        popout.loadURL(streamWatchUrl(platform, username))
-          .catch(err => addLog(`[Pop-out] Loading the new broadcast of ${username} failed: ${err.message}`));
-      }
+      refreshPopout(platform, username, videoId);
     },
     log: addLog,
   });
@@ -5035,12 +5048,15 @@ ipcMain.handle('open-clip-window', async (event, url) => {
 // back its whole config snapshot from page load, which on a timer would
 // revert everything main changed since. Resolves { events, failed, ok, saved }.
 ipcMain.handle('sync-platform-schedules', async () => {
-  const result = await scheduleSync.syncSchedules({
+  // Read before the first request, and again after the last answer: a backup
+  // imported in between replaces both the channels and their calendar.
+  const current = () => ({
     twitch: monitoredUsernames('twitch'),
     youtube: monitoredUsernames('youtube'),
     kick: monitoredUsernames('kick'),
     previous: config.syncedCalendarEvents,
   });
+  const result = await scheduleSync.syncSchedules({ ...current(), current });
   const saved = shouldStoreSchedule(result);
   if (saved) {
     config.syncedCalendarEvents = result.events;

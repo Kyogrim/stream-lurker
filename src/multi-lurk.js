@@ -23,6 +23,7 @@ import {
   ghostResumeScript,
   playbackProbeScript,
   keepMutedPlayingScript,
+  playingVideoScript,
   startPlaybackScript,
 } from './inject.js';
 
@@ -90,6 +91,7 @@ function lifeOf(cell) {
       ghostTimers: [],
       altTSent: 0,         // native Alt+T presses sent to the current page
       guestLog: createLineDeduper(), // forwarded page lines (guest-console.js)
+      resolvedUrl: '',     // the address the last good check gave (cellStatus)
     };
     cellLife.set(cell, life);
   }
@@ -444,7 +446,7 @@ function buildCellHTML(platform, username, isQualityDisabled) {
 // from the embedded webview's current URL to open the chat-only popout, falling
 // back to the live watch page. Kick/Rumble open the channel page where chat is
 // inline and the user can type once logged in.
-function chatPopoutUrl(platform, username, webview) {
+function chatPopoutUrl(platform, username, webview, status) {
   const p = platform.toLowerCase();
   const u = username.toLowerCase();
   switch (p) {
@@ -461,7 +463,7 @@ function chatPopoutUrl(platform, username, webview) {
       return `https://www.youtube.com/${u.startsWith('@') ? u : '@' + u}/live`;
     }
     case 'kick':
-      return streamWebviewSrc(platform, username, statusFor(platform, username));
+      return streamWebviewSrc(platform, username, status);
     case 'rumble':
       try { return webview.getURL() || `https://rumble.com/c/${u}`; }
       catch (e) { return `https://rumble.com/c/${u}`; }
@@ -490,6 +492,19 @@ function bindCellActions(cell, platform, username) {
   if (container) webviewResizeObserver.observe(container);
 
   const life = lifeOf(cell);
+
+  // The scan's word on this channel, for the address its page is loaded from.
+  // A Kick address can differ from the name, and an outage, a failed check or a
+  // platform switched off can leave this cell without the one it was opened
+  // from; the name alone would then load a 404. So the last address a check
+  // that went through gave is kept for as long as the cell is open.
+  const cellStatus = () => {
+    const status = statusFor(platform, username);
+    if (status?.resolvedUrl && !status.error) life.resolvedUrl = status.resolvedUrl;
+    return life.resolvedUrl ? { resolvedUrl: life.resolvedUrl } : status;
+  };
+  cellStatus();
+
   const currentUrl = () => {
     try { return webview.getURL() || ''; } catch (err) { return ''; }
   };
@@ -593,7 +608,7 @@ function bindCellActions(cell, platform, username) {
   // page main refuses to reload. `fresh` says the broadcast that page belongs to
   // is over, so the channel's address is loaded even from the channel's page.
   const loadAgain = ({ fresh = false } = {}) => {
-    const status = statusFor(platform, username);
+    const status = cellStatus();
     const src = streamWebviewSrc(platform, username, status);
     try {
       if (src && windowHidden()) {
@@ -762,7 +777,7 @@ function bindCellActions(cell, platform, username) {
       unknown: !down && !login && !sample,
       login,
       platform: p,
-      onChannel: isChannelPage(url, streamWebviewSrc(platform, username, statusFor(platform, username)))
+      onChannel: isChannelPage(url, streamWebviewSrc(platform, username, cellStatus()))
         || (p === 'youtube' && /^https:\/\/www\.youtube\.com\/(watch\?|live\/)/.test(url)),
       userThere: userThere(life.focusedAt),
       hidden: windowHidden() || !isCellOnScreen(cell),
@@ -867,7 +882,7 @@ function bindCellActions(cell, platform, username) {
 
   chatPopoutBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
-    const url = chatPopoutUrl(platform, username, webview);
+    const url = chatPopoutUrl(platform, username, webview, cellStatus());
     if (!url) return;
     window.api.openExternal(url);
     appendLogMessage(`[Chat] Opened ${platform.toUpperCase()} chat for ${username} in your browser. Sign in there to send messages.`);
@@ -1107,11 +1122,28 @@ export function removeStreamTab(platform, username, { sync = true } = {}) {
   if (sync) syncActiveTabs();
 }
 
-// Main's scan found a new broadcast on the channel of an open cell whose page
-// stays with the old one (YouTube, see main/scan-planner.js).
-export function refreshStreamTab(platform, username) {
+// Main's scan found another broadcast on the channel of an open cell whose page
+// stays with the old one (YouTube, see main/scan-planner.js). The page may have
+// moved on already, when the playback watch or the user loaded it again after
+// the old broadcast ended: then it is left alone. No answer, or any other
+// answer, and it is loaded.
+export async function refreshStreamTab(platform, username, videoId) {
   const cell = document.getElementById(gridCellId(platform, username));
-  if (cell) cellLife.get(cell)?.loadChannel?.();
+  if (!cell) return;
+  const webview = cell.querySelector('webview');
+  if (videoId && guestReady(cell, webview)) {
+    let on = '';
+    try {
+      on = await withTimeout(webview.executeJavaScript(playingVideoScript), PROBE_TIMEOUT_MS);
+    } catch { /* hung, or gone while it was being asked */ }
+    if (on === videoId) {
+      appendLogMessage(`[Lurk] ${username} (${platform.toUpperCase()}) is already on that broadcast.`);
+      return;
+    }
+  }
+  // Nothing left to load when the cell was closed in the meantime: its life went
+  // with it.
+  cellLife.get(cell)?.loadChannel?.();
 }
 
 // Reload every open stream webview. Main asks for it whenever the loaded

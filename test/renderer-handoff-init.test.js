@@ -311,6 +311,13 @@ test('r2-11: streams main opens or closes while the dashboard boots are all acco
   listeners.onRefreshStreamTab({ platform: 'twitch', username: 'late' });
   assert.deepEqual(loads, { 'grid-cell-twitch-late': ['https://www.twitch.tv/late'] });
   assert.equal(syncs().length, syncCount);
+  // It comes with the video it is for: a page that is on it is left alone.
+  Object.assign(doc.getElementById('grid-cell-twitch-late').querySelector('webview'), {
+    isCrashed: () => false, isLoadingMainFrame: () => false, executeJavaScript: () => Promise.resolve('BBBBBBBBBBB'),
+  });
+  listeners.onRefreshStreamTab({ platform: 'twitch', username: 'late', videoId: 'BBBBBBBBBBB' });
+  await flush();
+  assert.equal(loads['grid-cell-twitch-late'].length, 1);
   listeners.onCloseStreamTab({ platform: 'kick', username: 'beta' });
   assert.deepEqual(syncs().at(-1), ['twitch:alpha', 'twitch:late', 'twitch:next']);
   listeners.onCloseAllStreamTabs();

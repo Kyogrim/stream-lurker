@@ -150,8 +150,8 @@ test('F65: the Helix token is keyed to the credentials and built with URLSearchP
 
 test('G4.8: the last scan is kept and served to the dashboard', () => {
   const doScan = block('async function doScan(');
-  assert.ok(doScan.indexOf('lastScanResults = listed;') > 0);
-  assert.ok(doScan.indexOf('lastScanResults = listed;') < doScan.indexOf("send('status-update', listed)"));
+  assert.ok(doScan.indexOf('lastScanResults = shown;') > 0);
+  assert.ok(doScan.indexOf('lastScanResults = shown;') < doScan.indexOf("send('status-update', shown)"));
   assert.match(block("ipcMain.handle('get-statuses'"), /return lastScanResults;/);
   assert.match(mainJs, /let lastScanResults = \[\];/);
   assert.match(preloadJs, /getStatuses:\s*\(\)\s*=>\s*ipcRenderer\.invoke\('get-statuses'\)/);
@@ -171,20 +171,24 @@ test('8: a scan can reload an open YouTube cell and its pop-out on the channel a
   assert.match(mainJs, /^const cellSessions = new Map\(\);$/m, 'kept between scans');
   assert.match(doScan, /^    cellSessions,$/m);
   const refresh = doScan.slice(doScan.indexOf('    refresh: ('), doScan.indexOf('    log: addLog,'));
-  assert.match(refresh, /send\('refresh-stream-tab', \{ platform, username \}\)/);
-  assert.match(refresh, /popoutWindows\.get\(/);
-  assert.match(refresh, /popout\.loadURL\(streamWatchUrl\(platform, username\)\)\s*\.catch\(/);
-  assert.doesNotMatch(refresh, /\.reload\(/, 'a reload would bring the finished video back');
+  assert.match(refresh, /send\('refresh-stream-tab', \{ platform, username, videoId \}\)/);
+  assert.match(refresh, /refreshPopout\(platform, username, videoId\);/);
+  // Played out in main-scan-lab.test.js.
+  const popout = block('async function refreshPopout(');
+  assert.match(popout, /await popout\.loadURL\(streamWatchUrl\(platform, username\)\);/);
+  assert.doesNotMatch(refresh + popout, /\.reload\(/, 'a reload would bring the finished video back');
   assert.match(preloadJs, /onRefreshStreamTab: \(callback\) => \{\s*safeOn\('refresh-stream-tab',/);
 });
 
-test('3/44, config#1: a scan covers open streams that left the list, and shows only what is on it now', () => {
+test('3/44, config#1, scan#3: a scan covers open streams that left the list, and shows what is on it or open now', () => {
   const doScan = block('async function doScan(');
   assert.match(doScan, /\['twitch', 'kick', 'youtube', 'rumble'\]\s*\.map\(p => scanTargets\(monitoredUsernames\(p\), activeWindows, p\)\)/);
   // The list is read after the last check answered, not when the scan began.
   const listed = doScan.indexOf('const listed = listedResults(results, config.streamers);');
   assert.ok(listed > doScan.lastIndexOf('await '), 'nothing is awaited after the list was read');
-  for (const use of ['listed.filter(r => r.isLive).length', 'logMissingLogins(listed,', 'lastScanResults = listed;', "send('status-update', listed)"]) {
+  const shown = doScan.indexOf('const shown = dashboardResults(results, config.streamers, activeWindows);');
+  assert.ok(shown > listed);
+  for (const use of ['listed.filter(r => r.isLive).length', 'logMissingLogins(listed,', 'lastScanResults = shown;', "send('status-update', shown)"]) {
     assert.ok(doScan.indexOf(use) > listed, use);
   }
   // The planner gets everything (it closes the cells), with the current modes.

@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   SESSION_TTL_MS, streamKey, sessionKeyFor, evictStale, clearSessionsFor, tabLimitFor,
-  buildPriorityMap, streamerMode, scanTargets, listedResults, choosePreemption, applyScanResults,
+  buildPriorityMap, streamerMode, scanTargets, listedResults, dashboardResults, choosePreemption, applyScanResults,
 } = require('../main/scan-planner');
 const { createStreamLiveness } = require('../main/stream-liveness');
 const { parseYoutubeLivePage } = require('../main/youtube-live');
@@ -29,6 +29,7 @@ function makeWorld(streamers, configOverrides = {}) {
     spawned: [],
     closed: [],
     refreshed: [],
+    refreshedTo: [], // the video id each of them was for
     logs: [],
   };
   w.scan = (results, now) => applyScanResults(results, {
@@ -49,7 +50,7 @@ function makeWorld(streamers, configOverrides = {}) {
       w.spawned.push(key);
     },
     closeTab: (p, u) => w.closed.push(streamKey(p, u)),
-    refresh: (p, u) => w.refreshed.push(streamKey(p, u)),
+    refresh: (p, u, id) => { w.refreshed.push(streamKey(p, u)); w.refreshedTo.push(id); },
     log: t => w.logs.push(t),
   });
   // The user opening or closing a cell in the dashboard.
@@ -634,6 +635,53 @@ test('8: the same broadcast never reloads its cell', () => {
 test('8: a channel whose /live alternates between two running streams moves the cell once, not every scan', () => {
   const w = youtubeRun([VIDEO_A, VIDEO_B, VIDEO_A, VIDEO_B, VIDEO_A, VIDEO_B].map(onAir));
   assert.deepEqual(w.refreshed, ['youtube:@chan']);
+  // Nor in the first days of it.
+  const days = youtubeRun(Array.from({ length: 1000 }, (_, i) => onAir(i % 2 ? VIDEO_B : VIDEO_A)));
+  assert.equal(days.refreshed.length, 1);
+});
+
+test('scan#1: a cell goes back to the channel\'s permanent stream once a second scan in a row names it', () => {
+  // A runs all day; B is a show next to it.
+  const w = youtubeRun([VIDEO_A, VIDEO_B, VIDEO_B, VIDEO_A, VIDEO_A, VIDEO_A].map(onAir));
+  assert.deepEqual(w.refreshedTo, [VIDEO_B, VIDEO_A]);
+  assert.deepEqual([w.spawned, w.closed], [['youtube:@chan'], []]);
+  assert.match(w.logs.at(-1), /@Chan on YOUTUBE is back on an earlier broadcast\. Loading it in the open container\./);
+  const until = (n) => youtubeRun([VIDEO_A, VIDEO_B, VIDEO_B, VIDEO_A, VIDEO_A].slice(0, n).map(onAir)).refreshedTo.length;
+  assert.deepEqual([until(4), until(5)], [1, 2], 'at the second scan, not the first');
+  // What says nothing about the broadcast neither counts nor starts it over.
+  for (const nothing of [errored('youtube', '@Chan'), offAir(), onAir('')]) {
+    assert.deepEqual(youtubeRun([onAir(VIDEO_A), onAir(VIDEO_B), onAir(VIDEO_A), nothing, onAir(VIDEO_A)]).refreshedTo, [VIDEO_B, VIDEO_A]);
+    assert.deepEqual(youtubeRun([onAir(VIDEO_A), onAir(VIDEO_B), onAir(VIDEO_A), nothing, onAir(VIDEO_B)]).refreshedTo, [VIDEO_B]);
+  }
+});
+
+test('scan#1: every show moves the cell at once, and every end of one back after two scans', () => {
+  const shows = ['1', '2', '3', '4', '5'].map(n => VIDEO_B.slice(1) + n);
+  const w = youtubeRun([VIDEO_A, ...shows.flatMap(show => [show, show, VIDEO_A, VIDEO_A, VIDEO_A])].map(onAir));
+  assert.deepEqual(w.refreshedTo, shows.flatMap(show => [show, VIDEO_A]));
+});
+
+test('scan#1: with the broadcast it is on over, a cell takes one of two the channel goes back and forth between', () => {
+  const w = youtubeRun([VIDEO_A, VIDEO_B, VIDEO_C, VIDEO_A, VIDEO_B, VIDEO_A, VIDEO_B, VIDEO_A].map(onAir));
+  assert.deepEqual(w.refreshedTo, [VIDEO_B, VIDEO_C, VIDEO_B]);
+});
+
+test('scan#1: two streams that take turns for a few scans at a time move the cell ever less often', () => {
+  // Two scans each, for a day of three-minute scans: at two scans per return
+  // the cell would be loaded again every six minutes.
+  const w = youtubeRun(Array.from({ length: 480 }, (_, i) => onAir(i % 4 < 2 ? VIDEO_A : VIDEO_B)));
+  assert.deepEqual(w.refreshedTo, [VIDEO_B, VIDEO_A]);
+  // Turns of a coin (a fixed sequence of them): a handful in a day, not one in six scans.
+  let seed = 7;
+  const coin = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 < 0.5; };
+  const random = youtubeRun(Array.from({ length: 480 }, () => onAir(coin() ? VIDEO_A : VIDEO_B)));
+  assert.ok(random.refreshedTo.length <= 8, `${random.refreshedTo.length} loads`);
+  // It never gives up on a stream that is really gone.
+  const gone = youtubeRun([...Array.from({ length: 480 }, (_, i) => i % 4 < 2), ...Array(8).fill(false)].map(a => onAir(a ? VIDEO_A : VIDEO_B)));
+  assert.equal(gone.refreshedTo.at(-1), VIDEO_B);
+  assert.equal(gone.refreshedTo.length, 3);
+  const slow = youtubeRun(Array.from({ length: 480 }, (_, i) => onAir(Math.floor(i / 10) % 2 ? VIDEO_B : VIDEO_A)));
+  assert.equal(slow.refreshedTo.length, 47, 'turns of ten scans: every one of them');
 });
 
 test('8: a gap of two offline scans closes the cell and opens a new one, with no reload on top', () => {
@@ -710,6 +758,27 @@ test('config#1: only channels still on the list are listed, whatever the casing'
   const list = [{ platform: 'Twitch', username: 'kept' }, { platform: 'youtube', username: '@chan' }, null];
   assert.deepEqual(listedResults(results, list).map(r => streamKey(r.platform, r.username)), ['twitch:kept', 'youtube:@chan']);
   assert.deepEqual(listedResults(results, undefined), []);
+});
+
+test('scan#3: the dashboard gets the list, plus the open cells that left it', () => {
+  const results = [live('twitch', 'Kept'), live('kick', 'Gone_One'), live('kick', 'closed'), offline('youtube', '@chan')];
+  const list = [{ platform: 'twitch', username: 'kept' }, { platform: 'youtube', username: '@Chan' }];
+  const keys = (open) => dashboardResults(results, list, new Map(open.map(k => [k, true]))).map(r => streamKey(r.platform, r.username));
+  assert.deepEqual(keys(['kick:gone_one', 'twitch:kept']), ['twitch:kept', 'kick:gone_one', 'youtube:@chan'], 'once each, in the order of the scan');
+  assert.deepEqual(keys([]), ['twitch:kept', 'youtube:@chan'], 'without a cell it is gone');
+});
+
+test('scan#4: a live channel on a platform that is off now is neither announced nor opened', () => {
+  for (const platform of ['twitch', 'kick', 'youtube']) {
+    const w = makeWorld([{ platform, username: 'a' }, { platform: 'rumble', username: 'b' }], { [`${platform}Enabled`]: false });
+    const results = [live(platform, 'a', { liveSince: '2026-09-27T07:00:00Z' }), live('rumble', 'b')];
+    w.scan(results, T0);
+    assert.deepEqual([w.notified, w.spawned], [['rumble:b'], ['rumble:b']], platform);
+    // On again, in the same broadcast: nothing was marked as seen or opened.
+    w.config[`${platform}Enabled`] = true;
+    w.scan(results, T0 + INTERVAL);
+    assert.deepEqual([w.notified, w.spawned], [['rumble:b', `${platform}:a`], ['rumble:b', `${platform}:a`]], platform);
+  }
 });
 
 test('config#1: a channel that is not on the list has mode ignore; a listed one without a mode is auto', () => {

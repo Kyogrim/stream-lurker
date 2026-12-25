@@ -68,8 +68,10 @@ function createJar(now) {
 // youtube(lab), kick(lab): what the probe script finds on that page, or null
 // for a page that did not load. twitch(token, lab): { status, login }.
 // loadMs: how long a page takes to load (the app then settles for 6 s).
+// fetch(url, init, lab): answers every request itself, for the scan and the
+// calendar sync; `twitch` is then not asked.
 function createLab({
-  accounts = {}, config: extra = {}, youtube = () => null, kick = () => null, twitch = () => ({ status: 200, login: 'alice' }), loadMs = 2000,
+  accounts = {}, config: extra = {}, youtube = () => null, kick = () => null, twitch = () => ({ status: 200, login: 'alice' }), loadMs = 2000, fetch: answer = null,
 } = {}) {
   const clock = createClock();
   const now = () => EPOCH + clock.now;
@@ -102,6 +104,7 @@ function createLab({
   class FakeNotification {
     static isSupported() { return true; }
     constructor(options) { this.options = options; }
+    on() {}
     show() { lab.notes.push({ at: clock.now, title: this.options.title }); }
   }
 
@@ -117,6 +120,7 @@ function createLab({
     session: { fromPartition: () => session, defaultSession: session },
     net: {
       fetch: async (url, init) => {
+        if (answer) return answer(String(url), init, lab);
         lab.twitchAsked++;
         const { status, login = '' } = await twitch(init.headers.Authorization.replace('OAuth ', ''), lab);
         if (!status) throw new Error('net::ERR_INTERNET_DISCONNECTED');
@@ -156,6 +160,7 @@ function createLab({
     set mainWindow(w) { mainWindow = w; }, set cookieReceiverPort(p) { cookieReceiverPort = p; },
     handleReceiverRequest, checkYouTubeSessionHealth, validateSavedSessions, get autoSync() { return extensionAutoSync; },
     ${optional('checkTwitchSessionHealth')}, ${optional('checkKickSessionHealth')},
+    doScan, activeWindows, popoutWindows, dashboardHealth,
   };`);
 
   const contents = { send: (channel, data) => { if (channel !== 'log-message') lab.events.push({ at: clock.now, channel, ...data }); else lab.log.push(data); } };
