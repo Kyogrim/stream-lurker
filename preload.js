@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld('api', {
   // Queries
   getRecentLogs: () => ipcRenderer.invoke('get-recent-logs'),
   getActiveContainers: () => ipcRenderer.invoke('get-active-containers'),
+  getPoppedOutStreams: () => ipcRenderer.invoke('get-popped-out-streams'),
   // Last scan's statuses, so a reloaded dashboard need not wait a full interval.
   getStatuses: () => ipcRenderer.invoke('get-statuses'),
 

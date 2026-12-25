@@ -83,6 +83,19 @@ export function isChannelPage(current, channelUrl) {
   return here !== null && here === parts(channelUrl);
 }
 
+// Whether the user opened the page a YouTube tab is on, given that it is not the
+// channel's own. YouTube goes on to the next video by itself, so there only the
+// click tells (`sample.movedByHand`, see noteUserScript in inject.js). It never
+// leaves its site by itself: a Google sign-in is somebody's.
+export function openedByUser(value, sample) {
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  if (url.protocol !== 'https:') return false;
+  const host = url.hostname.toLowerCase();
+  if (host === 'youtube.com' || host.endsWith('.youtube.com')) return sample?.movedByHand === true;
+  return !host.startsWith('consent.');
+}
+
 // Twitch's own sign-in pages. A cell belongs on neither.
 export function isTwitchLoginPage(value) {
   let url;

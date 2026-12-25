@@ -1033,13 +1033,13 @@ test('F49: a dashed username shows its own cell, not a prefix match', async () =
 const LIVE = 'https://www.youtube.com/@chan/live';
 const loadsOf = wv => wv.log.filter(e => e[0] === 'loadURL').map(e => e[1]);
 
-test('8: a refresh loads the channel address, never the page the cell is on', () => {
+test('8: a refresh loads the channel address, never the page the cell is on', async () => {
   reset();
   // The cell has moved to the finished broadcast's own address.
   const { cell, wv } = openCell('youtube', '@chan', 'https://www.youtube.com/watch?v=AAAAAAAAAAA');
   const other = openCell('twitch', 'other');
   api.calls.length = 0;
-  ml.refreshStreamTab('youtube', '@Chan');
+  await ml.refreshStreamTab('youtube', '@Chan');
   assert.deepEqual(loadsOf(wv), [LIVE]);
   assert.equal(count(wv, 'reload'), 0, 'a reload would bring the finished video back');
   assert.deepEqual(other.wv.log, []);
@@ -1047,7 +1047,7 @@ test('8: a refresh loads the channel address, never the page the cell is on', ()
   assert.equal(doc.getElementById('grid-cell-youtube-@chan'), cell);
   assert.deepEqual(api.calls, []);
   // No cell (closed in the meantime): nothing to do.
-  ml.refreshStreamTab('youtube', '@gone');
+  await ml.refreshStreamTab('youtube', '@gone');
 });
 
 // The page's answer to "which video are you on": a value, or a function that
@@ -1138,7 +1138,7 @@ test('8: a refreshed cell gets its mute, ghost mode and quality back', async () 
   const { cell, wv } = openCell('youtube', '@chan', LIVE);
   await cell.querySelector('.mute-btn').dispatch('click');
   assert.equal(wv.muted, false);
-  ml.refreshStreamTab('youtube', '@chan');
+  await ml.refreshStreamTab('youtube', '@chan');
   wv.muted = true; // the new page
   await wv.dispatch('dom-ready');
   assert.equal(wv.muted, false, 'unmuted by the user, so unmuted again');
@@ -1150,7 +1150,7 @@ test('8: a refresh takes over from a pending recovery reload, and is watched lik
   reset();
   const { cell, wv } = openCell('youtube', '@chan', LIVE);
   await wv.dispatch('render-process-gone', { details: { reason: 'crashed' } });
-  ml.refreshStreamTab('youtube', '@chan');
+  await ml.refreshStreamTab('youtube', '@chan');
   t.mock.timers.tick(5000);
   assert.deepEqual([loadsOf(wv), count(wv, 'reload')], [[LIVE], 0], 'the reload that was due did not interrupt it');
   // It never finishes: recovery picks the dead cell up again.
@@ -1222,9 +1222,18 @@ const reportsFor = key => callsOf('reportPlayback').flatMap(c => c[1]).filter(r 
 // A probe answer for one <video>.
 let docId = 0;
 function player(video = {}, extra = {}) {
-  const v = { t: 0, rs: 4, paused: false, ended: false, muted: false, ahead: 3, ...video };
-  return { doc: docId, pageHidden: false, videos: [v], main: v, player: 'playing', gate: false, prompt: false, ytError: false, ...extra };
+  const v = { t: 0, rs: 4, paused: false, ended: false, muted: false, ahead: 3, byHand: false, ...video };
+  return {
+    doc: docId, pageHidden: false, focused: false, idleMs: 0, movedByHand: false, videos: [v], main: v,
+    player: 'playing', gate: false, prompt: false, ytError: false, ...extra,
+  };
 }
+// The user clicked in a page and is at work in it, as measured in the app: the
+// focus is in the webview, so the page around it has none, and the page in it
+// has. In another window, neither has.
+function clickIn(wv) { doc.activeElement = wv; doc.focused = false; }
+const atWork = (s, idleMs = 2000) => ({ ...s, focused: true, idleMs });
+const NO_PLAYER = { videos: [], main: null, player: null };
 const GATE = () => player({ rs: 0, paused: true, ahead: 0 }, { gate: true });
 
 // `ms` of the app's own polls. `each` runs before every one.
@@ -1392,21 +1401,25 @@ test('finding 22: a user signing in inside the cell is not pulled away', async (
   reset();
   const { wv } = openCell('twitch', 'typing');
   wv.url = 'https://www.twitch.tv/login';
-  doc.activeElement = wv;
+  clickIn(wv);
   await wv.dispatch('did-navigate', { url: wv.url });
-  await watchFor(t, 60 * 60000);
-  assert.deepEqual(loadsOf(wv), [], 'focus in the cell, window in front');
-  // Off to a password manager: ten minutes, counted from the login page.
-  reset();
-  const { wv: away } = openCell('twitch', 'away');
-  away.url = 'https://www.twitch.tv/login';
-  doc.activeElement = away;
-  doc.focused = false;
-  await away.dispatch('did-navigate', { url: away.url });
-  await watchFor(t, 9 * 60000);
-  assert.deepEqual(loadsOf(away), []);
-  await watchFor(t, 2 * 60000);
-  assert.equal(loadsOf(away).length, 1);
+  await watchFor(t, 60 * 60000, () => { wv.sample = atWork(player({}, NO_PLAYER)); });
+  assert.deepEqual(loadsOf(wv), [], 'typing in it for an hour, window in front');
+  // Off to a password manager: ten minutes, counted from the login page, or
+  // from the last thing they did on it.
+  for (const typed of [false, true]) {
+    reset();
+    const { wv: away } = openCell('twitch', 'away');
+    away.url = 'https://www.twitch.tv/login';
+    clickIn(away);
+    await away.dispatch('did-navigate', { url: away.url });
+    if (typed) await watchFor(t, 8 * 60000, () => { away.sample = atWork(player({}, NO_PLAYER)); });
+    away.sample = player({}, NO_PLAYER);
+    await watchFor(t, 9 * 60000);
+    assert.deepEqual(loadsOf(away), []);
+    await watchFor(t, 90 * 1000);
+    assert.equal(loadsOf(away).length, 1);
+  }
 });
 
 test('finding 22: closing a cell on the login page cancels the wait', async (t) => {
@@ -1501,28 +1514,239 @@ test('8-D7: a page the user opened in a cell is theirs while they are in it', as
   await watchFor(t, 60000, playing(wv));
   // Twitch's settings open in the same document, with no player in it.
   wv.url = 'https://www.twitch.tv/settings/profile';
-  const settings = () => { wv.sample = { ...player(), videos: [], main: null, player: null }; };
-  doc.activeElement = wv;
-  await watchFor(t, 60 * 60000, settings);
+  const settings = () => { wv.sample = player({}, NO_PLAYER); };
+  const typing = () => { wv.sample = atWork(player({}, NO_PLAYER)); };
+  clickIn(wv);
+  await watchFor(t, 60 * 60000, typing);
   assert.deepEqual([loadsOf(wv), count(wv, 'reload')], [[], 0], 'typing there for an hour');
   // Off to a password manager: ten minutes from when they were last here.
-  doc.focused = false;
   await watchFor(t, 9 * 60000, settings);
   assert.deepEqual(loadsOf(wv), []);
   await watchFor(t, 4 * 60000, settings);
   assert.deepEqual(loadsOf(wv), ['https://www.twitch.tv/browsing'], 'a cell left there goes back to its stream');
+
+  // Gone from the PC with the focus still in the page: it stays there all
+  // night, and the stream must not be dead for as long.
+  reset();
+  const { wv: asleep } = openCell('twitch', 'asleep');
+  await watchFor(t, 60000, playing(asleep));
+  asleep.url = 'https://www.twitch.tv/raided';
+  clickIn(asleep);
+  let idle = 0;
+  const lingering = () => { idle += PLAYBACK_POLL_MS; asleep.sample = atWork(GATE(), idle); };
+  await watchFor(t, 9 * 60000, lingering);
+  assert.deepEqual(loadsOf(asleep), []);
+  await watchFor(t, 2 * 60000, lingering);
+  assert.deepEqual(loadsOf(asleep), ['https://www.twitch.tv/asleep']);
 
   // Clicked somewhere else in the app: two minutes, as before.
   reset();
   const { wv: left } = openCell('twitch', 'left');
   await watchFor(t, 60000, playing(left));
   left.url = 'https://www.twitch.tv/directory';
-  doc.activeElement = left;
-  await watchFor(t, 5 * 60000, () => { left.sample = { ...player(), videos: [], main: null, player: null }; });
+  clickIn(left);
+  await watchFor(t, 5 * 60000, () => { left.sample = atWork(player({}, NO_PLAYER)); });
   assert.deepEqual(loadsOf(left), []);
   doc.activeElement = doc.body;
-  await watchFor(t, 3 * 60000);
+  doc.focused = true;
+  await watchFor(t, 3 * 60000, () => { left.sample = player({}, NO_PLAYER); });
   assert.deepEqual(loadsOf(left), ['https://www.twitch.tv/left']);
+
+  // 4-D5: the window put away while the focus was in the page. Nobody is at
+  // work in a window that is in the tray, and the page still says it is.
+  reset();
+  const { wv: tray } = openCell('twitch', 'tray');
+  await watchFor(t, 60000, playing(tray));
+  tray.url = 'https://www.twitch.tv/directory';
+  clickIn(tray);
+  const inTray = () => { tray.sample = atWork(player({}, NO_PLAYER)); };
+  await watchFor(t, 60000, inTray);
+  doc.visibilityState = 'hidden';
+  tray.setAttribute('src', 'https://www.twitch.tv/unchanged');
+  await watchFor(t, 3 * 60000, inTray);
+  assert.equal(tray.getAttribute('src'), 'https://www.twitch.tv/tray', 'loaded again, in the way that works in the tray');
+});
+
+// ── A new broadcast in a YouTube cell somebody is using (1-D2) ──────────────
+
+test('1-D2: a YouTube page the user went to is theirs until they have left it, and then the new broadcast comes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const NEW = 'BBBBBBBBBBB';
+  const pages = [
+    ['their settings', 'https://www.youtube.com/account', () => player({}, { ...NO_PLAYER, movedByHand: true })],
+    ['another video they picked', 'https://www.youtube.com/watch?v=USERSCHOICE', () => player({ t: Date.now() / 1000 }, { movedByHand: true })],
+    ['a video that has ended', 'https://www.youtube.com/watch?v=USERSCHOICE', () => player({ t: 90, ended: true, paused: true }, { player: 'ended', movedByHand: true })],
+    ['the old broadcast, paused', LIVE, () => player({ t: 46817.42, paused: true, ahead: 12, byHand: true }, { player: 'paused' })],
+  ];
+  for (const [what, url, answer] of pages) {
+    reset();
+    tabs.switchTab('multi-lurk');
+    const { wv } = openCell('youtube', '@chan', LIVE);
+    await watchFor(t, 60000, playing(wv));
+    onVideo(wv, 'AAAAAAAAAAA');
+    wv.url = url;
+    clickIn(wv);
+    const there = () => { wv.sample = atWork(answer()); };
+    await watchFor(t, 60000, there);
+    await ml.refreshStreamTab('youtube', '@Chan', NEW);
+    await watchFor(t, 60 * 60000, there);
+    assert.deepEqual([loadsOf(wv), count(wv, 'reload')], [[], 0], `${what}: an hour later`);
+    assert.equal(logs().filter(l => /You are using the page of @Chan \(YOUTUBE\)/.test(l)).length, 1, what);
+    // They click somewhere else in the app.
+    doc.activeElement = doc.body;
+    doc.focused = true;
+    await watchFor(t, PLAYBACK_POLL_MS, () => { wv.sample = answer(); });
+    await new Promise(setImmediate);
+    assert.deepEqual([loadsOf(wv), count(wv, 'reload')], [[LIVE], 0], `${what}: at the next look`);
+    // Once.
+    wv.url = LIVE;
+    onVideo(wv, NEW);
+    await watchFor(t, 60 * 60000, playing(wv));
+    assert.equal(loadsOf(wv).length, 1, what);
+  }
+});
+
+test('1-D2: a new broadcast is loaded at once where the user only clicked in the page, or was taken along by YouTube', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  for (const [what, url, extra] of [
+    ['a click on the volume of the old broadcast', LIVE, {}],
+    ['a video YouTube went on to', 'https://www.youtube.com/watch?v=nextUpNext1', {}],
+    ['nobody in the page', 'https://www.youtube.com/watch?v=USERSCHOICE', { movedByHand: true }],
+  ]) {
+    reset();
+    const { wv } = openCell('youtube', '@chan', LIVE);
+    await watchFor(t, 60000, playing(wv));
+    onVideo(wv, 'AAAAAAAAAAA');
+    wv.url = url;
+    let s = 500;
+    const here = () => { s += 13; wv.sample = player({ t: s }, extra); if (doc.activeElement === wv) wv.sample = atWork(wv.sample); };
+    if (what !== 'nobody in the page') clickIn(wv);
+    await watchFor(t, 60000, here);
+    await ml.refreshStreamTab('youtube', '@chan', 'BBBBBBBBBBB');
+    assert.deepEqual(loadsOf(wv), [LIVE], what);
+  }
+});
+
+test('1-D2: a broadcast that waits is not loaded twice, nor into a cell that is gone', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const waiting = async () => {
+    reset();
+    const { cell, wv } = openCell('youtube', '@chan', LIVE);
+    await watchFor(t, 60000, playing(wv));
+    onVideo(wv, 'AAAAAAAAAAA');
+    wv.url = 'https://www.youtube.com/account';
+    clickIn(wv);
+    const there = () => { wv.sample = atWork(player({}, { ...NO_PLAYER, movedByHand: true })); };
+    await watchFor(t, 30000, there);
+    await ml.refreshStreamTab('youtube', '@chan', 'BBBBBBBBBBB');
+    assert.deepEqual(loadsOf(wv), []);
+    return { cell, wv, there };
+  };
+  // The user asks for the stream themselves.
+  const a = await waiting();
+  await a.cell.querySelector('.reload-btn').dispatch('click');
+  assert.deepEqual(loadsOf(a.wv), [LIVE]);
+  a.wv.url = LIVE;
+  onVideo(a.wv, ''); // still loading
+  doc.activeElement = doc.body;
+  await watchFor(t, 10 * 60000, playing(a.wv));
+  assert.equal(loadsOf(a.wv).length, 1);
+  // The channel starts yet another one meanwhile: that is the one they get.
+  const b = await waiting();
+  await ml.refreshStreamTab('youtube', '@chan', 'CCCCCCCCCCC');
+  doc.activeElement = doc.body;
+  onVideo(b.wv, 'CCCCCCCCCCC');
+  await watchFor(t, 10 * 60000, playing(b.wv));
+  assert.deepEqual(loadsOf(b.wv), [], 'on it already');
+  assert.equal(logs().filter(l => /already on that broadcast/.test(l)).length, 1, 'asked once, not at every look');
+  // Closed, by the scan or by hand.
+  const c = await waiting();
+  ml.removeStreamTab('youtube', '@chan');
+  doc.activeElement = doc.body;
+  await watchFor(t, 10 * 60000);
+  assert.deepEqual(loadsOf(c.wv), []);
+});
+
+test('1-D3: a Kick cell on an address made from its name goes to the real one once a check has given it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  const GUESS = 'https://kick.com/foo_bar';
+  const SLUG = 'https://kick.com/foo-bar';
+  const known = [{ platform: 'kick', username: 'Foo_Bar', isLive: true, resolvedUrl: SLUG }];
+  const notFound = wv => () => { wv.sample = player({}, NO_PLAYER); }; // Kick's 404 page has no video in it
+  reset();
+  const { wv } = openCell('kick', 'Foo_Bar', GUESS);
+  assert.equal(wv.getAttribute('src'), GUESS);
+  await watchFor(t, 60000, notFound(wv));
+  assert.deepEqual([loadsOf(wv), count(wv, 'reload')], [[], 0]);
+  state.currentStatuses = known;
+  await watchFor(t, PLAYBACK_POLL_MS, notFound(wv));
+  assert.deepEqual(loadsOf(wv), [SLUG], 'at the next look');
+  assert.match(logs().at(-1), /Foo_Bar \(KICK\) was opened before its address was known\. Loading the right one\./);
+  wv.url = SLUG;
+  docId += 1;
+  await watchFor(t, 60 * 60000, playing(wv));
+  assert.deepEqual([loadsOf(wv), count(wv, 'reload')], [[SLUG], 0]);
+  // Kick leads back to the first one: said once, then left to the slow rules.
+  docId += 1;
+  wv.url = GUESS;
+  await watchFor(t, 60 * 60000, notFound(wv));
+  assert.equal(loadsOf(wv).length, 1);
+
+  // It plays there: Kick knows the channel by both. And a page that has just
+  // come up has not had the time to.
+  for (const late of [0, 1]) {
+    reset();
+    const { wv: fine } = openCell('kick', 'Foo_Bar', GUESS);
+    docId += 1;
+    state.currentStatuses = known;
+    if (late) await watchFor(t, PLAYBACK_POLL_MS, () => { fine.sample = player({ rs: 0, ahead: 0 }, { player: null }); });
+    await watchFor(t, 60 * 60000, playing(fine));
+    assert.deepEqual([loadsOf(fine), count(fine, 'reload')], [[], 0]);
+  }
+  // The user is doing something on it.
+  reset();
+  const { wv: busy } = openCell('kick', 'Foo_Bar', GUESS);
+  state.currentStatuses = known;
+  clickIn(busy);
+  await watchFor(t, 5 * 60000, () => { busy.sample = atWork(player({}, NO_PLAYER)); });
+  assert.deepEqual(loadsOf(busy), []);
+});
+
+// ── 5-D3 ────────────────────────────────────────────────────────────────────
+
+test('5-D3: a cell whose stream is popped out looks the same after the dashboard was loaded again, and comes back when the window closes', async () => {
+  reset();
+  const looks = cell => ({
+    poppedOut: cell.dataset.poppedOut, auto: cell.dataset.autoGhostedByPopout, ghost: cell.dataset.ghostMode,
+    active: cell.querySelector('.popout-btn').classList.contains('active'), title: cell.querySelector('.popout-btn').title,
+    ghostTitle: cell.querySelector('.ghost-mode-btn').title,
+  });
+  const { cell: byButton } = openCell('twitch', 'one');
+  await byButton.querySelector('.popout-btn').dispatch('click');
+  // The other one is put back by renderer.js, on a webview with no page yet:
+  // Electron throws at any call into it.
+  const { cell: restored, wv } = openCell('kick', 'two');
+  const run = wv.executeJavaScript;
+  const setMuted = wv.setAudioMuted;
+  const notYet = () => { throw new Error('The WebView must be attached to the DOM and the dom-ready event emitted before this method can be called.'); };
+  Object.assign(wv, { executeJavaScript: notYet, setAudioMuted: notYet });
+  ml.setCellPoppedOut('kick', 'Two', true);
+  assert.deepEqual(looks(restored), looks(byButton));
+  assert.deepEqual([restored.dataset.poppedOut, restored.dataset.autoGhostedByPopout, restored.dataset.ghostMode], ['true', 'true', 'true']);
+  Object.assign(wv, { executeJavaScript: run, setAudioMuted: setMuted });
+  await wv.dispatch('dom-ready');
+  assert.equal(wv.muted, true, 'silent, as the window is the one to hear');
+  for (const [cell, platform, name] of [[byButton, 'twitch', 'one'], [restored, 'kick', 'two']]) {
+    ml.setCellPoppedOut(platform, name, false);
+    assert.deepEqual([cell.dataset.poppedOut, cell.dataset.ghostMode, cell.querySelector('.popout-btn').classList.contains('active')], [undefined, 'false', false]);
+  }
+  // Ghosted by the user before: it stays that way.
+  const { cell: manual } = openCell('twitch', 'three');
+  await manual.querySelector('.ghost-mode-btn').dispatch('click');
+  await manual.querySelector('.popout-btn').dispatch('click');
+  assert.match(logs().at(-1), /in a floating window\.$/);
+  ml.setCellPoppedOut('twitch', 'three', false);
+  assert.equal(manual.dataset.ghostMode, 'true');
 });
 
 test('8-D2: every platform page is kept playing when it is muted, from the moment it has a document', async (t) => {

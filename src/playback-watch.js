@@ -70,7 +70,6 @@ function freshState() {
     times: null,         // currentTime of every <video> at the last answer
     seenPlaying: false,  // this document has played
     pausedInView: false, // and was then seen paused while the user could see it
-    stoppedUnseen: false, // seen paused out of sight before it was seen playing
     cutOff: false,       // and Chromium stopped it once it was out of sight
     errorSince: null,
     stuckSince: null,
@@ -97,6 +96,22 @@ function resetCounters(st) {
 function mayReload(st, now) {
   if (!st.reloads) return true;
   return now - st.reloadedAt >= RELOAD_WAITS_MS[Math.min(st.reloads, RELOAD_WAITS_MS.length - 1)];
+}
+
+// Whether the player in this answer stands still because the user stopped it.
+// Only the click tells (`byHand`, noted by noteUserScript in inject.js). A pause
+// puts Twitch and Kick back to 0 with nothing buffered (readyState 1), and so
+// does a quality switch that never finished; one that ran dry stops itself where
+// it was, and Kick's player never says which. Without a click it is a dead
+// player, or one the page stopped, and a lurked stream is to go on.
+//
+// Twitch and YouTube do say, and are believed: a Twitch player that stopped
+// itself still calls itself 'playing'. And one whose media is gone (readyState
+// 0) has died since, paused or not.
+export function stoppedByHand(sample) {
+  const v = sample && sample.main;
+  return !!v && v.paused && v.byHand === true && v.rs >= 1 && !v.ended && !sample.ytError
+    && (!sample.player || sample.player === 'paused');
 }
 
 // `obs` is one look at a cell:
@@ -169,7 +184,6 @@ export function watchPlayback(prev, obs) {
     st.times = null;
     st.seenPlaying = false;
     st.pausedInView = false;
-    st.stoppedUnseen = false;
     st.cutOff = false;
     resetCounters(st);
   }
@@ -209,8 +223,9 @@ export function watchPlayback(prev, obs) {
 
   // The user opened another page in this cell (their settings, another channel)
   // and is still in it. Loading the channel now would take it away from them,
-  // with whatever they had typed.
-  if (!obs.onChannel && obs.userThere) {
+  // with whatever they had typed. One they stopped the player on is known to be
+  // standing still, and is left alone as well (below).
+  if (!obs.onChannel && obs.userThere && !stoppedByHand(s)) {
     st.errorSince = null;
     st.stuckSince = null;
     return answer('unknown', { report: null });
@@ -236,15 +251,24 @@ export function watchPlayback(prev, obs) {
     return answer('unknown', { report: null });
   }
 
+  // Asked before anything below: in the tray the rest would take a pause the
+  // user made just before for Chromium's, start the player again and take the
+  // page's mute off for it.
+  if (stoppedByHand(s)) {
+    st.seenPlaying = true; // only a video that was playing can be paused
+    st.stuckSince = null;
+    st.dead = null;
+    return answer('user-paused');
+  }
+
   if (st.stuckSince === null) st.stuckSince = now;
   const stuckFor = now - st.stuckSince;
 
   if (v && !v.ended && s.player !== 'ended') {
     // Chromium will not start a muted video in a page nobody can see, and
     // starts it the moment the page is shown. With the app silencing the page
-    // anyway, the video's own mute can come off. Twitch calls this 'paused',
-    // so it has to be asked before the user's own pause. Left alone at first:
-    // the page may be about to start it by itself.
+    // anyway, the video's own mute can come off. Left alone at first: the page
+    // may be about to start it by itself.
     // It waits for good only when it is just the user's own mute in the way:
     // media ready, in a page that is not hidden. A page loaded while the window
     // was in the tray never even fetches the stream (readyState stays 0), and
@@ -254,23 +278,11 @@ export function watchPlayback(prev, obs) {
       return undecided('blocked', { action: obs.appMuted && before ? 'play' : null });
     }
 
-    // Kick's player says nothing about its state, but only a pause from its
-    // controls leaves it paused with its media still attached: one that died
-    // drops to readyState 0.
-    const pausedByUser = s.player === 'paused' || (obs.platform === 'kick' && v.paused && v.rs >= 1);
-    // Paused in plain view before two looks saw it move. One that Chromium
-    // refused to start is still at 0, so this one did play.
-    if (v.paused && !st.seenPlaying) {
-      if (obs.hidden) st.stoppedUnseen = true;
-      else if (pausedByUser && !st.stoppedUnseen && v.t >= MOVED_S) st.seenPlaying = true;
-    }
-
     // Chromium also stops a muted video that was already playing, when its page
     // goes out of sight (keepMutedPlayingScript in inject.js is there to
-    // prevent it), and its player then looks as if the user had paused it.
-    // Nobody pauses a player they cannot see, so a pause first seen out there is
-    // not the user's. Remembered, because starting it takes the mute off, and
-    // the mute is what gives this away.
+    // prevent it). One seen standing still before that was not stopped by it.
+    // Remembered, because starting it takes the mute off, and the mute is what
+    // gives this away.
     if (v.paused && st.seenPlaying) {
       if (!obs.hidden && !st.cutOff) st.pausedInView = true;
       else if (obs.hidden && v.muted && !st.pausedInView) st.cutOff = true;
@@ -282,12 +294,6 @@ export function watchPlayback(prev, obs) {
       }
       if (stuckFor < STALL_MS) return undecided('blocked', { action: obs.hidden ? 'play' : null });
       return dead('stalled', { action: reloadIfAllowed() });
-    }
-
-    if (pausedByUser && st.seenPlaying) {
-      st.stuckSince = null;
-      st.dead = null;
-      return answer('user-paused');
     }
 
     // Chromium's own pause of a page nobody is looking at: it has media ready

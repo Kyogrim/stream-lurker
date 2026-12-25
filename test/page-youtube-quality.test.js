@@ -24,6 +24,8 @@ function youtubePage({ options = REAL_MENU, theater = false, deadTheater = false
   let opens = 0;
   const showMain = () => {
     menu.textContent = '';
+    // An ad's menu, as read on a live page: subtitles, and nothing to pick.
+    if (player.matches('.ad-showing')) { menu.appendChild(doc.el('div', { class: 'ytp-menuitem' }, 'Subtitles/CCEnglish (auto-generated)')); return; }
     menu.appendChild(doc.el('div', { class: 'ytp-menuitem' }, 'Playback speedNormal'));
     const q = menu.appendChild(doc.el('div', { class: 'ytp-menuitem' }, 'Quality' + current));
     q.addEventListener('click', () => {
@@ -54,6 +56,7 @@ function youtubePage({ options = REAL_MENU, theater = false, deadTheater = false
     get selected() { return current; },
     get opens() { return opens; },
     select(label) { current = label; },
+    ad(on) { player.setAttribute('class', on ? 'html5-video-player ad-showing' : 'html5-video-player'); },
     get menuOpen() { return menu.style.display !== 'none'; },
     start(q) { page.run(qualityAndTheaterScript(q)); },
   };
@@ -66,6 +69,33 @@ test('Source selects the top real rendition, not Auto and not Premium (F87)', as
   assert.equal(p.selected, '1080p60 HD');
   assert.equal(p.menuOpen, false);
   assert.equal(JSON.parse(p.store.get('yt-player-quality')).data, 'highres');
+});
+
+test('3-D1: the settings menu stays shut while an ad runs, and the pick comes right after it', async () => {
+  const p = youtubePage();
+  p.ad(true);
+  p.start('160p');
+  for (let s = 0; s < 45; s += 0.5) {
+    await p.clock.advance(500);
+    assert.deepEqual([p.menuOpen, p.opens], [false, 0], `${s} s into the ad`);
+  }
+  p.ad(false);
+  await p.clock.advance(5_000);
+  assert.deepEqual([p.selected, p.menuOpen, p.opens], ['144p', false, 1], 'within 5 s of the ad');
+  // An ad in the middle of the stream changes nothing about it.
+  p.ad(true);
+  await p.clock.advance(30_000);
+  p.ad(false);
+  await p.clock.advance(30_000);
+  assert.deepEqual([p.selected, p.opens], ['144p', 1]);
+  // One that starts while the menu is open does not leave it there.
+  const q = youtubePage();
+  q.start('160p');
+  await q.clock.advance(3_000);
+  assert.equal(q.menuOpen, true);
+  q.ad(true);
+  await q.clock.advance(10_000);
+  assert.equal(q.menuOpen, false);
 });
 
 test('160p still lands on 144p, and 480p on 480p', async () => {

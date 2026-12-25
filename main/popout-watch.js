@@ -35,6 +35,17 @@ async function loadRules() {
   return { ...watch, ...inject, ...recovery, ...guest };
 }
 
+// Has a page note what the user does in it (noteUserScript in inject.js), for
+// the watch of a pop-out and of a cell alike. Through the frame: the
+// executeJavaScript of the contents waits until the page has stopped loading,
+// measured at 10 to 13 s after dom-ready on Kick and Twitch. Twitch played after
+// 3.5 s, and a pause in between would have been taken for a dead player.
+function noteUser(contents, rules) {
+  try {
+    contents.mainFrame.executeJavaScript(rules.noteUserScript).catch(() => { /* page navigating */ });
+  } catch (err) { /* closed, or its process is gone */ }
+}
+
 //   win         the pop-out's BrowserWindow
 //   openedOn    the address it was opened on
 //   channelUrl  () => the channel's own address
@@ -42,7 +53,7 @@ async function loadRules() {
 //   isOnline    () => whether the PC has a network
 //   report      (state) => void, one of PLAYBACK_STATES, on every look that
 //               says something
-// Returns { look, stop }. It stops by itself when the window closes.
+// Returns { look, stop, isUsers }. It stops by itself when the window closes.
 function watchPopout(win, {
   platform, username, openedOn, channelUrl, rules, isOnline, report, log, timers = defaultTimers,
 }) {
@@ -57,6 +68,7 @@ function watchPopout(win, {
   // The user stopped it. That player can die as well, and Twitch's calls itself
   // paused either way, but loading it again would start what they stopped.
   let pausedByUser = false;
+  let openedByUser = false;  // the page is one they went to, not the channel's
   let reloaded = false;      // and not seen playing since
 
   const isHome = (url) => {
@@ -76,12 +88,31 @@ function watchPopout(win, {
     return sample && Array.isArray(sample.videos) ? sample : null;
   };
 
+  // Remembered until the page is the channel's again: a video they picked is
+  // still theirs when YouTube goes on to the one after it.
+  const noteMove = (sample, url, home) => {
+    if (home) openedByUser = false;
+    else if (rules.openedByUser(url, sample)) openedByUser = true;
+  };
+
+  // Theirs to keep, whatever the channel does (refreshPopout in main.js): they
+  // paused it, or went to another page in it. Asked again now, because the last
+  // look can be 13 s old.
+  const isUsers = async () => {
+    const sample = failure ? null : await probe();
+    if (win.isDestroyed()) return false;
+    const url = contents.getURL();
+    noteMove(sample, url, isHome(url));
+    return openedByUser || pausedByUser || rules.stoppedByHand(sample);
+  };
+
   const look = async () => {
     if (win.isDestroyed()) return;
     const sample = failure ? null : await probe();
     if (win.isDestroyed()) return;
     const url = contents.getURL();
     const home = isHome(url);
+    noteMove(sample, url, home);
     const { st: next, state, report: said, action } = rules.watchPlayback(st, {
       now: Date.now(),
       down: !!failure,
@@ -98,9 +129,11 @@ function watchPopout(win, {
     });
     st = next;
     // Not on 'playing' alone: a paused player that dies goes back to 0, which
-    // reads as movement.
+    // reads as movement. And one they started again may never get to play: the
+    // page notes that click as well (byHand is false from then on).
     if (state === 'user-paused') pausedByUser = true;
     else if (state === 'playing' && !(sample.main && sample.main.paused)) pausedByUser = false;
+    else if (sample && sample.main && sample.main.byHand === false) pausedByUser = false;
 
     if (state === 'playing' && reloaded) {
       reloaded = false;
@@ -109,8 +142,11 @@ function watchPopout(win, {
     if (action === 'reload') {
       log(`[Pop-out] ${name}: ${rules.RELOAD_REASON[state]}. Loading it again.`);
       reloaded = true;
-      // The page of a finished YouTube broadcast only brings that one back.
-      if (state === 'ended') contents.loadURL(channelUrl()).catch(() => { /* did-fail-load has it */ });
+      // The page of a finished YouTube broadcast only brings that one back. And
+      // one opened before Kick's own address for this channel was known can be a
+      // 404, however often it is loaded.
+      const guessed = !st.seenPlaying && streamPage(url) === streamPage(`https://kick.com/${username}`);
+      if (state === 'ended' || guessed) contents.loadURL(channelUrl()).catch(() => { /* did-fail-load has it */ });
       else contents.reload();
     }
     if (said) report(pausedByUser ? 'user-paused' : said);
@@ -169,7 +205,7 @@ function watchPopout(win, {
     timers.clearTimeout(retryTimer);
   };
   win.once('closed', stop);
-  return { look, stop };
+  return { look, stop, isUsers };
 }
 
-module.exports = { streamPage, loadRules, watchPopout };
+module.exports = { streamPage, loadRules, noteUser, watchPopout };

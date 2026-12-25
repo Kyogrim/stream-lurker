@@ -9,10 +9,10 @@ import {
 import { switchTab } from './tabs.js';
 import { createStreamWebview, reattachStreamWebview, streamWebviewSrc } from './stream-webview.js';
 import {
-  describeCellFailure, planCellRecovery, isChannelPage, isTwitchLoginPage,
+  describeCellFailure, planCellRecovery, isChannelPage, isTwitchLoginPage, openedByUser,
   MAX_RELOADS, RELOAD_WINDOW_MS, LOAD_RETRY_LOG_MS,
 } from './cell-recovery.js';
-import { watchPlayback, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON } from './playback-watch.js';
+import { watchPlayback, stoppedByHand, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON } from './playback-watch.js';
 import { guestReady, holdWhilePending, withTimeout } from './guest-call.js';
 import { theaterKeyDecision } from './theater-key.js';
 import { guestLogLine, createLineDeduper } from './guest-console.js';
@@ -55,9 +55,10 @@ const PROBE_TIMEOUT_MS = 5 * 1000;
 const probing = new WeakSet();
 
 // A cell on Twitch's login page, or on any other page the user opened in it,
-// keeps the page this long for a user who clicked into it and is now in another
-// window, fetching a password or a code. With this window focused there is no
-// limit.
+// keeps the page this long after the user last clicked, typed or scrolled in it:
+// they may be reading, or in another window, fetching a password or a code. Not
+// for as long as the focus stays there, which can be all night, with the stream
+// behind that page long dead.
 const AWAY_MS = 10 * 60 * 1000;
 
 function lifeOf(cell) {
@@ -78,11 +79,15 @@ function lifeOf(cell) {
       watch: null,         // what the playback watch remembers (playback-watch.js)
       watchReloaded: false, // it loaded this stream again and has not seen it play since
       stopsUnseen: null,   // whether Chromium would stop the player out of sight, at the last look
-      focusedAt: 0,        // the last look that found the user in this page
+      workedAt: 0,         // when the user last did something in this page
+      openedByUser: false, // its YouTube page is one they went to, not the channel's
+      dueBroadcast: null,  // a new broadcast that waits until they have left it (refreshStreamTab)
+      movedTo: '',         // the address a page opened on a guessed one was sent on to
       loginSince: null,    // when this cell landed on Twitch's login page
       loginTimer: null,
       // Bound in bindCellActions: one look at the player, and a fresh load.
       look: null,
+      usersPage: null,
       loadAgain: null,
       // Restarts recovery with a fresh budget (bound in bindCellActions);
       // setCellPoppedOut calls it when the pop-out that held it off closes.
@@ -610,6 +615,7 @@ function bindCellActions(cell, platform, username) {
   // page main refuses to reload. `fresh` says the broadcast that page belongs to
   // is over, so the channel's address is loaded even from the channel's page.
   const loadAgain = ({ fresh = false } = {}) => {
+    life.dueBroadcast = null; // whichever way, this gets the channel's current one
     const status = cellStatus();
     const src = streamWebviewSrc(platform, username, status);
     try {
@@ -756,17 +762,35 @@ function bindCellActions(cell, platform, username) {
 
   // ── Dead player recovery (policy in playback-watch.js) ──
   // The user is at work in this page: it has the keyboard focus, in a window
-  // that is on screen. `since` is when they were last known to be, for a user
-  // who is in another window right now.
+  // that is on screen, and they did something in it a moment ago. Only the page
+  // knows that last part (`focused` and `idleMs` in the probe): while the focus
+  // is in a webview, document.hasFocus() is false out here. `since` is another
+  // time they were known to be there.
   const hasTheKeyboard = () => document.activeElement === webview && !windowHidden();
-  const userThere = (since) => hasTheKeyboard() && (document.hasFocus() || Date.now() - since < AWAY_MS);
+  const userThere = (since = 0) => hasTheKeyboard() && Date.now() - Math.max(since, life.workedAt) < AWAY_MS;
+
+  // The user is at work in this YouTube page, and it is one they went to or
+  // stopped: a new broadcast has to wait for them. Not for a page that only had
+  // a click on its volume, nor for a video YouTube went on to by itself.
+  life.usersPage = (sample) => {
+    // (A Google sign-in page has no script of ours to say when.)
+    if (hasTheKeyboard() && sample?.focused) life.workedAt = Math.max(life.workedAt, Date.now() - (sample.idleMs ?? 0));
+    const url = currentUrl();
+    // Remembered until the page is the channel's again: a video they picked is
+    // still theirs when YouTube goes on to the one after it.
+    if (isChannelPage(url, streamWebviewSrc(platform, username, cellStatus()))) life.openedByUser = false;
+    else if (openedByUser(url, sample)) life.openedByUser = true;
+    return p === 'youtube' && userThere() && (life.openedByUser || stoppedByHand(sample));
+  };
 
   // One look at this cell. `sample` is the page's answer, null when it gave
   // none. Returns what to tell main, or null.
   life.look = (sample) => {
     life.stopsUnseen = sample?.main ? sample.main.muted === true && !sample.main.kept : null;
-    if (hasTheKeyboard() && document.hasFocus()) life.focusedAt = Date.now();
+    const usersPage = life.usersPage(sample);
     const url = currentUrl();
+    const src = streamWebviewSrc(platform, username, cellStatus());
+    const lookedBefore = !!sample && life.watch?.doc === sample.doc;
     const down = cell.dataset.crashed === 'true';
     const login = life.loginSince === null ? null : { since: life.loginSince, userThere: userThere(life.loginSince) };
     // Popped out, this copy goes on lurking, so it is looked after like any
@@ -779,9 +803,9 @@ function bindCellActions(cell, platform, username) {
       unknown: !down && !login && !sample,
       login,
       platform: p,
-      onChannel: isChannelPage(url, streamWebviewSrc(platform, username, cellStatus()))
-        || (p === 'youtube' && /^https:\/\/www\.youtube\.com\/(watch\?|live\/)/.test(url)),
-      userThere: userThere(life.focusedAt),
+      onChannel: isChannelPage(url, src)
+        || (p === 'youtube' && !usersPage && /^https:\/\/www\.youtube\.com\/(watch\?|live\/)/.test(url)),
+      userThere: userThere(),
       hidden: windowHidden() || !isCellOnScreen(cell),
       appMuted: muteBtn.classList.contains('muted') || cell.dataset.ghostMode === 'true',
       offline: navigator.onLine === false,
@@ -806,6 +830,16 @@ function bindCellActions(cell, platform, username) {
       // watchPlayback spaces these out itself and never closes the cell.
       cell.dataset.crashed = 'true';
       recoveryLoad();
+    } else if (!down && !usersPage && life.dueBroadcast !== null) {
+      refreshStreamTab(platform, username, life.dueBroadcast);
+    } else if (!down && lookedBefore && !st.seenPlaying && !userThere() && src !== life.movedTo
+        && !isChannelPage(url, src) && isChannelPage(url, streamWebviewSrc(platform, username))) {
+      // Opened before any check had given Kick's own address for this channel,
+      // so on one made from its name, which can be a 404. A check has now, and
+      // nothing has played here. Once per address, wherever it leads.
+      life.movedTo = src;
+      appendLogMessage(`[Lurk] ${username} (${PLAT}) was opened before its address was known. Loading the right one.`);
+      life.loadChannel();
     }
     return report && { key, state: report };
   };
@@ -896,19 +930,8 @@ function bindCellActions(cell, platform, username) {
     let url = '';
     try { url = webview.getURL() || ''; } catch (err) { /* webview not ready */ }
     window.api.popoutStream(platform, username, url);
-    popoutBtn.classList.add('active');
-    popoutBtn.title = 'Pop-out window open (click to re-focus it)';
-    cell.dataset.poppedOut = 'true';
-
-    // Hide the in-grid copy so the same stream isn't drawn twice.
-    // Mark it as auto-ghosted so we only resume it (not a manually-ghosted cell)
-    // when the pop-out window closes.
-    let note = '';
-    if (cell.dataset.ghostMode !== 'true') {
-      cell.dataset.autoGhostedByPopout = 'true';
-      ghostBtn?.click();
-      note = ' (grid copy hidden to save CPU)';
-    }
+    const note = cell.dataset.ghostMode === 'true' ? '' : ' (grid copy hidden to save CPU)';
+    setCellPoppedOut(platform, username, true);
     appendLogMessage(`[Pop-out] Opened ${username} (${platform.toUpperCase()}) in a floating window${note}.`);
   });
 
@@ -931,7 +954,9 @@ function bindCellActions(cell, platform, username) {
     else cell.removeAttribute('data-ghost-mode');
     applyAudio();
 
-    webview.executeJavaScript(newGhostState ? ghostSuspendScript : ghostResumeScript).catch(err => console.error(err));
+    try {
+      webview.executeJavaScript(newGhostState ? ghostSuspendScript : ghostResumeScript).catch(err => console.error(err));
+    } catch (err) { /* not attached yet; dom-ready applies it */ }
     appendLogMessage(newGhostState
       ? `[Ghost Mode] Hid the video of ${username}. The stream keeps running.`
       : `[Ghost Mode] Showing the video of ${username} again.`);
@@ -1049,8 +1074,9 @@ export function createStreamTab(platform, username, { sync = true } = {}) {
   if (sync) syncActiveTabs();
 }
 
-// Reflect pop-out window state on the cell's pop-out button. Called when the
-// floating window is closed (from main) so the button returns to its idle look.
+// Puts a cell in the state that goes with an open pop-out window, or back in its
+// own. Called when the window is opened, when main says it was closed, and for
+// every window still open when the dashboard has been loaded again.
 export function setCellPoppedOut(platform, username, on) {
   const cell = document.getElementById(gridCellId(platform, username));
   if (!cell) return;
@@ -1065,6 +1091,13 @@ export function setCellPoppedOut(platform, username, on) {
 
   if (on) {
     cell.dataset.poppedOut = 'true';
+    // Hide the in-grid copy so the same stream isn't drawn twice.
+    // Mark it as auto-ghosted so we only resume it (not a manually-ghosted cell)
+    // when the pop-out window closes.
+    if (cell.dataset.ghostMode !== 'true') {
+      cell.dataset.autoGhostedByPopout = 'true';
+      cell.querySelector('.ghost-mode-btn')?.click();
+    }
   } else {
     delete cell.dataset.poppedOut;
     // Show the video again if we hid it when this cell was popped out
@@ -1128,8 +1161,10 @@ export function removeStreamTab(platform, username, { sync = true } = {}) {
 // Main's scan found another broadcast on the channel of an open cell whose page
 // stays with the old one (YouTube, see main/scan-planner.js). The page may have
 // moved on already, when the playback watch or the user loaded it again after
-// the old broadcast ended: then it is left alone. No answer, or any other
-// answer, and it is loaded.
+// the old broadcast ended: then it is left alone. A user at work in another page
+// of the cell, or who has stopped the player and is still there, keeps it until
+// they have left (life.look asks again then). No answer, or any other answer,
+// and it is loaded.
 export async function refreshStreamTab(platform, username, videoId) {
   const cell = document.getElementById(gridCellId(platform, username));
   if (!cell) return;
@@ -1140,13 +1175,21 @@ export async function refreshStreamTab(platform, username, videoId) {
       on = await withTimeout(webview.executeJavaScript(playingVideoScript), PROBE_TIMEOUT_MS);
     } catch { /* hung, or gone while it was being asked */ }
     if (on === videoId) {
+      if (cellLife.has(cell)) cellLife.get(cell).dueBroadcast = null;
       appendLogMessage(`[Lurk] ${username} (${platform.toUpperCase()}) is already on that broadcast.`);
       return;
     }
   }
+  const sample = await probePlayer(cell, webview);
+  const life = cellLife.get(cell);
+  if (life?.usersPage?.(sample)) {
+    if (life.dueBroadcast === null) appendLogMessage(`[Lurk] You are using the page of ${username} (${platform.toUpperCase()}). The broadcast is loaded once you have left it.`);
+    life.dueBroadcast = videoId || '';
+    return;
+  }
   // Nothing left to load when the cell was closed in the meantime: its life went
   // with it.
-  cellLife.get(cell)?.loadChannel?.();
+  life?.loadChannel?.();
 }
 
 // The default quality may have changed: hands it to the page of every open
