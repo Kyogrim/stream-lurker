@@ -12,6 +12,14 @@
 // headers, and (3) navigator.userAgentData in src/twitch-preload.js, which
 // derives its version from the UA string. The UA keeps Chrome's reduced
 // MAJOR.0.0.0 form; a full build number there would itself look non-Chrome.
+//
+// session.setUserAgent does not reach all of (1): a cross-site frame (an ad, an
+// embedded check) and a page's shared and service workers read
+// app.userAgentFallback instead, so main.js sets both. Without it they report
+// the raw Electron string, app name and exact build included.
+//
+// YouTube cells and pop-outs are the exception: they say who they are. See
+// cellUserAgent.
 
 const MIN_CHROME_MAJOR = 137;
 
@@ -31,6 +39,28 @@ function normalizeUserAgent(rawUA, fullVersion) {
     .trim();
 }
 
+// The token a YouTube cell adds to its UA, and what applyClientHints looks for.
+const APP_TOKEN = 'StreamLurker/';
+
+// YouTube holds a browser that says it is plain Chrome to an integrity check
+// that an embedded page does not pass: the player stopped 52-60 s in, every
+// time ('ump.spsrejectfailure'), and kept playing with the app named in the UA.
+function youtubeCellUserAgent(normalizedUA, appVersion) {
+  return `${normalizedUA} ${APP_TOKEN}${appVersion}`;
+}
+
+// The Google hosts are the consent and sign-in pages a YouTube cell can sit on:
+// a cell moved in the grid re-attaches from its last URL, and keeps the UA it
+// attached with when it gets back to YouTube.
+const YOUTUBE_CELL_HOST = /(^|\.)youtube(-nocookie)?\.com$|^(accounts|consent)\.google\.com$/i;
+
+// The UA for a stream cell or pop-out that opens on `url`.
+function cellUserAgent(url, normalizedUA, appVersion) {
+  let host = '';
+  try { host = new URL(String(url)).hostname; } catch (e) { /* not a YouTube page */ }
+  return YOUTUBE_CELL_HOST.test(host) ? youtubeCellUserAgent(normalizedUA, appVersion) : normalizedUA;
+}
+
 function osPlatformName(platform) {
   return platform === 'darwin' ? 'macOS' : platform === 'linux' ? 'Linux' : 'Windows';
 }
@@ -43,9 +73,14 @@ function setHeader(headers, name, value) {
   headers[name] = value;
 }
 
-function hasHeader(headers, name) {
+function getHeader(headers, name) {
   const lower = name.toLowerCase();
-  return Object.keys(headers).some(k => k.toLowerCase() === lower);
+  const key = Object.keys(headers).find(k => k.toLowerCase() === lower);
+  return key === undefined ? undefined : headers[key];
+}
+
+function hasHeader(headers, name) {
+  return getHeader(headers, name) !== undefined;
 }
 
 // Rewrites the client-hint headers of one request in place. The low-entropy
@@ -53,7 +88,10 @@ function hasHeader(headers, name) {
 // site that asked for them (Accept-CH), and would otherwise carry the real
 // build and Chromium's own brand list; they are rewritten to the same brands,
 // with the same full versions the preload's getHighEntropyValues reports.
+// A request that names the app keeps Chromium's own hints: claiming to be
+// Google Chrome next to that would be two identities in one request.
 function applyClientHints(headers, { major, full, platform }) {
+  if (String(getHeader(headers, 'user-agent') || '').includes(APP_TOKEN)) return headers;
   setHeader(headers, 'sec-ch-ua', `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not-A.Brand";v="99"`);
   setHeader(headers, 'sec-ch-ua-mobile', '?0');
   setHeader(headers, 'sec-ch-ua-platform', `"${osPlatformName(platform)}"`);
@@ -70,6 +108,8 @@ module.exports = {
   MIN_CHROME_MAJOR,
   spoofedChromeVersion,
   normalizeUserAgent,
+  youtubeCellUserAgent,
+  cellUserAgent,
   osPlatformName,
   applyClientHints,
 };
