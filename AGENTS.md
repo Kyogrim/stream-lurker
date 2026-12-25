@@ -471,22 +471,38 @@ the background, so a release reaches only the users who click, whenever they cli
 - **The playback watch** looks at every player each 13 s (`PLAYBACK_POLL_MS`), never at the length of
   an ad: at 15 s a break of 15 s ads read as a frozen player. The dashboard watches the cells, the grid
   copy of a popped-out stream included; main watches the pop-out windows (`main/popout-watch.js`). A
-  pop-out the user paused or took to another page is never loaded again. Minutes count while either
-  copy plays.
+  pop-out the user paused or took to another page is never loaded again, not for a new broadcast
+  either. Minutes count while either copy plays.
+- **"The user paused it" is never read from the player alone.** On Twitch and Kick a paused player, a
+  starved one and one in the middle of a quality switch look the same (`currentTime` 0, nothing
+  buffered). Only the click tells: `noteUserScript` (`src/inject.js`) notes a pause or a page change
+  that came within 5 s of a real click or key (`navigator.userActivation`), and the probe hands it on
+  as `byHand`, `movedByHand` and `idleMs`. Main puts that script in every cell and pop-out at
+  `dom-ready` through `contents.mainFrame` (`noteUser` in `main/popout-watch.js`), because
+  `webContents.executeJavaScript` and `webview.executeJavaScript` wait until the page has stopped
+  loading: 10 to 13 s after `dom-ready` on Kick and Twitch, which can play after 4 s.
+- **The user is at work in a cell** when its webview is the active element of a window on screen and
+  the page saw a click, key or scroll in the last 10 minutes (`userThere` in `src/multi-lurk.js`).
+  `document.hasFocus()` in the dashboard is false while the focus is in a webview.
 - **Muted players in the tray.** Chromium pauses a video that was never heard once its page is out of
   sight. `keepMutedPlayingScript` (`src/inject.js`) gives each muted video one inaudible moment of
   sound as it starts, at volume 0.0001 (0 does not count), and puts its mute and volume back at once.
 - **Default quality:** the page script reads `window.__quality` on every tick, so a new default reaches
   streams that are already open. Whatever changes `defaultQuality` calls `applyDefaultQuality()`
   (`src/multi-lurk.js`), which calls only the pages that were given another value. A cell's own switch
-  goes through `autoQualityScript` (`src/inject.js`). Pop-outs have no auto quality.
+  goes through `autoQualityScript` (`src/inject.js`). While an ad runs, the YouTube script leaves the
+  settings menu shut and picks right after it. Pop-outs have no auto quality.
 - **Scan results:** `error` means the check failed and never closes an open cell. `notFound` (no
   Twitch channel with that login) and `skipped` (platform switched off) are clean offline results and
   do. `resolvedUrl` is the page a cell loads (Kick, Rumble); a cell keeps the last one a check without
-  an error gave (`cellStatus` in `src/multi-lurk.js`). `sessionId` is the broadcast's own id. A new one
-  on an open YouTube cell or pop-out loads the channel's /live address again, unless the page says it is
-  on that video already (`playingVideoScript`). One it was on before does so only after two scans in a
-  row, and each return without a new broadcast in between takes twice as many, up to eight. A scan
+  an error gave (`cellStatus` in `src/multi-lurk.js`). A Kick cell or pop-out opened before any check
+  gave one is on an address made from the name, and goes to the real one once a check has it.
+  `sessionId` is the broadcast's own id. A new one on an open YouTube cell or pop-out loads the
+  channel's /live address again, unless the page says it is on that video already
+  (`playingVideoScript`), or the user paused it or went to another page in it: a cell gets the new
+  broadcast once they have left it, a pop-out stays as it is. One it was on before does so only after
+  two scans in a row, and each return without a new broadcast in between takes twice as many, up to
+  eight. A scan
   covers the monitored list plus every open stream that is not on it, so a removed streamer's cell
   closes when its stream ends. The dashboard gets both (`scanTargets` and `dashboardResults` in
   `main/scan-planner.js`), so whatever lists or counts channels goes through `visibleStatuses`.
@@ -506,24 +522,41 @@ the background, so a release reaches only the users who click, whenever they cli
   `main/session-health.js`: a clear "no" from the platform (Twitch 401, YouTube signed out, Kick's
   `session_token` gone), twice, at least 10 minutes apart. A cell stuck on Twitch's login page counts
   as the first. A failed page load, 403, 429, 5xx or a 200 without a user never counts, and an expiry
-  never deletes cookies. A background re-sync must not clear a pending verdict. Two exceptions. At
+  never deletes cookies. A background re-sync must not clear a pending verdict unless the platform
+  confirmed the session during it (Twitch naming the account, for example). Two exceptions. At
   launch, an account whose sign-in cookie is gone (or a placeholder Twitch account whose token gets a
   401) ends after that one check, which looks for the cookie twice, 5 s apart; the user is told at most
   once a week per platform, unless they signed in or out by hand in between (`mayAnnounceAtLaunch`,
   `config.launchExpiryToldAt`). And a refused Connect or paste whose previous cookies cannot be put back
   disconnects the account without a notification, because its answer says so. Neither a re-sync nor a
-  launch connects a Kick account that Kick has not confirmed; only a Connect click may.
+  launch connects a Kick account that Kick has not confirmed; only a Connect click may. A launch that
+  finds a Google sign-in without a stored account asks YouTube first as well
+  (`checkFoundYouTubeSession`, about 45 s after launch, then every 45 minutes until YouTube gives a
+  clear answer). `youtubeExpiredFingerprint` is deleted only once the account is connected, never when
+  an import starts. The first launch after v0.14 (no `dashboardStorageMigrated` in the config) clears a
+  "Kick User" without a Kick sign-in cookie and announces nothing: v0.14 stored that name for anyone
+  who had opened a Kick stream.
 - **Writing sign-in cookies:** one sign-in by hand (a Connect click or a paste) at a time per platform
   (`importingByHand`, `createManualImports` in `main/account-state.js`). Every import takes an
   `importTicket`: `claim()` before the first write, `valid()` after every await and before every cookie,
-  then `refuse()` or `undo()`. A Sign Out always ends an import that is running.
+  then `refuse()` or `undo()`. A Sign Out always ends an import that is running. The sign-in window
+  turns the extension's re-sync off only for a session made in it: it compares `readSessionId` when it
+  opens with the one it detects, and leaves out a token a re-sync wrote meanwhile.
   `ses.cookies.get({ domain })` leaves out the cookies of subdomains (measured on Electron 44.13.3): use
   `readSiteCookies(site)` in `main.js`.
+- **A Connect in the extension outlives its popup.** The popup closes on the first click anywhere else
+  while the app goes on signing in. The popup stores the click first (`startConnect`,
+  `pendingConnects`), and the worker (one-minute alarm, and before every re-sync) and the next popup
+  ask the app through `/import-result` (`settleConnects`). Only the app's yes puts a platform in
+  `connectedPlatforms`; marking it earlier would push a refused session over the working one every 30
+  minutes.
 - **Showing the dashboard:** `showDashboard()`, never `mainWindow.show()` alone. It does nothing while
   a quit is running (a new window would keep the quit from finishing) and opens a new dashboard when
   the old one is gone. To tell the two apart it calls `app.quit()` and refuses the `before-quit` ahead
   of every other listener (`quitInProgress` in `main/dashboard-window.js`), so a `before-quit`
-  listener does nothing when `event.defaultPrevented` is already set: nothing is quitting.
+  listener does nothing when `event.defaultPrevented` is already set: nothing is quitting. Pop-out
+  windows outlive a dashboard that crashed: the new page asks main for them (`get-popped-out-streams`)
+  and `setCellPoppedOut` puts the cells back, ghosted.
 - **Startup entries.** Every copy of the app, unpacked test builds included, writes the same Windows
   startup entry name, so `main/login-item.js` removes an entry only after reading it and seeing that
   it runs this exe. Never clear the default name unread: a test build with the setting off would switch

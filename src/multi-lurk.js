@@ -545,6 +545,8 @@ function bindCellActions(cell, platform, username) {
     if (message.includes('[Twitch Theater] Need Alt+T')) {
       const decision = theaterKeyDecision(life.altTSent, {
         url: currentUrl(),
+        // False while the focus is in any webview, this one included: a cell
+        // the user is working in gets its key once they have left it.
         windowFocused: document.hasFocus(),
         cellVisible: isCellOnScreen(cell),
         focusOwner: focusOwnerFor(webview),

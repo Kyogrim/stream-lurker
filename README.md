@@ -171,7 +171,9 @@ First launch walks you through it, and you can reopen the guide any time from
 - The connector extension reads a platform's cookies in your browser when you click
   **Connect** for it. After that it re-reads and re-sends them by itself about every 30
   minutes, for the platforms you connected and only while its pairing code is filled in,
-  because Google keeps rotating its sign-in tokens and a one-time copy goes stale.
+  because Google keeps rotating its sign-in tokens and a one-time copy goes stale. You can close
+  the popup while a Connect is running: the extension asks Stream Lurker about a minute later
+  whether it worked, and shows the result the next time you open it.
   - **What it sends.** Twitch: `twitch.tv` cookies. Kick: `kick.com` cookies. YouTube:
     `youtube.com` cookies, plus the ones set for `google.com` and `accounts.google.com`
     themselves. Those Google cookies are your Google account sign-in, not just YouTube's.
@@ -182,10 +184,10 @@ First launch walks you through it, and you can reopen the guide any time from
     challenge and checks the answer before it sends anything. The app refuses imports with the
     wrong code (after five wrong codes in a row it refuses every import for a minute) and
     refuses requests that come from web pages.
-  - **Signing out.** Sign a platform out in Stream Lurker, or connect it from inside the app
-    instead, and the app turns down the extension's automatic re-sync for it; the extension
-    then stops syncing that platform and its popup says so. Clicking **Connect** for it in the
-    extension turns syncing back on.
+  - **Signing out.** Sign a platform out in Stream Lurker, or sign in to it with another
+    session from inside the app, and the app turns down the extension's automatic re-sync for
+    it; the extension then stops syncing that platform and its popup says so. Clicking
+    **Connect** for it in the extension turns syncing back on.
   - **Stopping it.** Click **Stop** next to a platform in the popup's Auto-sync list, clear
     the pairing code to pause all syncing, or remove the extension. **New code** in Platform
     Logins makes the app reject the code the extension has saved.
