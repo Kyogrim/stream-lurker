@@ -5,7 +5,8 @@
 //        without a timer sending the renderer's config snapshot to main
 //   G4.5 a failed sync never replaces the stored schedule
 //   audit 40  a new day starts a sync, for the column no earlier one covered
-//   audit 77  the Sync button says Kick has no schedule
+//   audit 77  the Sync button says Kick has no schedule, also for a click that
+//        joined a sync already running (stats D1)
 // Run: node --test test/renderer-calendar-sync.test.js
 
 'use strict';
@@ -701,4 +702,46 @@ test('audit 77: after a clean manual sync the status says Kick has no schedule, 
   // A failure is the more useful thing to say.
   answer = { events: [], failed: ['twitch:a'], ok: 1, saved: true };
   assert.equal(await statusFor({ streamers: [twitch, kick] }), '1 streamer(s) could not be synced.');
+});
+
+test('stats D1: a click that joins the automatic sync says how that one went', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: WED_NOON });
+  let settle;
+  const env = setup({ api: { syncPlatformSchedules: () => { env.calls.push(['sync']); return new Promise((resolve, reject) => { settle = { resolve, reject }; }); } } });
+  t.after(env.restore);
+  const cal = await loadCalendar();
+  cal.setupCalendarHandlers();
+  state.platformSchedules = [];
+  state.currentConfig = { calendarEvents: [], streamers: [{ platform: 'twitch', username: 'a' }, { platform: 'kick', username: 'b' }] };
+  cal.startCalendarAutoRefresh({ firstSyncDelayMs: 5000 });
+  let runs = 0;
+  const joined = async (finish, wait) => {
+    t.mock.timers.tick(wait);
+    await flush();
+    assert.equal(env.calls.length, ++runs, 'the automatic sync is running');
+    const click = env.syncBtn.dispatch('click');
+    assert.equal(env.status.textContent, '');
+    finish();
+    await click;
+    await flush();
+    assert.equal(env.calls.length, runs, 'joined, not a sync of its own');
+    assert.equal(env.syncBtn.disabled, false);
+    return env.status.textContent;
+  };
+  const SIX_HOURS = 6 * HOUR;
+  assert.equal(await joined(() => settle.resolve(answered([])), 5000), 'Kick has no schedule to sync.');
+  assert.equal(await joined(() => settle.resolve({ events: [], failed: ['twitch:a'], ok: 1, saved: true }), SIX_HOURS), '1 streamer(s) could not be synced.');
+  assert.equal(await joined(() => settle.resolve({ events: [], failed: ['twitch:a'], ok: 0, saved: false }), SIX_HOURS), 'Sync failed; kept the previous schedule.');
+  const error = console.error;
+  console.error = () => {};
+  t.after(() => { console.error = error; });
+  assert.equal(await joined(() => settle.reject(new Error('ipc down')), HOUR), 'Sync failed; kept the previous schedule.');
+  // An automatic sync nobody clicked for leaves the status alone.
+  env.status.textContent = 'untouched';
+  t.mock.timers.tick(HOUR);
+  await flush();
+  assert.equal(env.calls.length, ++runs);
+  settle.resolve(answered([]));
+  await flush();
+  assert.equal(env.status.textContent, 'untouched');
 });
