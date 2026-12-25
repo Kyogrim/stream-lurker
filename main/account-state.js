@@ -48,10 +48,10 @@ function hasKickSessionToken(cookies) {
 const YOUTUBE_STABLE_AUTH_COOKIE = /^(SID|HSID|SSID|APISID|SAPISID|__Secure-[13]PSID|__Secure-[13]PAPISID)$/;
 
 // Identifies one set of Google session cookies without storing them: a short
-// hash, recorded when YouTube confirms that set is signed out. Any new cookies
-// (an extension re-sync, a paste, a real sign-in) hash differently, so the
-// marker clears itself however they arrived. null when there is nothing to
-// fingerprint.
+// hash, recorded when YouTube confirms that set is signed out. That it was
+// recorded at all is what counts afterwards: YouTube's page deletes half of a
+// session it refuses, so the same dead one hashes differently once a re-sync
+// has written it again. null when there is nothing to fingerprint.
 function youtubeAuthFingerprint(cookies) {
   const parts = new Set();
   for (const c of cookies || []) {

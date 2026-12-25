@@ -181,11 +181,10 @@ let configLockReason = '';
 // Set while .bak stands in for a config.json that could not be read: that file
 // is healthy and one save newer, so the first save keeps it (keepUnreadConfig).
 let configUnread = false;
-// Set while the config is one no version from 0.15 on has run with. Up to 0.14
-// the app stored 'Kick User' for anyone who had ever opened a Kick stream
-// (validateSavedSessions); the first start of 0.15 cleared that entry, and set
-// dashboardStorageMigrated.
-let configFromBefore015 = false;
+// Whether a version from 0.15 on has run with this config before: its first
+// start sets dashboardStorageMigrated. Up to 0.14 the app stored 'Kick User' for
+// anyone who had ever opened a Kick stream (validateSavedSessions).
+let ranSince015 = false;
 let configSkipLogged = false;
 let configBackupWarned = false;
 let configFlushWarned = false;
@@ -329,7 +328,7 @@ function loadConfig() {
       // Anyone with an existing config has already found their way around, so
       // don't greet upgraders with the first-run guide.
       if (config.onboardingComplete == null) config.onboardingComplete = true;
-      configFromBefore015 = !loaded.dashboardStorageMigrated;
+      ranSince015 = !!loaded.dashboardStorageMigrated;
 
       // Rumble is a "coming soon" feature — force it off regardless of any
       // stale saved value so the scanner never polls it.
@@ -2859,7 +2858,7 @@ async function validateSavedSessions() {
       if (config.accounts && config.accounts[platform]) {
         // Older builds took Kick's visitor cookie for a login. Such an entry
         // was never an account, so it is not one that expired.
-        const neverSignedIn = platform === 'kick' && configFromBefore015 && isPlaceholderName(config.accounts.kick);
+        const neverSignedIn = platform === 'kick' && !ranSince015 && isPlaceholderName(config.accounts.kick);
         if (neverSignedIn) {
           addLog('[Auth] Kick was listed as connected, but the app holds no Kick sign-in (only the visitor cookie every Kick page sets). Clearing it; connect Kick from Platform Logins to use an account.');
         } else {
@@ -4545,7 +4544,7 @@ async function restoreJar(platform, jarBefore, stillValid, markerBefore) {
     }
   }
   // The jar may still hold the refused, dead session: mark it like an expiry
-  // (validateSavedSessions) and show the platform disconnected.
+  // (expireYouTubeAccount) and show the platform disconnected.
   if (platform === 'youtube') {
     try {
       const fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies());
@@ -4645,8 +4644,8 @@ async function applyYouTubeVerdict(state, setCount, { expired, stale }) {
     await expireYouTubeAccount(accountEpochs.snapshot('youtube', config.accounts));
     return config.accounts.youtube ? '' : YOUTUBE_SIGNED_OUT_ERROR; // '': signed in again meanwhile
   }
-  // Remembered like a health-check expiry, so the next launch does not
-  // rebuild the account from these cookies either (validateSavedSessions).
+  // Remembered like a health-check expiry, so a later re-sync that YouTube does
+  // not answer does not connect them either (importGoogleSession).
   let fingerprint = null;
   try { fingerprint = youtubeAuthFingerprint(await readYouTubeAuthCookies()); } catch (e) { /* no marker */ }
   if (stale()) return '';
