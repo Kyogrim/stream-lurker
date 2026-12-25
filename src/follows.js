@@ -64,6 +64,14 @@ export function renderFollowsList() {
   });
 }
 
+// After the monitored list changed elsewhere (added, removed, imported): moves
+// each button between Add and Monitored. Not before a scan has listed
+// something, or the panel's "Click Scan Live" hint would turn into "No live
+// channels discovered".
+export function refreshFollowsList() {
+  if (state.followsCache[state.activeFollowsTab]?.length) renderFollowsList();
+}
+
 // Programmatic version of switching tabs that does not rely on .click() to
 // avoid surprise re-entrancy when other modules call this from layout code.
 export function setActiveFollowsTab(platform) {

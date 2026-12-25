@@ -25,7 +25,10 @@ const { createStreamLiveness } = require('./main/stream-liveness');
 const { applyScanResults } = require('./main/scan-planner');
 const { createSingleFlight } = require('./main/scan-runner');
 const { createFatalReporter, createLoadGuard, formatConsoleMessage } = require('./main/app-log');
-const { loadConfigFromDisk, readConfigFileResult, saveConfigFile, writeFileDurably, replaceFileDurably } = require('./main/config-store');
+const {
+  loadConfigFromDisk, readConfigFileResult, saveConfigFile, writeFileDurably, replaceFileDurably,
+  keepUnreadConfig, writePreimportCopy, saveWithRetry, createSaveAlarm, saveErrorReason,
+} = require('./main/config-store');
 const { syncLoginItem } = require('./main/login-item');
 const { createAlertKeeper, createPendingOpens } = require('./main/live-alerts');
 const { spoofedChromeVersion, normalizeUserAgent, applyClientHints } = require('./main/ua-spoof');
@@ -47,6 +50,7 @@ const { KICK_USER_SCRIPT, kickNameFrom, kickNameToStore } = require('./main/kick
 const {
   rendererConfigPatch, importedConfig, repairWatchTime, exportableConfig, channelNameProblem,
   normalizePairingCode, newPairingCode, isSignedOutIn, signedOutReasonIn, withSignedOut,
+  createDashboardCopyGate, platformsTurnedOn,
 } = require('./main/config-boundary');
 const {
   createReceiverHandler, createReceiverServer, createPairingGuard, listenOnFirstPort, autoSyncRefusalFor,
@@ -165,12 +169,18 @@ let configWriteLocked = false;
 // defaults with writes unlocked, and any save would replace the user's file.
 let configLoadAttempted = false;
 let configLockReason = '';
+// Set while .bak stands in for a config.json that could not be read: that file
+// is healthy and one save newer, so the first save keeps it (keepUnreadConfig).
+let configUnread = false;
 let configSkipLogged = false;
 let configBackupWarned = false;
 let configFlushWarned = false;
 let lastSaveError = '';
+let lastSaveReason = ''; // the same, in words for the dashboard
 let lastSavedJson = null; // what the last successful save wrote
 let configPromptOpen = false;
+// Refuses saves from a dashboard that still holds the defaults after a Retry.
+const dashboardCopy = createDashboardCopyGate();
 let config = {
   streamers: [],
   checkInterval: 3, // in minutes
@@ -224,7 +234,9 @@ let normalizedUserAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 // Twitch OAuth app token, keyed to the credentials that minted it
 const twitchTokens = createTwitchTokenCache();
 
-// Watch time save debouncing
+// True while `config` holds something that is not on disk: minutes and sessions
+// waiting for the one-minute flush, or a save that failed. Only a save that
+// lands clears it.
 let watchTimeDirty = false;
 
 // Helper to add a log entry and send it to the UI
@@ -272,6 +284,7 @@ function loadConfig() {
     const recovered = result.status === 'recovered';
     configWriteLocked = false;
     configLockReason = '';
+    configUnread = false;
 
     if (loaded) {
       config = { ...config, ...loaded };
@@ -311,7 +324,10 @@ function loadConfig() {
           : result.source === 'daily.prev' ? 'the previous daily copy (config.json.daily.prev.bak)'
             : 'config.json.bak';
         addLog(`[Config] Recovered configuration from ${from}; watch history and streamers are as of that copy.`);
-        saveConfig(); // rewrite a healthy config.json from the recovered data
+        // Damaged or missing: rewrite a healthy config.json from the recovered
+        // data now. Only locked: leave it until there is something to save.
+        if (result.from === 'ioerror') configUnread = true;
+        else saveConfig();
       } else {
         addLog('Configuration loaded successfully.');
       }
@@ -384,6 +400,24 @@ function promptConfigUnreadable() {
     });
 }
 
+// Every minute save has failed for a while. The one log line about it is long
+// out of sight, and what changed since the last good save goes with the
+// process. Asynchronous, like the prompt above.
+function warnSavesFailing() {
+  const options = {
+    type: 'warning',
+    title: 'Stream Lurker',
+    message: 'Stream Lurker cannot save your settings and watch history.',
+    detail: `Reason: ${lastSaveReason}.\n\n${getConfigPath()}\n\n`
+      + 'It tries again every minute. Until a save works, everything that changed since the last one is lost if Stream Lurker closes.',
+    buttons: ['OK'],
+    noLink: true,
+  };
+  const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : null;
+  (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options))
+    .catch((err) => reportFatal('save warning', err));
+}
+
 function retryConfigLoad() {
   config = JSON.parse(CONFIG_DEFAULTS_JSON);
   loadConfig();
@@ -391,6 +425,8 @@ function retryConfigLoad() {
     promptConfigUnreadable();
     return;
   }
+  // The page on screen still holds the empty defaults until it has reloaded.
+  dashboardCopy.expire();
   addLog('[Config] Settings file read. Reloading the dashboard with your saved settings.');
   applyStartupSettings();
   resetPoller();
@@ -415,17 +451,20 @@ function retryConfigLoad() {
 // new file, the previous good copy (.bak) and a daily copy to disk and swaps
 // each in by rename, so a crash or power cut at any point leaves a whole
 // config behind.
+// Returns true once the config is on disk. After a failed write (locked by
+// another program, disk full) watchTimeDirty is set, so the minute flush and
+// the exit path try again.
 function saveConfig(newConfig) {
   if (newConfig) config = newConfig;
   // Before .tmp, .bak or config.json is touched: defaults in memory must never
   // replace a config that exists but could not be read, or one not read yet.
-  if (!configLoadAttempted) return;
+  if (!configLoadAttempted) return false;
   if (configWriteLocked) {
     if (!configSkipLogged) {
       configSkipLogged = true;
       addLog('[Config] Not saving: your settings file could not be read at startup, so changes made now are kept in memory only.');
     }
-    return;
+    return false;
   }
   const configPath = getConfigPath();
   try {
@@ -434,11 +473,19 @@ function saveConfig(newConfig) {
       fs.mkdirSync(dir, { recursive: true });
     }
 
+    if (configUnread) {
+      const kept = keepUnreadConfig(configPath);
+      configUnread = false;
+      if (kept) addLog(`[Config] Kept the settings file that could not be read at startup as ${path.basename(kept)}. It may be one save newer than the copy Stream Lurker started from.`);
+    }
+
     // .bak gets the JSON this run last saved, so it does not depend on
     // reading config.json back (briefly locked by antivirus, say).
     const json = JSON.stringify(config, null, 2);
     const { backupError, flushSkipped } = saveConfigFile(configPath, json, { previous: lastSavedJson });
     lastSavedJson = json;
+    watchTimeDirty = false;
+    if (lastSaveError) addLog('[Config] Your settings are on disk again: the save that failed earlier went through.');
     lastSaveError = '';
     // Saved, but a fallback copy is stale. Once per run: it repeats every save.
     if (backupError && !configBackupWarned) {
@@ -449,13 +496,30 @@ function saveConfig(newConfig) {
       configFlushWarned = true;
       addLog('[Config] Saved, but the settings file could not be forced to disk (the drive cannot flush, or another program had it open), so a crash or power cut right after a save could lose that save.');
     }
+    return true;
   } catch (err) {
+    watchTimeDirty = true;
+    lastSaveReason = saveErrorReason(err);
     // Once per distinct failure, not on every save of the minute timer.
     if (err.message !== lastSaveError) {
       lastSaveError = err.message;
       addLog(`Error saving config: ${err.message}`);
     }
+    return false;
   }
+}
+
+// Why the last saveConfig returned false, for the dashboard's replies.
+function saveProblem() {
+  return configWriteLocked ? 'your settings file could not be read at startup' : lastSaveReason;
+}
+
+// add, delete and import answer success even when the write failed: the change
+// is in memory and main keeps trying to write it. Told it had failed, the
+// dashboard would keep its old list, and its next save would put that list
+// back over main's.
+function saveErrorField(saved) {
+  return saved ? {} : { saveError: saveProblem() };
 }
 
 // Normalizes a config arriving from disk, an import or the dashboard (see
@@ -1365,15 +1429,13 @@ function finalizeAllSessions() {
 // Every way the app ends: quit, update install (electron-updater calls
 // app.quit, so before-quit), and Windows shutdown/sign-out (session-end,
 // where before-quit never fires). Synchronous, save first: the process may be
-// killed right after. Idempotent: the sessions are cleared and the dirty flag
-// reset, so a second call only flushes cookies again.
+// killed right after. Idempotent: the sessions are cleared and a save that
+// lands resets the dirty flag, so a second call only flushes cookies again (or
+// tries a failed save once more).
 function persistOnExit() {
   app.isQuitting = true;
   finalizeAllSessions();
-  if (watchTimeDirty) {
-    saveConfig();
-    watchTimeDirty = false;
-  }
+  if (watchTimeDirty && !configWriteLocked) saveWithRetry(saveConfig);
   flushCookies();
 }
 
@@ -2029,11 +2091,13 @@ function startRuntime() {
   // Save pending watch time every minute. Only a clean quit or a Windows
   // shutdown (session-end) saves on the way out; a crash, a Task Manager kill
   // or power loss costs at most this interval. The write is small and atomic.
+  // It also retries a save that failed, whoever made it.
+  const saveAlarm = createSaveAlarm();
   setInterval(() => {
-    if (watchTimeDirty) {
-      saveConfig();
-      watchTimeDirty = false;
-    }
+    // Nothing is ever written then, and the user was asked about it at startup.
+    if (configWriteLocked) return;
+    // With nothing waiting, the last save landed.
+    if (saveAlarm(!watchTimeDirty || saveConfig())) warnSavesFailing();
   }, 60000);
 
   // Periodically flush the cookie store to disk. Google rotates its session
@@ -2606,6 +2670,7 @@ function noteDashboardExtensions(list) {
 
 // IPC Handler Registrations
 ipcMain.handle('get-config', () => {
+  dashboardCopy.refresh();
   noteDashboardExtensions(config.extensions);
   return config;
 });
@@ -3120,7 +3185,13 @@ let extensionSyncQueue = Promise.resolve();
 // live config (see config-boundary.js): accounts, watch time, the pairing
 // code and main's markers always stay main's, so a stale copy can no longer
 // revert them, and a compromised page can no longer set them.
+// Resolves { saved: true }, or { saved: false, error } when the settings are in
+// effect but not on disk (error says why; main keeps trying to write them).
 ipcMain.handle('save-config', (event, newConfig) => {
+  if (dashboardCopy.stale) {
+    addLog('[Config] Ignored a settings save from before the settings file was read.');
+    return { saved: false, error: 'the dashboard is reloading with your saved settings' };
+  }
   const oldInterval = config.checkInterval;
   // Taken before the merge: comparing after compared the new list with
   // itself, so a same-length change never reloaded.
@@ -3139,14 +3210,18 @@ ipcMain.handle('save-config', (event, newConfig) => {
   const next = { ...config, ...patch };
   // Before it replaces config or reaches disk (see sanitizeIncomingConfig).
   sanitizeIncomingConfig(next, 'settings');
-  saveConfig(next);
-  addLog('Settings saved.');
+  const turnedOn = platformsTurnedOn(config, next);
+  const saved = saveConfig(next);
+  if (saved) addLog('Settings saved.');
   applyStartupSettings();
 
   // If interval changed, reset the poller
   if (config.checkInterval !== oldInterval) {
     resetPoller();
   }
+
+  // Its cards show the made-up offline results of the last scan until a real one.
+  if (turnedOn.length) requestScan();
 
   // If extensions changed, bring the loaded set in line. A removed extension
   // is unloaded now, but what it injected stays in open pages until they
@@ -3160,7 +3235,7 @@ ipcMain.handle('save-config', (event, newConfig) => {
     }).catch((err) => reportFatal('loadExtensions', err)));
   }
 
-  return true;
+  return saved ? { saved: true } : { saved: false, error: saveProblem() };
 });
 
 ipcMain.handle('add-streamer', (event, { platform, username }) => {
@@ -3183,14 +3258,14 @@ ipcMain.handle('add-streamer', (event, { platform, username }) => {
   }
 
   config.streamers.push({ platform: platform.toLowerCase(), username: cleanUsername, mode: 'auto' });
-  saveConfig();
+  const saved = saveConfig();
   addLog(`Added streamer: ${cleanUsername} on ${platform.toUpperCase()}`);
   
   // Trigger scan for the new streamer. Several adds in a row share one
   // follow-up scan rather than starting one each.
   setTimeout(requestScan, 500);
 
-  return { success: true, streamers: config.streamers };
+  return { success: true, streamers: config.streamers, ...saveErrorField(saved) };
 });
 
 ipcMain.handle('delete-streamer', (event, { platform, username }) => {
@@ -3199,9 +3274,9 @@ ipcMain.handle('delete-streamer', (event, { platform, username }) => {
   config.streamers = config.streamers.filter(
     s => !(streamerPlatform(s) === p && streamerName(s).toLowerCase() === u)
   );
-  saveConfig();
+  const saved = saveConfig();
   addLog(`Removed streamer: ${username} from ${p.toUpperCase()}`);
-  return { success: true, streamers: config.streamers };
+  return { success: true, streamers: config.streamers, ...saveErrorField(saved) };
 });
 
 // Which config.extensions entries were not reachable at the last load, so the
@@ -3654,7 +3729,9 @@ ipcMain.handle('export-config', async () => {
     return { success: false, error: 'Your settings file could not be read at startup, so Stream Lurker is running without it and there is nothing to export until it can be read. Choose Retry, or restart Stream Lurker.' };
   }
   try {
-    const stamp = new Date().toISOString().slice(0, 10);
+    // The local date: the UTC one named an evening's and the next morning's
+    // backup alike west of Greenwich.
+    const stamp = todayKey();
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
       title: 'Export Stream Lurker Settings',
       defaultPath: path.join(app.getPath('documents'), `stream-lurker-backup-${stamp}.json`),
@@ -3708,16 +3785,14 @@ ipcMain.handle('import-config', async () => {
       return { success: false, error: 'That does not look like a Stream Lurker backup (missing streamers / watchTime).' };
     }
 
-    // Snapshot what's there now so a regretted import is recoverable, with
-    // the minutes the one-minute flush has not written yet.
-    if (watchTimeDirty) {
-      saveConfig();
-      watchTimeDirty = false;
-    }
-    const configPath = getConfigPath();
-    if (fs.existsSync(configPath)) {
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      try { writeFileDurably(`${configPath}.preimport-${stamp}.json`, fs.readFileSync(configPath)); } catch (e) { /* best effort */ }
+    // Snapshot what's there now so a regretted import is recoverable. Without
+    // one the import stops: the copy goes where the import would be saved, so
+    // that could not have worked either.
+    try {
+      writePreimportCopy(getConfigPath(), config);
+    } catch (e) {
+      addLog(`[Config] Import stopped: a copy of the current setup could not be written (${e.message}).`);
+      return { success: false, error: `Nothing was imported: a copy of your current setup could not be saved first (${e.code || e.message}).` };
     }
 
     const source = path.basename(filePaths[0]);
@@ -3727,7 +3802,7 @@ ipcMain.handle('import-config', async () => {
     // Entries the import refused are set aside with the ones the normalizer drops.
     sanitizeIncomingConfig(config, source, imported.dropped);
     capLongestSessions(config.watchTime);
-    saveConfig();
+    const saved = saveConfig();
 
     for (const r of imported.refused) addLog(`[Config] Kept this computer's ${r.key}: the value in ${source} is ${r.reason}.`);
     if (imported.ignored.length) {
@@ -3737,7 +3812,8 @@ ipcMain.handle('import-config', async () => {
     addLog(`[Config] Imported settings from ${filePaths[0]} (${count} streamer${count === 1 ? '' : 's'}).`);
     applyStartupSettings();
     resetPoller();
-    return { success: true, config, streamers: count, skipped: imported.dropped.length };
+    requestScan(); // the last results are for the list this replaced
+    return { success: true, config, streamers: count, skipped: imported.dropped.length, ...saveErrorField(saved) };
   } catch (err) {
     addLog(`[Config] Import failed: ${err.message}`);
     return { success: false, error: err.message };

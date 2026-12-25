@@ -3,7 +3,7 @@ console.log('=== RENDERER.JS RUNNING ===');
 // the dashboard once on DOMContentLoaded and bridges main-process events to UI
 // updates.
 
-import { state, appendLogMessage, gridCellId, monitoredStreamers } from './src/state.js';
+import { state, appendLogMessage, gridCellId, isPlatformEnabled, monitoredStreamers } from './src/state.js';
 import { setupTabs } from './src/tabs.js';
 import {
   createStreamTab,
@@ -20,7 +20,7 @@ import { setupOnboarding, maybeShowOnboarding } from './src/onboarding.js';
 import { renderStreamsGrid, updateStats } from './src/dashboard.js';
 import { renderMonitoredList } from './src/streamers.js';
 import { renderExtensionsList, renderExtensionCatalog } from './src/extensions.js';
-import { renderFollowsList, setupFollowsHandlers } from './src/follows.js';
+import { refreshFollowsList, setupFollowsHandlers } from './src/follows.js';
 import { renderLeaderboard, setupLeaderboard } from './src/leaderboard.js';
 import { populateCalendarFormDays, renderCalendar, setupCalendarHandlers, startCalendarAutoRefresh } from './src/calendar.js';
 import { setupLoginPortalListeners } from './src/login.js';
@@ -169,6 +169,17 @@ function setupAddStreamerForm() {
     const platform = document.querySelector('input[name="platform"]:checked')?.value;
     const username = usernameInput.value.trim();
     if (!platform || !username) return;
+    const showError = (text) => {
+      if (!errorEl) return;
+      errorEl.textContent = text;
+      errorEl.classList.remove('hidden');
+    };
+    // With every platform off, a hidden option is still the checked one: the
+    // channel would be added where neither the list nor a scan shows it.
+    if (!isPlatformEnabled(platform)) {
+      showError('That platform is turned off. Turn it on in System Settings to add channels.');
+      return;
+    }
 
     const res = await window.api.addStreamer(platform, username);
     if (res.success) {
@@ -176,10 +187,11 @@ function setupAddStreamerForm() {
       usernameInput.value = '';
       renderMonitoredList();
       updateStats();
+      refreshFollowsList();
       appendLogMessage('[System] Monitored streamers list updated.');
-    } else if (errorEl) {
-      errorEl.textContent = res.error || 'Failed to add streamer';
-      errorEl.classList.remove('hidden');
+      if (res.saveError) showError(`Added, but not saved to disk yet: ${res.saveError}.`);
+    } else {
+      showError(res.error || 'Failed to add streamer');
     }
   });
 }

@@ -13,6 +13,7 @@ const path = require('path');
 const {
   readConfigFileResult, readConfigWithRetry, isDirReachable, decideConfigSource, loadConfigFromDisk,
   saveConfigFile, writeFileDurably, preserveDamaged, replaceFileDurably,
+  keepUnreadConfig, writePreimportCopy, saveWithRetry, createSaveAlarm, saveErrorReason,
 } = require('../main/config-store');
 
 const GOOD = { streamers: [{ platform: 'kick', username: 'x' }], watchTime: { streamers: { 'kick:x': 12345 } } };
@@ -238,14 +239,16 @@ test('isDirReachable: existing folder yes, a file no, a creatable folder yes', (
 // journal but leaves the data unwritten.
 // mtimeMs: what statSync reports (0: the daily copy is due; Date.now(): it is
 // not). failRead(path) makes that read fail with EBUSY.
+// An initial file given as { data, durable, readOnly: true } refuses to be
+// renamed over until chmodSync clears the mark, as on Windows.
 function crashDisk(initial, { commit = 'all', failOpen = () => false, splitRename = false, lying = false, mtimeMs = 0, failRead = () => false } = {}) {
   let nextIno = 1;
-  const inode = (data, durable) => ({ id: nextIno++, data: Buffer.from(data), durable: durable ? Buffer.from(data) : null, dirty: !durable });
+  const inode = (data, durable, readOnly = false) => ({ id: nextIno++, data: Buffer.from(data), durable: durable ? Buffer.from(data) : null, dirty: !durable, readOnly });
   const live = new Map();
   const committed = new Map();
   for (const [p, v] of Object.entries(initial)) {
     const spec = typeof v === 'string' ? { data: v, durable: true } : v;
-    const ino = inode(spec.data, spec.durable);
+    const ino = inode(spec.data, spec.durable, spec.readOnly);
     live.set(p, ino);
     committed.set(p, ino);
   }
@@ -332,6 +335,7 @@ function crashDisk(initial, { commit = 'all', failOpen = () => false, splitRenam
     renameSync(a, b) {
       step();
       if (!live.has(a)) throw err('ENOENT', a);
+      if (live.has(b) && live.get(b).readOnly) throw err('EPERM', b);
       const ino = live.get(a);
       if (splitRename && live.has(b)) pending.push({ ino, names: [b], apply: (ns) => ns.delete(b) });
       live.delete(a);
@@ -346,8 +350,13 @@ function crashDisk(initial, { commit = 'all', failOpen = () => false, splitRenam
       pending.push({ ino, names: [p], apply: (ns) => ns.delete(p) });
     },
     statSync(p) {
-      if (live.has(p)) return { isDirectory: () => false, mtimeMs };
+      if (live.has(p)) return { isDirectory: () => false, mtimeMs, mode: live.get(p).readOnly ? 0o100444 : 0o100666 };
       throw err('ENOENT', p);
+    },
+    chmodSync(p, mode) {
+      step();
+      if (!live.has(p)) throw err('ENOENT', p);
+      live.get(p).readOnly = (mode & 0o200) === 0;
     },
     crashAfter(n) { budget = n; },
     pendingCount() { return pending.length; },
@@ -387,7 +396,7 @@ function crashAtEveryStep(save, initial, model = {}) {
     for (let prefix = 0; prefix <= disk.pendingCount(); prefix++) {
       const booted = disk.rebootInto(tempDir(), prefix);
       const r = loadConfigFromDisk(booted, { sleep: noSleep, stamp: 'S' });
-      outcomes.push({ k, prefix, all: prefix === disk.pendingCount(), finished, status: r.status, data: r.data, source: r.source,
+      outcomes.push({ k, prefix, all: prefix === disk.pendingCount(), finished, dir: path.dirname(booted), status: r.status, data: r.data, source: r.source,
         bak: readConfigFileResult(`${booted}.bak`), daily: readConfigFileResult(`${booted}.daily.bak`) });
     }
     if (finished) return outcomes;
@@ -860,4 +869,255 @@ test('a damaged daily copy is never rotated over a good previous one', () => {
   saveConfigFile(p, JSON.stringify(NEWER), { now: Date.now() + 2 * 24 * 3600000 });
   assert.deepEqual(JSON.parse(fs.readFileSync(`${p}.daily.prev.bak`, 'utf8')), OLDER);
   assert.deepEqual(JSON.parse(fs.readFileSync(`${p}.daily.bak`, 'utf8')), NEWER);
+});
+
+// ── A failed save, a read-only file, a config.json locked at startup ────────
+
+// A config folder restored from a backup medium, or copied from a zip, comes
+// back read-only, and Windows refuses to rename over such a file: every save
+// failed (EPERM), so all watch history since launch was lost on exit.
+test('33: read-only config.json, .bak and daily copies are replaced, and are writable afterwards', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  const files = [p, `${p}.bak`, `${p}.daily.bak`, `${p}.daily.prev.bak`];
+  for (const f of files) {
+    fs.writeFileSync(f, JSON.stringify(OLDER));
+    fs.chmodSync(f, 0o444);
+  }
+  const later = Date.now() + 2 * 24 * 3600000; // the daily copy is due
+  const r = saveConfigFile(p, JSON.stringify(NEWER), { now: later, previous: JSON.stringify(GOOD) });
+  assert.equal(r.backupError, null);
+  assert.deepEqual(files.map(f => JSON.parse(fs.readFileSync(f, 'utf8'))), [NEWER, GOOD, NEWER, OLDER]);
+  // .daily.prev.bak still carries the mark it had as .daily.bak: the next
+  // rotation, a day later, has to get past it too.
+  const r2 = saveConfigFile(p, JSON.stringify(GOOD), { now: later + 2 * 24 * 3600000 });
+  assert.equal(r2.backupError, null);
+  assert.deepEqual(files.map(f => JSON.parse(fs.readFileSync(f, 'utf8'))), [GOOD, NEWER, GOOD, NEWER]);
+  for (const f of files) assert.ok(fs.statSync(f).mode & 0o200, `${path.basename(f)} is writable`);
+  assert.deepEqual(fs.readdirSync(dir).filter(f => f.endsWith('.tmp')), []);
+});
+
+// 35: the loader prefers .bak over a newer daily copy. That is only right while
+// .bak keeps up; a read-only one stayed at its first version for good.
+test('35: a read-only .bak stays one save behind, so a damaged config.json costs one save', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  const v = (n) => ({ streamers: [], watchTime: { streamers: { 'kick:x': n } } });
+  fs.writeFileSync(p, JSON.stringify(v(0)));
+  fs.writeFileSync(`${p}.bak`, JSON.stringify(v(0)));
+  fs.chmodSync(`${p}.bak`, 0o444);
+  for (let n = 1; n <= 5; n++) assert.equal(saveConfigFile(p, JSON.stringify(v(n))).backupError, null, `save ${n}`);
+  assert.deepEqual(JSON.parse(fs.readFileSync(`${p}.bak`, 'utf8')), v(4));
+  fs.writeFileSync(p, Buffer.alloc(24099));
+  const r = loadConfigFromDisk(p, { sleep: noSleep, stamp: 'S' });
+  assert.equal(r.source, 'bak');
+  assert.deepEqual(r.data, v(4));
+});
+
+test('33: a crash at any step of replacing read-only files boots into the old or the new config', { skip: process.platform !== 'win32' && 'the read-only mark blocks a rename only on Windows' }, () => {
+  const readOnly = (o) => ({ data: JSON.stringify(o), durable: true, readOnly: true });
+  const initial = { [DISK_CONFIG]: readOnly(GOOD), [`${DISK_CONFIG}.bak`]: readOnly(OLDER), [`${DISK_CONFIG}.daily.bak`]: readOnly(OLDER), [`${DISK_CONFIG}.daily.prev.bak`]: readOnly(OLDER) };
+  for (const [commit, splitRename, mtimeMs] of [['all', false, 0], ['own', true, Date.now()]]) {
+    const outcomes = crashAtEveryStep(newSave, initial, { commit, splitRename, mtimeMs });
+    for (const o of outcomes) assert.ok(rank(o) >= 2, `${commit}: ${at(o)}: ${o.status} ${JSON.stringify(o.data)}`);
+    for (const o of outcomes.filter(x => x.finished)) assert.deepEqual(o.data, NEWER, `${commit}: ${at(o)}`);
+  }
+});
+
+test('33: only a read-only mark is cleared; a lock still fails the save, and the file keeps its content', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  fs.writeFileSync(p, JSON.stringify(GOOD));
+  let chmods = 0;
+  const locked = { ...fs,
+    chmodSync: (...a) => { chmods++; return fs.chmodSync(...a); },
+    renameSync: (a, b) => {
+      if (b === p) throw Object.assign(new Error('EPERM: held without delete sharing'), { code: 'EPERM' });
+      return fs.renameSync(a, b);
+    } };
+  assert.throws(() => saveConfigFile(p, JSON.stringify(NEWER), { fs: locked }), /EPERM/);
+  assert.equal(chmods, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(p, 'utf8')), GOOD);
+});
+
+test('33: the exit save is retried until it lands, five times at most', () => {
+  const run = (results, opts) => {
+    let calls = 0;
+    const slept = [];
+    const ok = saveWithRetry(() => results[calls++] ?? false, { sleep: (ms) => slept.push(ms), ...opts });
+    return { ok, calls, slept };
+  };
+  assert.deepEqual(run([false, false, false, true]), { ok: true, calls: 4, slept: [200, 200, 200] });
+  assert.deepEqual(run([true]), { ok: true, calls: 1, slept: [] }, 'an ordinary quit does not wait');
+  const never = run([]);
+  assert.equal(never.ok, false);
+  assert.equal(never.calls, 5);
+  assert.ok(never.slept.reduce((a, b) => a + b, 0) <= 1000, 'well inside the five seconds of a Windows sign-out');
+});
+
+test('33: the user is warned once per run of failed minute saves', () => {
+  const alarm = createSaveAlarm();
+  const minutes = (...saved) => saved.map(alarm);
+  assert.deepEqual(minutes(false, false, false, false), [false, false, false, false]);
+  assert.deepEqual(minutes(true, false, false, false, false), [false, false, false, false, false], 'one good save starts over');
+  assert.deepEqual(minutes(false, false, false), [true, false, false], 'the fifth in a row, then quiet');
+  assert.deepEqual(minutes(true, false, false, false, false, false), [false, false, false, false, false, true], 'a new run warns again');
+});
+
+test('62: a failed save is described in words, never with the profile path', () => {
+  const e = (code) => Object.assign(new Error(`${code}: rename 'C:\\Users\\someone\\config.json.tmp'`), code ? { code } : {});
+  assert.equal(saveErrorReason(e('ENOSPC')), 'the disk is full');
+  for (const code of ['EPERM', 'EACCES', 'EBUSY']) assert.match(saveErrorReason(e(code)), /another program is holding the settings file, or it is protected/);
+  assert.equal(saveErrorReason(e('EIO')), 'it could not be written (EIO)');
+  for (const x of [e(''), null, undefined]) assert.equal(saveErrorReason(x), 'it could not be written');
+});
+
+test('34: a config.json locked a little longer than .bak is waited for, not replaced by the older .bak', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  fs.writeFileSync(p, JSON.stringify(GOOD));
+  fs.writeFileSync(`${p}.bak`, JSON.stringify(OLDER));
+  const lfs = lockingFs([p], { failFirst: 8 });
+  let slept = 0;
+  const r = loadConfigFromDisk(p, { fs: lfs, sleep: (ms) => { slept += ms; } });
+  assert.equal(r.status, 'loaded');
+  assert.deepEqual(r.data, GOOD);
+  assert.ok(slept <= 4000, `startup waited ${slept} ms`);
+  // Never unlocked: bounded, and still the .bak.
+  const forever = lockingFs([p]);
+  slept = 0;
+  const r2 = loadConfigFromDisk(p, { fs: forever, sleep: (ms) => { slept += ms; } });
+  assert.equal(r2.status, 'recovered');
+  assert.equal(r2.from, 'ioerror');
+  assert.ok(slept > 0 && slept <= 4000, `startup waited ${slept} ms`);
+});
+
+// What main.js does with 'recovered' from 'ioerror': nothing at load, and
+// keepUnreadConfig before the first save.
+function saveAfterLoad(p, json, disk, result) {
+  if (result.from === 'ioerror') keepUnreadConfig(p, { fs: disk, stamp: 'S' });
+  saveConfigFile(p, json, { fs: disk });
+}
+
+test('34: the config.json that was locked at startup outlives the saves made from the older .bak', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  fs.writeFileSync(p, JSON.stringify(NEWER)); // one save newer than the .bak
+  fs.writeFileSync(`${p}.bak`, JSON.stringify(OLDER));
+  const r = loadConfigFromDisk(p, { fs: lockingFs([p]), sleep: noSleep });
+  assert.equal(r.status, 'recovered');
+  // The lock clears; the app, running on the .bak, saves twice.
+  const edited = (n) => ({ ...OLDER, checkInterval: n });
+  saveAfterLoad(p, JSON.stringify(edited(1)), fs, r);
+  saveConfigFile(p, JSON.stringify(edited(2)), { previous: JSON.stringify(edited(1)) });
+  assert.deepEqual(JSON.parse(fs.readFileSync(p, 'utf8')), edited(2));
+  assert.deepEqual(JSON.parse(fs.readFileSync(`${p}.bak`, 'utf8')), edited(1));
+  assert.deepEqual(JSON.parse(fs.readFileSync(`${p}.unread-S.json`, 'utf8')), NEWER);
+});
+
+test('34: keepUnreadConfig changes nothing while the file is locked or the disk is full, and nothing is left to keep when it is gone', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  assert.equal(keepUnreadConfig(p, { stamp: 'S' }), null, 'no config.json');
+  assert.deepEqual(fs.readdirSync(dir), []);
+  fs.writeFileSync(p, JSON.stringify(GOOD));
+  const before = snapshot(dir);
+  const locked = { ...lockingFs([p]), renameSync: () => { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); } };
+  assert.throws(() => keepUnreadConfig(p, { fs: locked, stamp: 'S' }), /EBUSY/);
+  const full = { ...fs, writeFileSync: () => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); } };
+  assert.throws(() => keepUnreadConfig(p, { fs: full, stamp: 'S' }), /ENOSPC/);
+  assert.deepEqual(snapshot(dir), before, 'no half copy either');
+  // A real name when no stamp is given.
+  assert.match(path.basename(keepUnreadConfig(p)), /^config\.json\.unread-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.json$/);
+});
+
+// The first save after .bak stood in, crashed at every step. GOOD is the
+// config.json that was locked, OLDER the .bak the app runs on, NEWER what it
+// saves.
+const LOCKED_START = { [DISK_CONFIG]: JSON.stringify(GOOD), [`${DISK_CONFIG}.bak`]: JSON.stringify(OLDER) };
+const parsed = (file) => { const r = readConfigFileResult(file); return r.status === 'ok' ? r.data : null; };
+test('34: a crash at any step of the first save boots the locked config or the new one, and the locked one is never lost', () => {
+  for (const [commit, splitRename] of [['all', false], ['own', false], ['own', true]]) {
+    const outcomes = crashAtEveryStep((p, json, disk) => saveAfterLoad(p, json, disk, { from: 'ioerror' }), LOCKED_START, { commit, splitRename });
+    for (const o of outcomes) {
+      const label = `${commit}${splitRename ? ', no journal' : ''}: ${at(o)}`;
+      assert.ok(rank(o) >= 2, `${label}: ${o.status} ${JSON.stringify(o.data)}`);
+      const kept = parsed(path.join(o.dir, 'config.json.unread-S.json'));
+      assert.ok(same(o.data, GOOD) || same(kept, GOOD), `${label}: the config.json that was locked is in no file`);
+    }
+    for (const o of outcomes.filter(x => x.finished)) assert.deepEqual(o.data, NEWER, at(o));
+  }
+});
+
+// Still unreadable at the first save (a bad sector, a broken permission): it
+// is moved, which needs no read, so the app can save again.
+test('34: with a config.json that never reads, a crash at any step boots the .bak or the new config, and its bytes are kept', () => {
+  for (const commit of ['all', 'own']) {
+    const outcomes = crashAtEveryStep((p, json, disk) => saveAfterLoad(p, json, disk, { from: 'ioerror' }), LOCKED_START,
+      { commit, failRead: (p) => p === DISK_CONFIG });
+    assert.ok(outcomes.some(o => o.source === 'bak'), 'crashed between the move and the new config');
+    for (const o of outcomes) {
+      assert.ok(rank(o) >= 1, `${commit}: ${at(o)}: ${o.status} ${JSON.stringify(o.data)}`);
+      const kept = parsed(path.join(o.dir, 'config.json.unread-S.json'));
+      assert.ok(same(o.data, GOOD) || same(kept, GOOD), `${commit}: ${at(o)}: its bytes are in no file`);
+    }
+    for (const o of outcomes.filter(x => x.finished)) assert.deepEqual(o.data, NEWER, at(o));
+  }
+});
+
+const BOM = '\uFEFF';
+test('38: a config or backup saved with a byte order mark reads normally', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  fs.writeFileSync(p, BOM + JSON.stringify(GOOD));
+  assert.deepEqual([...fs.readFileSync(p).subarray(0, 3)], [0xEF, 0xBB, 0xBF], 'the bytes PowerShell 5.1 writes');
+  assert.deepEqual(readConfigFileResult(p).data, GOOD); // Import reads backups through this
+  fs.writeFileSync(`${p}.bak`, JSON.stringify(OLDER));
+  const r = loadConfigFromDisk(p, { sleep: noSleep, stamp: 'S' });
+  assert.equal(r.status, 'loaded');
+  assert.deepEqual(r.data, GOOD);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['config.json', 'config.json.bak'], 'not set aside as damaged');
+  // The next save copies the bytes to .bak as they are; that reads too.
+  saveConfigFile(p, JSON.stringify(NEWER));
+  assert.deepEqual(readConfigFileResult(`${p}.bak`).data, GOOD);
+  // Only a mark in front is skipped.
+  for (const damaged of [Buffer.alloc(24099), Buffer.from(BOM), Buffer.from(`{${BOM}"a":1}`), Buffer.from(JSON.stringify(GOOD), 'utf16le')]) {
+    fs.writeFileSync(p, damaged);
+    assert.equal(readConfigFileResult(p).status, 'corrupt');
+  }
+});
+
+test('39: the pre-import copy is written from memory, whatever holds config.json', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  fs.writeFileSync(p, JSON.stringify(OLDER)); // behind memory by the minutes not saved yet
+  const copy = writePreimportCopy(p, GOOD, { fs: lockingFs([p]), stamp: 'S' });
+  assert.equal(path.basename(copy), 'config.json.preimport-S.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(copy, 'utf8')), GOOD);
+  assert.match(path.basename(writePreimportCopy(p, GOOD)), /^config\.json\.preimport-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.json$/);
+});
+
+test('39: a pre-import copy that cannot be written throws and leaves nothing behind', () => {
+  const dir = tempDir();
+  const p = path.join(dir, 'config.json');
+  fs.writeFileSync(p, JSON.stringify(GOOD));
+  const before = snapshot(dir);
+  const full = { ...fs, writeFileSync: (fd) => { fs.writeSync(fd, 'half'); throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); } };
+  assert.throws(() => writePreimportCopy(p, GOOD, { fs: full, stamp: 'S' }), /ENOSPC/);
+  assert.deepEqual(snapshot(dir), before);
+});
+
+test('39: once an imported setup can be what boots, the one it replaced is on disk', () => {
+  for (const [commit, splitRename] of [['all', false], ['own', true]]) {
+    const importOver = (p, json, disk) => {
+      writePreimportCopy(p, GOOD, { fs: disk, stamp: 'S' });
+      saveConfigFile(p, json, { fs: disk, previous: JSON.stringify(GOOD) });
+    };
+    const outcomes = crashAtEveryStep(importOver, { [DISK_CONFIG]: JSON.stringify(GOOD), [`${DISK_CONFIG}.bak`]: JSON.stringify(OLDER) }, { commit, splitRename });
+    for (const o of outcomes) {
+      assert.ok(rank(o) >= 2, `${commit}: ${at(o)}: ${o.status} ${JSON.stringify(o.data)}`);
+      if (same(o.data, NEWER)) assert.deepEqual(parsed(path.join(o.dir, 'config.json.preimport-S.json')), GOOD, `${commit}: ${at(o)}`);
+    }
+    for (const o of outcomes.filter(x => x.finished)) assert.deepEqual(o.data, NEWER, at(o));
+  }
 });

@@ -92,3 +92,24 @@ test('G2.2: a reorder keeps the entries it could not group, after the rest', asy
   assert.equal(saves.length, 1);
   assert.deepEqual(saves[0], [b, a, k, weird], 'reordered, and the tiktok entry is still there');
 });
+
+// 37: installing or removing a catalog extension refetches the config and does
+// not redraw the rows, so a row's entry was a copy: the first click on the mode
+// button changed the copy, saved the untouched list and logged the change.
+test('37: the first mode click after the config was refetched is saved', async () => {
+  saves.length = 0;
+  state.currentConfig = { streamers: [{ platform: 'twitch', username: 'Alpha', mode: 'auto' }, { platform: 'kick', username: 'alpha', mode: 'auto' }] };
+  streamers.renderMonitoredList();
+  state.currentConfig = structuredClone(state.currentConfig);
+  const btn = () => list.querySelectorAll('.list-item')[0].querySelector('.mode-btn');
+  const stale = btn();
+  await stale.dispatch('click');
+  assert.deepEqual(saves.at(-1).map(s => s.mode), ['notify', 'auto'], 'that channel only, by platform and name');
+  assert.ok(btn().classList.contains('mode-notify'), 'and the redrawn row shows it');
+  await btn().dispatch('click');
+  assert.deepEqual(saves.at(-1).map(s => s.mode), ['ignore', 'auto']);
+  // A row whose channel is no longer in the list saves nothing.
+  state.currentConfig = { streamers: [] };
+  await stale.dispatch('click');
+  assert.equal(saves.length, 2);
+});
