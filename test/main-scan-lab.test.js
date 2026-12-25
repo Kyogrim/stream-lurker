@@ -5,8 +5,11 @@
 // Run: npm test
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const { createLab, MIN } = require('./main-session-lab');
 const { deferred } = require('./main-auth-fakes');
+const popoutWatch = require(path.join(process.env.SL_LAB_ROOT || path.join(__dirname, '..'), 'main', 'popout-watch'));
 
 const [VIDEO_A, VIDEO_B] = ['AAAAAAAAAAA', 'BBBBBBBBBBB'];
 
@@ -19,8 +22,9 @@ const youtubeAnswer = (id) => `<link rel="canonical" href="https://www.youtube.c
 
 // A main.js with a dashboard up and running. `answers` maps the start of a URL
 // to a body (text or JSON), a status, or a function that returns either.
-function scanLab({ answers, config }) {
+function scanLab({ answers, config, ...rest }) {
   const lab = createLab({
+    ...rest,
     config,
     fetch: async (url) => {
       const at = Object.keys(answers).find((prefix) => url.toLowerCase().startsWith(prefix.toLowerCase()));
@@ -155,6 +159,113 @@ test('scan#1/#2: a pop-out follows its channel to a new broadcast, unless it pla
   const next = popout(VIDEO_B);
   await run(replaced, (l) => l.main.popoutWindows.set('youtube:@chan', next));
   assert.deepEqual([replaced.loads, next.loads], [[], []]);
+});
+
+// A main.js whose dashboard has popped out @Chan's stream: the whole way from the
+// button to main/popout-watch.js. `page` is { url, sample }: where its window is
+// and what the page in it answers the probe with.
+async function popoutLab(page) {
+  const rules = await popoutWatch.loadRules();
+  const video = { id: VIDEO_A };
+  const wins = [];
+  class PopoutWindow extends EventEmitter {
+    constructor() {
+      super();
+      Object.assign(this, { loads: [], gone: false });
+      this.webContents = Object.assign(new EventEmitter(), {
+        setUserAgent() {}, isDestroyed: () => this.gone, isCrashed: () => false, isLoadingMainFrame: () => false, isAudioMuted: () => false,
+        getURL: () => page.url,
+        executeJavaScript: async (code) => (code === rules.playbackProbeScript ? page.sample : VIDEO_A),
+      });
+      wins.push(this);
+    }
+    setMenuBarVisibility() {}
+    isDestroyed() { return this.gone; }
+    async loadURL(to) { this.loads.push(to); }
+    close() { this.gone = true; this.emit('closed'); }
+  }
+  const noTimers = { setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {} };
+  const lab = scanLab({
+    answers: { [YOUTUBE]: () => youtubeAnswer(video.id) }, config: { autoOpen: false, streamers: [{ platform: 'youtube', username: '@Chan' }] },
+    electron: () => ({ BrowserWindow: PopoutWindow }),
+    // The rules are ES modules, which the lab cannot import.
+    modules: { './main/popout-watch': {
+      ...popoutWatch, loadRules: async () => rules,
+      watchPopout: (win, options) => popoutWatch.watchPopout(win, { ...options, timers: noTimers }),
+    } },
+  });
+  await lab.open('youtube:@chan');
+  await lab.invoke('popout-stream', { platform: 'youtube', username: '@Chan', url: YOUTUBE });
+  return { lab, video, win: wins[0] };
+}
+const popoutSample = (video, extra) => {
+  const v = { t: 100, rs: 4, paused: false, ended: false, muted: false, ahead: 3, byHand: false, ...video };
+  return { doc: 1, pageHidden: false, focused: false, idleMs: 0, movedByHand: false, videos: [v], main: v, player: 'playing', gate: false, prompt: false, ytError: false, ...extra };
+};
+
+test('1-D1: a new broadcast is not loaded over a pop-out the user paused or took elsewhere, and is over any other', async () => {
+  const other = 'https://www.youtube.com/watch?v=USERSCHOICE';
+  const cases = [
+    ['never touched', YOUTUBE, popoutSample(), 1],
+    ['gone on to another video by itself', other, popoutSample(), 1],
+    ['taken to another video', other, popoutSample({}, { movedByHand: true }), 0],
+    ['paused', YOUTUBE, popoutSample({ paused: true, byHand: true }, { player: 'paused' }), 0],
+  ];
+  for (const [what, url, sample, loads] of cases) {
+    const page = { url: YOUTUBE, sample: popoutSample() };
+    const { lab, video, win } = await popoutLab(page);
+    await lab.scan();
+    Object.assign(page, { url, sample });
+    win.loads.length = 0;
+    video.id = VIDEO_B;
+    await lab.scan();
+    await lab.clock.advance(6000);
+    assert.deepEqual(win.loads, Array(loads).fill(YOUTUBE), what);
+    assert.equal(lab.log.some((l) => /@Chan \(YOUTUBE\) was paused or taken to another page/.test(l)), !loads, what);
+  }
+});
+
+test('5-D3: main tells a dashboard that was loaded again which streams are popped out', async () => {
+  const { lab, win } = await popoutLab({ url: YOUTUBE, sample: popoutSample() });
+  assert.deepEqual([...await lab.invoke('get-popped-out-streams')], ['youtube:@chan']);
+  win.close();
+  assert.deepEqual([...await lab.invoke('get-popped-out-streams')], []);
+  assert.deepEqual(lab.sent('stream-popout-closed').map((e) => e.username), ['@Chan']);
+});
+
+test('4-D1/D2: every cell and pop-out notes the user\'s clicks from dom-ready on, not from when it has stopped loading', async () => {
+  const rules = await popoutWatch.loadRules();
+  const listeners = {};
+  createLab({
+    electron: ({ app }) => ({ app: Object.assign(app, { on: (name, fn) => { listeners[name] = fn; } }) }),
+    modules: { './main/popout-watch': { ...popoutWatch, loadRules: async () => rules } },
+  });
+  const page = (type, url, frame = {}) => {
+    const ran = [];
+    const contents = Object.assign(new EventEmitter(), {
+      setWindowOpenHandler() {}, setAudioMuted() {}, setZoomLevel() {}, getType: () => type, getURL: () => url, isDestroyed: () => false,
+      // Electron's own, which waits for did-stop-loading: 10 s and more on these
+      // sites (measured), and Twitch plays after 3.5 s.
+      executeJavaScript: () => new Promise(() => {}),
+      mainFrame: { executeJavaScript: async (code) => { ran.push(code); }, ...frame },
+    });
+    listeners['web-contents-created']({}, contents);
+    contents.emit('dom-ready', {});
+    return { contents, ran };
+  };
+  const flush = () => new Promise(setImmediate);
+  const cells = ['https://www.twitch.tv/a', 'https://kick.com/a', YOUTUBE].map((url) => page('webview', url));
+  // Not where somebody signs in, nor in the app's own page.
+  const others = [page('webview', 'https://accounts.google.com/v3/signin'), page('window', 'https://www.twitch.tv/login'), page('window', 'app://bundle/index.html')];
+  // A page that goes away meanwhile.
+  page('webview', 'https://kick.com/gone', { executeJavaScript: () => { throw new Error('Render frame was disposed before WebFrameMain could be accessed'); } });
+  page('webview', 'https://kick.com/going', { executeJavaScript: async () => { throw new Error('gone'); } });
+  await flush();
+  assert.deepEqual(cells.map((c) => c.ran), cells.map(() => [rules.noteUserScript]));
+  assert.deepEqual(others.map((c) => c.ran), [[], [], []]);
+  cells[0].contents.emit('dom-ready', {});
+  await flush();
+  assert.equal(cells[0].ran.length, 2, 'and in the page after it');
 });
 
 test('scan#1: a pop-out and its cell go back to the channel\'s permanent stream after a show', async () => {

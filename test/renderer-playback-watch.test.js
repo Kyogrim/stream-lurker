@@ -17,19 +17,48 @@ const POLL = 13 * SEC;
 // The first look at or after `ms`.
 const lookAfter = ms => Math.ceil(ms / POLL) * POLL;
 
-let watchPlayback, PLAYBACK_STATES, RELOAD_WAITS_MS, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON;
+let watchPlayback, stoppedByHand, PLAYBACK_STATES, RELOAD_WAITS_MS, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON;
 test.before(async () => {
-  ({ watchPlayback, PLAYBACK_STATES, RELOAD_WAITS_MS, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON } = await import('../src/playback-watch.js'));
+  ({ watchPlayback, stoppedByHand, PLAYBACK_STATES, RELOAD_WAITS_MS, LOGIN_MS, PLAYBACK_POLL_MS, RELOAD_REASON } = await import('../src/playback-watch.js'));
 });
 
-// What playbackProbeScript returns, for one <video>.
+// What playbackProbeScript returns, for one <video>. `byHand` is false once the
+// video has started, and true from the user's pause until it starts again.
 function sample(video, extra = {}) {
-  const v = video && { t: 0, rs: 4, paused: false, ended: false, muted: false, ahead: 3, ...video };
+  const v = video && { t: 0, rs: 4, paused: false, ended: false, muted: false, ahead: 3, byHand: false, ...video };
   return {
-    doc: 1, pageHidden: false, videos: v ? [v] : [], main: v || null,
+    doc: 1, pageHidden: false, focused: false, idleMs: 0, movedByHand: false, videos: v ? [v] : [], main: v || null,
     player: null, gate: false, prompt: false, ytError: false, ...extra,
   };
 }
+
+// Players that stand still, as the real app showed them on 2026-12-25 (Electron
+// 44, signed out; a click on the player's own button, and a network that went
+// silent without closing a connection). A pause and a player that died can agree
+// in everything but the click.
+const STANDING = {
+  byHand: {
+    twitch: sample({ t: 0, rs: 1, paused: true, ahead: 0, byHand: true }, { player: 'paused' }),
+    'twitch, in an ad': sample({ t: 46.31, rs: 4, paused: true, ahead: 3.92, byHand: true }, { player: 'paused' }),
+    kick: sample({ t: 0, rs: 1, paused: true, ahead: 0, byHand: true }),
+    'kick, behind live': sample({ t: 5764.78, rs: 4, paused: true, ahead: 35.87, byHand: true }),
+    youtube: sample({ t: 46817.42, rs: 4, paused: true, ahead: 12, byHand: true }, { player: 'paused' }),
+  },
+  ranDry: {
+    twitch: sample({ t: 43.95, rs: 2, paused: true, ahead: 0.02 }, { player: 'playing' }),
+    kick: sample({ t: 38.5, rs: 2, paused: true, ahead: 0.04 }),
+    'kick, behind live': sample({ t: 5400.75, rs: 4, paused: true, ahead: 0.05 }),
+  },
+  // Emptied by a quality switch, and never filled again: frames stay counted,
+  // so those do not tell it from a pause either.
+  midSwitch: {
+    twitch: sample({ t: 0, rs: 1, paused: true, ahead: 0 }, { player: 'playing' }),
+    kick: sample({ t: 0, rs: 1, paused: true, ahead: 0 }),
+  },
+  // Refused by Chromium: muted, out of sight, 4 frames shown.
+  refused: { kick: sample({ t: 0, rs: 1, paused: true, muted: true, ahead: 0 }) },
+};
+const platformOf = what => what.split(',')[0];
 
 // A cell under watch: look() is one poll, `looks` everything it answered.
 function watched(platform = 'twitch', base = {}) {
@@ -160,40 +189,95 @@ test('buffering shorter than 2 minutes is left alone (YouTube took 87 s to come 
 });
 
 test('a user\'s pause is left alone for hours on every platform', () => {
-  const paused = {
-    twitch: sample({ t: 0, rs: 1, paused: true, ahead: 0 }, { player: 'paused' }),
-    youtube: sample({ t: 23.9, rs: 4, paused: true, ahead: 35.6 }, { player: 'paused' }),
-    kick: sample({ t: 0, rs: 1, paused: true, ahead: 0 }), // Kick has no player state to read
-  };
-  for (const [platform, s] of Object.entries(paused)) {
-    const c = watched(platform);
+  for (const [what, s] of Object.entries(STANDING.byHand)) {
+    const c = watched(platformOf(what));
     c.play(MIN);
+    c.look(s); // back to 0 reads as movement once
     const seen = c.hold(3 * HOUR, s);
-    assert.deepEqual(seen.filter(l => l.action), [], platform);
-    assert.equal(seen.at(-1).report, 'user-paused', platform);
+    assert.ok(seen.every(l => l.report === 'user-paused' && l.action === null), what);
   }
 });
 
-test('8-D5: a stream paused before two looks saw it move is the user\'s pause too', () => {
-  // Opened, watched for a few seconds, paused: the first look finds it stopped.
-  const paused = {
-    twitch: sample({ t: 6.2, rs: 4, paused: true, ahead: 5 }, { player: 'paused' }),
-    youtube: sample({ t: 46801.8, rs: 4, paused: true, ahead: 18 }, { player: 'paused' }),
-    kick: sample({ t: 4.1, rs: 1, paused: true, ahead: 0 }),
-  };
-  for (const [platform, s] of Object.entries(paused)) {
-    const c = watched(platform);
-    const seen = c.hold(3 * HOUR, s);
-    assert.deepEqual(seen.filter(l => l.action), [], platform);
-    assert.ok(seen.every(l => l.state === 'user-paused'), platform);
-    // And in the tray afterwards.
-    assert.deepEqual(c.hold(HOUR, s, { hidden: true }).filter(l => l.action), [], `${platform}, tray`);
+test('4-D1: a player that ran dry, or never came out of a quality switch, is nobody\'s pause', () => {
+  for (const [what, s] of [...Object.entries(STANDING.ranDry), ...Object.entries(STANDING.midSwitch)]) {
+    for (const obs of [{}, { hidden: true }, { appMuted: false }]) {
+      const c = watched(platformOf(what), obs);
+      c.play(MIN, { player: s.player });
+      const seen = c.hold(3 * MIN, s);
+      assert.deepEqual(seen.filter(l => l.action).map(l => [l.action, l.state]), [['reload', 'stalled']], `${what} ${JSON.stringify(obs)}`);
+      assert.ok(seen.every(l => l.state !== 'user-paused'), what);
+    }
   }
-  // Twitch rewinds a paused stream to 0 with its buffer gone, a while later.
+  // Then it loses its media, and Kick says so within 30 s.
+  const c = watched('kick');
+  c.play(MIN, { player: null });
+  c.hold(80 * SEC, STANDING.ranDry.kick);
+  const dead = c.hold(MIN, sample({ t: 0, rs: 0, paused: true, ahead: 0 }));
+  assert.deepEqual(dead.filter(l => l.action).map(l => l.state), ['error']);
+});
+
+test('a pause is only a pause while the player has something to go on with', () => {
+  // The network went away under a paused player: in the grid it is loaded again.
+  for (const [platform, gone] of [
+    ['twitch', sample({ t: 0, rs: 0, paused: true, ahead: 0, byHand: true }, { player: 'paused', gate: true })],
+    ['kick', sample({ t: 0, rs: 0, paused: true, ahead: 0, byHand: true })],
+    ['youtube', sample({ t: 46817.42, rs: 1, paused: true, ahead: 0, byHand: true }, { ytError: true })],
+  ]) {
+    // Never seen playing, so nothing but the pause says that it did.
+    const c = watched(platform);
+    c.hold(HOUR, STANDING.byHand[platform]);
+    assert.deepEqual(c.hold(MIN, gone).filter(l => l.action).map(l => l.state), ['error'], platform);
+    // And dead by the first look already.
+    const d = watched(platform);
+    assert.equal(d.hold(2.25 * MIN, gone).filter(l => l.action === 'reload').length, 1, platform);
+  }
+  // A quality switch the user picked, right after their click, and it never came
+  // back: Twitch's player says that it is not a pause.
   const c = watched('twitch');
-  c.look(paused.twitch);
-  c.look(sample({ t: 0, rs: 1, paused: true, ahead: 0 }, { player: 'paused' }));
-  assert.equal(c.hold(HOUR, sample({ t: 0, rs: 1, paused: true, ahead: 0 }, { player: 'paused' })).at(-1).state, 'user-paused');
+  c.play(MIN);
+  const stuck = { ...STANDING.midSwitch.twitch, main: { ...STANDING.midSwitch.twitch.main, byHand: true } };
+  assert.deepEqual(c.hold(3 * MIN, stuck).filter(l => l.action).map(l => l.state), ['stalled']);
+});
+
+test('stoppedByHand: the answers it goes by, one at a time', () => {
+  const paused = STANDING.byHand.youtube;
+  const but = (video, extra) => ({ ...paused, ...extra, main: { ...paused.main, ...video } });
+  assert.equal(stoppedByHand(paused), true);
+  for (const [what, s] of [
+    ['no answer', null], ['no video', { ...paused, main: null }], ['going again', but({ paused: false })],
+    ['nobody touched it', but({ byHand: false })], ['the page did not say', but({ byHand: null })],
+    ['its media is gone', but({ rs: 0 })], ['over', but({ ended: true })], ['over, says the player', but({}, { player: 'ended' })],
+    ['an error on it', but({}, { ytError: true })], ['the player says it plays', but({}, { player: 'playing' })],
+  ]) assert.equal(stoppedByHand(s), false, what);
+});
+
+test('8-D5: a stream paused before two looks saw it move is the user\'s pause too', () => {
+  // Opened, watched for a few seconds, paused: the first look finds it stopped,
+  // on Twitch and Kick at 0 (4-D2). In the grid, and in the tray right after.
+  for (const [what, s] of Object.entries(STANDING.byHand)) {
+    for (const obs of [{}, { hidden: true }, { hidden: true, appMuted: false }, { appMuted: false }]) {
+      const c = watched(platformOf(what), obs);
+      const seen = c.hold(3 * HOUR, s);
+      assert.ok(seen.every(l => l.state === 'user-paused' && l.action === null), `${what} ${JSON.stringify(obs)}`);
+      // And in the tray afterwards.
+      assert.ok(c.hold(HOUR, s, { hidden: true }).every(l => l.state === 'user-paused' && l.action === null), `${what}, tray`);
+    }
+  }
+});
+
+test('4-D4: paused just before the window went to the tray, with the page muted: nothing starts it or takes the mute off', () => {
+  for (const [what, s] of Object.entries(STANDING.byHand)) {
+    const muted = { ...s, main: { ...s.main, muted: true } };
+    muted.videos = [muted.main];
+    for (const appMuted of [true, false]) {
+      const c = watched(platformOf(what), { appMuted });
+      c.play(MIN, { player: s.player && 'playing' });
+      // The next look finds it out of sight and stopped.
+      c.look(muted, { hidden: true });
+      const seen = c.hold(3 * HOUR, muted, { hidden: true });
+      assert.ok(seen.every(l => l.report === 'user-paused' && l.action === null), `${what}, cell silent: ${appMuted}`);
+    }
+  }
 });
 
 test('8-D5: and what is not a pause is still brought back', () => {
@@ -225,6 +309,11 @@ test('8-D7: a page the user is on is not taken away, and one they left is', () =
   const failed = watched('twitch');
   failed.play(MIN);
   assert.deepEqual(failed.hold(HOUR, deadTwitch(), { onChannel: false, userThere: true }).filter(l => l.action), []);
+  // A video they opened there and stopped is said to stand still, and stays.
+  const watching = watched('twitch');
+  watching.play(MIN);
+  watching.look(STANDING.byHand.twitch, { onChannel: false, userThere: true });
+  assert.ok(watching.hold(HOUR, STANDING.byHand.twitch, { onChannel: false, userThere: true }).every(l => l.report === 'user-paused' && !l.action));
   // On the stream's own page the focus changes nothing: that is where a user
   // clicks to unmute it, and it dies like any other.
   const home = watched('twitch');
@@ -272,19 +361,18 @@ test('a muted player that Chromium stopped out of sight is started again, never 
   moved(loud, cut);
   assert.ok(loud.hold(3 * HOUR, cut).every(l => l.report === 'held' && l.action === null));
 
-  // Paused by the user in plain view first, then sent to the tray: left alone.
-  for (const [platform, player] of [['kick', null], ['twitch', 'paused']]) {
-    const c = watched(platform);
-    c.play(MIN);
-    c.hold(MIN, { ...cut, player });
-    const after = c.hold(3 * HOUR, { ...cut, player }, { hidden: true });
-    assert.ok(after.every(l => l.report === 'user-paused' && l.action === null), platform);
-  }
+  // Standing still in plain view already: Chromium had no part in that, and the
+  // page's mute stays on.
+  const dry = watched('kick');
+  dry.play(MIN);
+  dry.hold(MIN, cut);
+  const after = dry.hold(2 * MIN, cut, { hidden: true });
+  assert.deepEqual(after.filter(l => l.action).map(l => l.action), ['reload']);
 });
 
 test('cells#2: a muted video that may not start out of sight is started, not reloaded', () => {
   // Measured on Kick: ghosted, reloaded, muted by the page.
-  const blocked = sample({ t: 0, rs: 4, paused: true, muted: true, ahead: 0 });
+  const blocked = STANDING.refused.kick;
   const c = watched('kick', { hidden: true });
   assert.equal(c.look(blocked).action, null, 'the page may be about to start it itself');
   assert.deepEqual([c.look(blocked).action, c.looks.at(-1).state], ['play', 'blocked']);

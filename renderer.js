@@ -238,6 +238,10 @@ function setupAddExtensionButton() {
 // are not synced: a sync then would send main a list without the streams still
 // to be restored, and main would end their sessions.
 let restoringStreams = true;
+// Streams main says have a pop-out window, and the ones it closed since: a
+// window closed during init must not leave its cell marked for good.
+let poppedOutStreams = [];
+const popoutsClosed = new Set();
 
 // Re-create grid cells for containers the main process still considers open.
 // Runs on every dashboard load, so after a manual refresh or an automatic
@@ -262,6 +266,9 @@ function restoreOpenStreamTabs() {
           s => s.platform.toLowerCase() === platform && s.username.toLowerCase() === username
         );
         createStreamTab(platform, tracked ? tracked.username : username, { sync: false });
+        // Its window outlived the page this one replaces. The cell is again the
+        // hidden copy it was, until that window closes.
+        if (poppedOutStreams.includes(key) && !popoutsClosed.has(key)) setCellPoppedOut(platform, username, true);
       } catch (err) {
         reportInitFailure(`Restoring ${key}`, err);
       }
@@ -307,7 +314,10 @@ function setupBackendListeners() {
     reloadAllStreamContainers();
     renderExtensionsList();
   });
-  window.api.onStreamPopoutClosed(({ platform, username }) => setCellPoppedOut(platform, username, false));
+  window.api.onStreamPopoutClosed(({ platform, username }) => {
+    if (restoringStreams) popoutsClosed.add(`${platform}:${username}`.toLowerCase());
+    setCellPoppedOut(platform, username, false);
+  });
 
   window.api.onWatchTimeUpdate((data) => {
     if (state.currentConfig) {
@@ -409,6 +419,12 @@ async function init() {
     if (Array.isArray(open)) state.activeContainers = open;
   } catch (err) {
     reportInitFailure('Refreshing open streams', err);
+  }
+  try {
+    const popped = await window.api.getPoppedOutStreams();
+    if (Array.isArray(popped)) poppedOutStreams = popped;
+  } catch (err) {
+    reportInitFailure('Finding the pop-out windows', err);
   }
   // The same for the scan results: a scan that finished after the first read
   // (the first one runs 3 s after startup) sent its status-update to nobody,

@@ -19,12 +19,31 @@ let rules;
 test.before(async () => { rules = await loadRules(); });
 
 const sample = (video, extra = {}) => {
-  const v = video && { t: 0, rs: 4, paused: false, ended: false, muted: false, ahead: 3, ...video };
-  return { pageHidden: false, videos: v ? [v] : [], main: v || null, player: 'playing', gate: false, prompt: false, ytError: false, ...extra };
+  const v = video && { t: 0, rs: 4, paused: false, ended: false, muted: false, ahead: 3, byHand: false, ...video };
+  return {
+    pageHidden: false, focused: false, idleMs: 0, movedByHand: false, videos: v ? [v] : [], main: v || null,
+    player: 'playing', gate: false, prompt: false, ytError: false, ...extra,
+  };
 };
 const playing = since => sample({ t: 100 + since / SEC });
 // Measured on Twitch after a network drop. It calls itself paused if it was.
 const gate = (player = 'playing') => sample({ t: 0, rs: 0, paused: true, ahead: 0 }, { gate: true, player });
+
+// The user's click on the player's own button, as the real pages answered it on
+// 2026-12-25, and what is left of that player once its network has died.
+const PAUSED = {
+  twitch: sample({ t: 0, rs: 1, paused: true, ahead: 0, byHand: true }, { player: 'paused' }),
+  kick: sample({ t: 0, rs: 1, paused: true, ahead: 0, byHand: true }, { player: null }),
+  youtube: sample({ t: 46817.42, paused: true, ahead: 12, byHand: true }, { player: 'paused' }),
+};
+const PAUSED_THEN_DEAD = {
+  twitch: sample({ t: 0, rs: 0, paused: true, ahead: 0, byHand: true }, { gate: true, player: 'paused' }),
+  kick: sample({ t: 0, rs: 0, paused: true, ahead: 0, byHand: true }, { player: null }),
+  youtube: sample({ t: 46817.42, rs: 1, paused: true, ahead: 0, byHand: true }, { player: null, ytError: true }),
+};
+// The same Kick pop-out in an outage nobody touched it in: dry, then dead.
+const KICK_DRY = sample({ t: 38.5, rs: 2, paused: true, ahead: 0.04 }, { player: null });
+const KICK_DEAD = sample({ t: 0, rs: 0, paused: true, ahead: 0 }, { player: null });
 
 const CHANNEL = {
   twitch: 'https://www.twitch.tv/chan',
@@ -34,7 +53,7 @@ const CHANNEL = {
 
 // A pop-out on the mock clock. `page(ms since it loaded, how many loads)` is
 // what the probe finds in it.
-function popout(t, { platform = 'twitch', openedOn = CHANNEL[platform], page = playing, load = 'ok' } = {}) {
+function popout(t, { platform = 'twitch', openedOn = CHANNEL[platform], username = 'Chan', page = playing, load = 'ok' } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: T0 });
   const p = { page, load, url: openedOn, online: true, reports: [], logs: [], loads: [], probes: 0, minimized: false };
   let doc = 1;
@@ -89,7 +108,7 @@ function popout(t, { platform = 'twitch', openedOn = CHANNEL[platform], page = p
   });
   p.watch = watchPopout(win, {
     platform,
-    username: 'Chan',
+    username,
     openedOn,
     channelUrl: () => CHANNEL[platform],
     rules,
@@ -98,7 +117,7 @@ function popout(t, { platform = 'twitch', openedOn = CHANNEL[platform], page = p
     log: (line) => p.logs.push(line),
     timers: {
       setTimeout: (...a) => setTimeout(...a), clearTimeout: id => clearTimeout(id),
-      setInterval: (...a) => setInterval(...a), clearInterval: id => clearInterval(id),
+      setInterval: (fn, ms) => { p.every = ms; return setInterval(fn, ms); }, clearInterval: id => clearInterval(id),
     },
   });
   return p;
@@ -157,12 +176,8 @@ test('5-D1: a stream that never comes back keeps to the reload budget for hours,
 });
 
 test('5-D1: a pop-out the user paused stays paused, even when its player dies later', async (t) => {
-  for (const [platform, paused, dead] of [
-    ['twitch', sample({ t: 9, paused: true }, { player: 'paused' }), gate('paused')],
-    ['kick', sample({ t: 9, rs: 1, paused: true }, { player: null }), sample({ t: 0, rs: 0, paused: true, ahead: 0 }, { player: null })],
-    ['youtube', sample({ t: 46801, paused: true }, { player: 'paused' }), sample({ t: 46801, rs: 1, paused: true }, { player: null, ytError: true })],
-  ]) {
-    const p = popout(t, { platform, page: since => (since < MIN ? playing(since) : since < 30 * MIN ? paused : dead) });
+  for (const platform of Object.keys(CHANNEL)) {
+    const p = popout(t, { platform, page: since => (since < MIN ? playing(since) : since < 30 * MIN ? PAUSED[platform] : PAUSED_THEN_DEAD[platform]) });
     await p.run(15 * MIN);
     p.minimized = true;
     await p.run(3 * HOUR);
@@ -180,10 +195,133 @@ test('5-D1: a pop-out the user paused stays paused, even when its player dies la
   }
 });
 
-test('5-D1: paused within seconds of opening is paused as well', async (t) => {
-  const p = popout(t, { page: () => sample({ t: 6, paused: true }, { player: 'paused' }) });
+test('5-D1, 4-D2: paused before the first look is paused as well, whatever the pause left of the player', async (t) => {
+  for (const platform of Object.keys(CHANNEL)) {
+    const p = popout(t, { platform, page: () => PAUSED[platform] });
+    await p.run(3 * HOUR);
+    assert.deepEqual([p.loads, p.states()], [[], ['user-paused']], platform);
+    p.close();
+    t.mock.timers.reset();
+  }
+});
+
+test('4-D1: a Kick pop-out that ran dry in an outage is not the user\'s pause, and comes back', async (t) => {
+  // Measured: silent from 09:30:04, dry at :10, its media gone at :53.
+  const p = popout(t, {
+    platform: 'kick', page: (since, doc) => (doc > 1 || since < MIN ? playing(since) : since < MIN + 43 * SEC ? KICK_DRY : KICK_DEAD),
+  });
+  await p.run(5 * MIN);
+  assert.deepEqual(p.loads.map(l => l[1]), ['reload']);
+  assert.ok(p.loads[0][0] <= MIN + 100 * SEC, `after ${p.loads[0][0]}`);
+  assert.ok(!p.states().includes('user-paused'));
+  assert.deepEqual([p.reports.at(-1), p.logs.at(-1)], ['playing', '[Pop-out] Chan (KICK) is playing again.']);
+  p.close();
+  t.mock.timers.reset();
+  // One that stays dry is loaded again as well, after 2 minutes.
+  const q = popout(t, { platform: 'kick', page: (since, doc) => (doc > 1 || since < MIN ? playing(since) : KICK_DRY) });
+  await q.run(6 * MIN);
+  assert.equal(q.loads.length, 1);
+  assert.equal(q.reports.at(-1), 'playing');
+});
+
+test('4-D1: one the user paused and started again is watched again, even if it never gets to play', async (t) => {
+  for (const [platform, stuck] of [
+    ['kick', sample({ t: 0, rs: 0, ahead: 0 }, { player: null })],
+    ['twitch', gate()],
+  ]) {
+    let at = 0;
+    const p = popout(t, { platform, page: (since, doc) => (doc > 1 || since < MIN ? playing(since) : at ? stuck : PAUSED[platform]) });
+    await p.run(20 * MIN);
+    assert.deepEqual([p.loads, p.reports.at(-1)], [[], 'user-paused']);
+    at = Date.now(); // their click on Play, with the network gone meanwhile
+    await p.run(5 * MIN);
+    assert.equal(p.loads.length, 1, platform);
+    assert.equal(p.reports.at(-1), 'playing');
+    p.close();
+    t.mock.timers.reset();
+  }
+});
+
+test('4-D5: the pause ends with the page it was made on', async (t) => {
+  // Paused, then a new page that never plays, or never even gets a player.
+  for (const [next, state] of [[gate('paused'), 'error'], [sample(null, { player: null }), 'stalled']]) {
+    const p = popout(t, { page: (since, doc) => (doc === 1 ? (since < MIN ? playing(since) : PAUSED.twitch) : next) });
+    await p.run(10 * MIN);
+    assert.deepEqual([p.loads, p.reports.at(-1)], [[], 'user-paused']);
+    p.newDocument();
+    await p.run(2.5 * MIN);
+    assert.equal(p.loads.length, 1, state);
+    assert.equal(p.reports.at(-1), state);
+    p.close();
+    t.mock.timers.reset();
+  }
+});
+
+test('5-D2: looked at as often as a cell in the grid', async (t) => {
+  const p = popout(t);
+  assert.equal(p.every, rules.PLAYBACK_POLL_MS);
+  await p.run(10 * rules.PLAYBACK_POLL_MS);
+  assert.equal(p.probes, 10);
+});
+
+test('1-D1: whose page it is, when the channel starts a new broadcast', async (t) => {
+  const LIVE = CHANNEL.youtube;
+  const other = 'https://www.youtube.com/watch?v=USERSCHOICE';
+  const ended = sample({ t: 160, ended: true, paused: true }, { player: 'ended' });
+  const cases = [
+    // [what, address, answer, movedByHand, theirs]
+    ['on the old broadcast, never touched', LIVE, null, false, false],
+    // A click on its volume moves nothing.
+    ['on the old broadcast, clicked in', LIVE, null, false, false],
+    ['the old broadcast has ended', LIVE, ended, false, false],
+    ['paused', LIVE, PAUSED.youtube, false, true],
+    ['another video they picked', other, null, true, true],
+    ['their settings', 'https://www.youtube.com/account', sample(null), true, true],
+    ['a sign-in', 'https://accounts.google.com/v3/signin', null, false, true],
+    ['a video YouTube went on to', other, null, false, false],
+    ['a consent question', 'https://consent.youtube.com/m?continue=x', sample(null), false, false],
+    ['the same on Google', 'https://consent.google.com/m?continue=x', null, false, false],
+  ];
+  for (const [what, url, answer, movedByHand, theirs] of cases) {
+    // Right away, and after the looks of half an hour.
+    for (const wait of [0, 30 * MIN]) {
+      const p = popout(t, { platform: 'youtube' });
+      await p.run(MIN);
+      p.url = url;
+      p.page = since => ({ ...(answer || playing(since)), movedByHand });
+      await p.run(wait);
+      assert.equal(await p.watch.isUsers(), theirs, `${what}, after ${wait / MIN} min`);
+      p.close();
+      t.mock.timers.reset();
+    }
+  }
+});
+
+test('1-D1: a video the user picked stays theirs when YouTube goes on to the next, until the channel is back', async (t) => {
+  const p = popout(t, { platform: 'youtube' });
+  await p.run(MIN);
+  p.url = 'https://www.youtube.com/watch?v=USERSCHOICE';
+  p.page = since => ({ ...playing(since), movedByHand: true });
+  await p.run(MIN);
+  p.url = 'https://www.youtube.com/watch?v=nextUpNext1';
+  p.page = since => playing(since);
   await p.run(HOUR);
-  assert.deepEqual([p.loads, p.states()], [[], ['user-paused']]);
+  assert.equal(await p.watch.isUsers(), true);
+  p.url = CHANNEL.youtube;
+  assert.equal(await p.watch.isUsers(), false);
+  p.url = 'https://www.youtube.com/watch?v=nextUpNext2';
+  await p.run(HOUR);
+  assert.equal(await p.watch.isUsers(), false, 'from there it went on by itself');
+  // Paused, and not started again: theirs, however long ago that was. A page
+  // that gives no answer goes by what is known.
+  p.url = CHANNEL.youtube;
+  p.page = () => PAUSED.youtube;
+  await p.run(HOUR);
+  p.page = () => 'hung';
+  await p.run(MIN);
+  assert.equal(await p.watch.isUsers(), true);
+  p.close();
+  assert.equal(await p.watch.isUsers(), false);
 });
 
 test('5-D1: a pop-out the user took somewhere else is left there, and says nothing about the stream', async (t) => {
@@ -219,6 +357,21 @@ test('5-D1: opened on a video or after a raid, that is the page it is kept on', 
     p.close();
     t.mock.timers.reset();
   }
+});
+
+test('1-D3: opened on the address made from a Kick name, which is a 404, it goes to the one a check has given since', async (t) => {
+  // CHANNEL.kick is what the scan knows by now. Kick's 404 page has no video.
+  const guess = 'https://kick.com/chan_';
+  const p = popout(t, { platform: 'kick', username: 'Chan_', openedOn: guess, page: (since, doc) => (doc === 1 ? sample(null, { player: null }) : playing(since)) });
+  await p.run(20 * MIN);
+  assert.deepEqual(p.loads.map(l => l.slice(1)), [['load', CHANNEL.kick]]);
+  assert.equal(p.reports.at(-1), 'playing');
+  p.close();
+  t.mock.timers.reset();
+  // It played there: that is its page.
+  const q = popout(t, { platform: 'kick', username: 'Chan_', openedOn: guess, page: (since, doc) => (doc === 1 && since > MIN ? KICK_DEAD : playing(since)) });
+  await q.run(20 * MIN);
+  assert.deepEqual(q.loads.map(l => l.slice(1)), [['reload', guess]]);
 });
 
 test('a finished broadcast goes back to the channel, where the next one will be', async (t) => {

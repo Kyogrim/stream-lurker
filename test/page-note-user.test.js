@@ -1,0 +1,175 @@
+// What the user did in a platform page (noteUserScript in src/inject.js): a pause
+// by hand against everything else that leaves a player standing still, and a page
+// they went to against one YouTube went on to by itself. Every state of a <video>
+// below was read in the real app on 2026-12-25 (Twitch, Kick and YouTube, signed
+// out), at the moment its 'pause' event came.
+// Run: node --test test/page-note-user.test.js
+
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { makePage } = require('./page-fake-dom');
+
+let inject;
+test.before(async () => { inject = await import('../src/inject.js'); });
+
+// `store` is the tab's sessionStorage, which the next page of the same site gets.
+function page(host, { store = new Map(), hidden = false } = {}) {
+  const p = makePage({ host, pathname: '/someone' });
+  const listeners = {};
+  const navigate = [];
+  p.ctx.performance = { timeOrigin: 42 };
+  p.ctx.navigator = { userActivation: { isActive: false } };
+  p.ctx.navigation = { addEventListener: (type, fn) => { if (type === 'navigate') navigate.push(fn); } };
+  p.ctx.sessionStorage = {
+    getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => { store.set(k, String(v)); }, removeItem: k => { store.delete(k); },
+  };
+  p.doc.visibilityState = hidden ? 'hidden' : 'visible';
+  p.doc.hasFocus = () => true;
+  // Media events do not bubble: only a capturing listener hears them there.
+  p.doc.addEventListener = (type, fn, how) => { if (how === true || how?.capture) (listeners[type] ||= []).push(fn); };
+  const fire = (type, target, extra = {}) => { for (const fn of listeners[type] || []) fn({ type, target, isTrusted: true, ...extra }); };
+  const v = p.doc.body.appendChild(p.doc.el('video', { id: 'video-player' }));
+  const set = ({ t = 0, rs = 4, paused = false, ahead = 0, ranges = ahead ? [[0, t + ahead]] : [], ended = false }) => Object.assign(v, {
+    currentTime: t, readyState: rs, paused, ended, muted: false,
+    buffered: { length: ranges.length, start: i => ranges[i][0], end: i => ranges[i][1] },
+  });
+  set({ t: 71, ahead: 2 });
+  return Object.assign(p, {
+    v, store, listeners, navigate, fire,
+    // A real click or key: Chromium counts it for 5 s.
+    click() { p.ctx.navigator.userActivation.isActive = true; fire('pointerdown', v); },
+    later() { p.ctx.navigator.userActivation.isActive = false; },
+    pause(state) { set({ paused: true, ...state }); fire('pause', v); },
+    play(state) { set({ t: 0, rs: 1, ...state, paused: false }); fire('play', v); },
+    go(url, { type = 'push', sameDocument = true } = {}) { for (const fn of navigate) fn({ navigationType: type, destination: { url, sameDocument } }); },
+    probe: () => JSON.parse(JSON.stringify(p.run(inject.playbackProbeScript))),
+    byHand: () => p.probe().main.byHand,
+  });
+}
+const noted = (host, options) => { const p = page(host, options); p.run(inject.noteUserScript); return p; };
+
+test('4-D1/D2: a pause within seconds of a click is the user\'s, in every state the sites leave it in', () => {
+  const measured = [
+    ['www.twitch.tv', 'outside an ad', { t: 0, rs: 1 }],
+    ['www.twitch.tv', 'in an ad', { t: 46.31, rs: 4, ahead: 3.92 }],
+    ['kick.com', 'at the live edge', { t: 0, rs: 1 }],
+    ['kick.com', 'after an earlier pause, behind live', { t: 5764.78, rs: 4, ranges: [[5748.9, 5750.74], [5753.92, 5800.65]] }],
+    ['www.youtube.com', 'a live stream', { t: 46817.42, rs: 4, ahead: 12 }],
+  ];
+  for (const [host, what, state] of measured) {
+    const p = noted(host);
+    assert.equal(p.byHand(), null, 'nothing known before it stopped');
+    p.click();
+    p.pause(state);
+    p.later();
+    assert.equal(p.byHand(), true, `${host} ${what}`);
+    // It drops its media later on, and is still the user's pause.
+    Object.assign(p.v, { currentTime: 0, readyState: 0 });
+    assert.equal(p.byHand(), true);
+    p.click();
+    p.play();
+    assert.equal(p.byHand(), false, 'until they start it again');
+  }
+});
+
+test('4-D1: a player that stopped without the user is not paused by hand', () => {
+  const measured = [
+    ['Twitch ran dry', { t: 43.95, rs: 2, ahead: 0.02 }],
+    ['Kick ran dry', { t: 38.5, rs: 2, ahead: 0.04 }],
+    ['Kick ran dry, behind live', { t: 5400.75, rs: 4, ahead: 0.05 }],
+  ];
+  for (const [what, state] of measured) {
+    const p = noted('kick.com');
+    p.pause(state);
+    assert.equal(p.byHand(), false, what);
+    // Not even when they had clicked its volume a moment before.
+    p.play({ t: 71, rs: 4 });
+    p.click();
+    p.pause(state);
+    assert.equal(p.byHand(), false, `${what}, just after a click`);
+  }
+  // A quality switch empties the player just as a pause does (measured: 0.15 s
+  // on Kick, 0.41 s on Twitch).
+  const p = noted('kick.com');
+  p.pause({ t: 0, rs: 1 });
+  assert.equal(p.byHand(), false);
+  p.click();
+  p.pause({ t: 0, rs: 1 });
+  p.play();
+  assert.equal(p.byHand(), false, 'picked by the user, and it went on');
+  p.click();
+  p.pause({ t: 0, rs: 1, paused: false });
+  assert.equal(p.byHand(), false, 'going again before the event came');
+  p.pause({ t: 15.04, rs: 4, ended: true });
+  assert.equal(p.byHand(), false, 'an ad that is over, with its Skip button just clicked');
+});
+
+test('4-D4: Chromium stopping a page out of sight is not the user, whatever they clicked before it went', () => {
+  const p = noted('kick.com', { hidden: true });
+  p.click();
+  p.pause({ t: 0, rs: 1 });
+  assert.equal(p.byHand(), false);
+});
+
+test('a second dom-ready adds nothing, and a page without these interfaces still gets an answer', () => {
+  const p = noted('kick.com');
+  p.run(inject.noteUserScript);
+  assert.deepEqual([p.listeners.pause.length, p.navigate.length], [1, 1]);
+  const bare = page('kick.com');
+  delete bare.ctx.navigation;
+  delete bare.ctx.navigator.userActivation;
+  delete bare.ctx.sessionStorage;
+  bare.run(inject.noteUserScript);
+  bare.pause({ t: 0, rs: 1 });
+  assert.deepEqual([bare.byHand(), bare.probe().movedByHand], [false, false]);
+  // Another element's event is none of its business.
+  bare.fire('pause', bare.doc.el('audio'));
+});
+
+test('4-D3: the page says whether it has the focus, and how long ago the user did something in it', async () => {
+  const p = page('www.twitch.tv');
+  assert.deepEqual([p.probe().focused, p.probe().idleMs], [true, null], 'before the script');
+  p.run(inject.noteUserScript);
+  assert.equal(p.probe().idleMs, 0, 'opening the page counts');
+  await p.clock.advance(60_000);
+  assert.equal(p.probe().idleMs, 60_000);
+  for (const type of ['pointerdown', 'keydown', 'wheel']) {
+    p.fire(type, p.v);
+    assert.equal(p.probe().idleMs, 0, type);
+    await p.clock.advance(30_000);
+    p.fire(type, p.v, { isTrusted: false });
+    assert.equal(p.probe().idleMs, 30_000, `${type} made by a script`);
+  }
+  p.doc.hasFocus = () => false;
+  assert.equal(p.probe().focused, false);
+});
+
+test('1-D1/D2: a page the user went to, and one YouTube went on to by itself', () => {
+  const p = noted('www.youtube.com');
+  assert.equal(p.probe().movedByHand, false);
+  // A click on another video, as measured: the page tidies its own address
+  // first, then goes, 28 ms after the click.
+  p.click();
+  p.go('https://www.youtube.com/@someone/live', { type: 'replace' });
+  assert.equal(p.probe().movedByHand, false);
+  p.go('https://www.youtube.com/watch?v=r8BdBfujseU');
+  p.later();
+  assert.equal(p.probe().movedByHand, true);
+  p.go('https://www.youtube.com/watch?v=r8BdBfujseU&t=1', { type: 'replace' });
+  assert.equal(p.probe().movedByHand, true, 'its address rewritten by the page');
+  p.go('https://www.youtube.com/watch?v=nextUpNext1');
+  assert.equal(p.probe().movedByHand, false, 'the next one is not their doing');
+
+  // To a page that is loaded anew: the document knows it from the one before,
+  // and the one after that does not.
+  const store = new Map();
+  const from = noted('www.youtube.com', { store });
+  from.click();
+  from.go('https://www.youtube.com/account', { sameDocument: false });
+  assert.equal(noted('www.youtube.com', { store }).probe().movedByHand, true);
+  assert.equal(noted('www.youtube.com', { store }).probe().movedByHand, false);
+  from.later();
+  from.go('https://www.youtube.com/watch?v=nextUpNext1', { sameDocument: false });
+  assert.equal(noted('www.youtube.com', { store }).probe().movedByHand, false, 'by itself');
+});

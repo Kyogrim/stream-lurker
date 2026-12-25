@@ -835,6 +835,9 @@ export function qualityAndTheaterScript(quality) {
             const cog = document.querySelector('.ytp-settings-button');
             if (!cog) return;
             if (window.__qualitySet === quality) return;
+            // An ad's menu has no quality to pick, so it only stood open over the
+            // video, again and again. The first tick after the ad does it.
+            if (cog.closest('.ad-showing')) return;
 
             // One attempt at a time. Without this the 3s tick could reopen the
             // settings menu while a previous attempt was still walking it.
@@ -962,7 +965,8 @@ export const playbackProbeScript = `
       return 0;
     };
     const read = function(v) {
-      return { t: v.currentTime, rs: v.readyState, paused: v.paused, ended: v.ended, muted: v.muted, kept: v.__keptPlaying === true, ahead: ahead(v) };
+      return { t: v.currentTime, rs: v.readyState, paused: v.paused, ended: v.ended, muted: v.muted, kept: v.__keptPlaying === true, ahead: ahead(v),
+        byHand: v.__pausedByHand === undefined ? null : v.__pausedByHand };
     };
     const videos = Array.from(document.querySelectorAll('video'));
     // Kick keeps three more <video> elements around for ads.
@@ -981,6 +985,11 @@ export const playbackProbeScript = `
     return {
       doc: performance.timeOrigin,
       pageHidden: document.visibilityState === 'hidden',
+      // The page says so itself: while the focus is in a <webview>, the page
+      // around it has none (document.hasFocus() is false there).
+      focused: document.hasFocus(),
+      idleMs: window.__userActedAt ? Date.now() - window.__userActedAt : null,
+      movedByHand: window.__movedByHand === true,
       videos: videos.map(read),
       main: main ? read(main) : null,
       player: player,
@@ -988,6 +997,65 @@ export const playbackProbeScript = `
       prompt: shown('[data-testid="mature"]') || shown('[data-a-target="content-classification-gate-overlay"]'),
       ytError: shown('.ytp-error'),
     };
+  })();
+`;
+
+// Notes what the user does to the player and to the page, because neither can be
+// asked afterwards. A pause by hand and a player that gave up in the middle of a
+// quality switch look the same on Twitch and Kick: both sites drop the media, so
+// the video stands paused at 0 (measured), and Kick's player does not say which
+// it is. What tells them apart is the click. Chromium remembers one, or a key,
+// for 5 s (navigator.userActivation.isActive), and a click made by a script or a
+// pause by the page itself does not count.
+//
+// Main puts it in every cell and pop-out at dom-ready (noteUser in
+// main/popout-watch.js), so a pause before the first look is known.
+// The probe above hands it on as `byHand`, `movedByHand` and `idleMs`.
+export const noteUserScript = `
+  (function() {
+    if (window.__userNoted) return;
+    window.__userNoted = true;
+    const byHand = function() { return !!navigator.userActivation && navigator.userActivation.isActive; };
+    // Media events do not bubble; on the way down the document sees them all.
+    document.addEventListener('pause', function(e) {
+      const v = e.target;
+      // One that is going again already only changed its quality.
+      if (v.tagName !== 'VIDEO' || !v.paused) return;
+      // Whatever was clicked just before: a player at the very end of what it has
+      // ran dry and stopped itself (one the user stops has seconds left, or has
+      // dropped everything), and a page out of sight is stopped by Chromium.
+      const b = v.buffered;
+      const dry = b.length > 0 && v.currentTime >= 0.5 && b.end(b.length - 1) - v.currentTime < 0.5;
+      v.__pausedByHand = byHand() && !dry && !v.ended && document.visibilityState !== 'hidden';
+    }, true);
+    document.addEventListener('play', function(e) {
+      if (e.target.tagName === 'VIDEO') e.target.__pausedByHand = false;
+    }, true);
+
+    // The focus alone says little: it stays in a page for hours after a click on
+    // its volume. Opening the page counts as the first act.
+    const act = function(e) { if (e.isTrusted) window.__userActedAt = Date.now(); };
+    window.__userActedAt = Date.now();
+    ['pointerdown', 'keydown', 'wheel'].forEach(function(type) {
+      document.addEventListener(type, act, { capture: true, passive: true });
+    });
+
+    // Whether the user opened the page this tab is on, or YouTube went on to the
+    // next video by itself. A page that is not opened in this document takes the
+    // answer along.
+    const KEY = '__movedByHand';
+    try {
+      window.__movedByHand = sessionStorage.getItem(KEY) === '1';
+      sessionStorage.removeItem(KEY);
+    } catch(e) {}
+    if (!window.navigation) return;
+    navigation.addEventListener('navigate', function(e) {
+      // A page that rewrites its own address, or is loaded again, goes nowhere.
+      if (e.navigationType === 'replace' || e.navigationType === 'reload') return;
+      const hand = byHand();
+      if (e.destination.sameDocument) window.__movedByHand = hand;
+      else if (hand) try { sessionStorage.setItem(KEY, '1'); } catch(err) {}
+    });
   })();
 `;
 

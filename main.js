@@ -25,7 +25,7 @@ const { youtubePageRequest, parseYoutubeLivePage } = require('./main/youtube-liv
 const { pagePlaysVideo } = require('./main/youtube-player');
 const { createStreamLiveness } = require('./main/stream-liveness');
 const { createPlaybackCredit } = require('./main/playback-credit');
-const { loadRules: loadPopoutRules, watchPopout } = require('./main/popout-watch');
+const { loadRules: loadPopoutRules, noteUser, watchPopout } = require('./main/popout-watch');
 const { applyScanResults, streamerMode, scanTargets, listedResults, dashboardResults } = require('./main/scan-planner');
 const { createSingleFlight } = require('./main/scan-runner');
 const { createFatalReporter, createLoadGuard, formatConsoleMessage } = require('./main/app-log');
@@ -149,6 +149,7 @@ const sessionStarts = new Map(); // Key: platform:username -> session start time
 // which is what a session's length is measured in (see session-stats.js).
 const sessionMinutes = new Map();
 const popoutWindows = new Map(); // Key: platform:username -> always-on-top BrowserWindow (pop-out / PiP)
+const popoutWatches = new WeakMap(); // Such a BrowserWindow -> its watch (main/popout-watch.js)
 // Renderer crash recovery, and whether minutes currently count (see
 // dashboard-health.js).
 const dashboardHealth = createDashboardHealth();
@@ -956,6 +957,12 @@ app.on('web-contents-created', (event, contents) => {
     logSecurityOnce(`frame|${role}|${scheme}`, `Blocked a frame in a ${role} page from opening ${scheme}: (only web addresses are allowed).`);
   });
 
+  // Every cell and every pop-out, from the start of every page.
+  contents.on('dom-ready', () => {
+    if (contentsRole(contents) !== 'stream' || !isPlatformUrl(contents.getURL())) return;
+    loadPopoutRules().then((rules) => noteUser(contents, rules)).catch((err) => console.error(err));
+  });
+
   // The old default menu's Ctrl+/- zoomed whatever had focus and saved that
   // level per host in the session, where every later page on that host picked
   // it up: stream cells (reflowing every cell of that platform), the dashboard
@@ -1732,13 +1739,18 @@ function monitoredUsernames(platform) {
 }
 
 // The pop-out half of a refresh (see scan-planner.js): a page of its own, on
-// the same broadcast as the cell was, unless it has moved on by itself.
+// the same broadcast as the cell was, unless it has moved on by itself or the
+// user paused it or is on another page in it. Then it stays as it is.
 async function refreshPopout(platform, username, videoId) {
   const key = `${platform.toLowerCase()}:${username.toLowerCase()}`;
   const popout = popoutWindows.get(key);
   if (!popout || popout.isDestroyed()) return;
   try {
     if (await pagePlaysVideo(popout.webContents, videoId)) return;
+    if (await popoutWatches.get(popout)?.isUsers()) {
+      addLog(`[Pop-out] ${username} (${platform.toUpperCase()}) was paused or taken to another page. Leaving that window as it is.`);
+      return;
+    }
     // Closed, or closed and opened again, while its page was being asked.
     if (popoutWindows.get(key) !== popout || popout.isDestroyed()) return;
     await popout.loadURL(streamWatchUrl(platform, username));
@@ -3909,7 +3921,7 @@ ipcMain.handle('popout-stream', (event, { platform, username, url }) => {
 function keepPopoutPlaying(win, key, { platform, username, openedOn }) {
   loadPopoutRules().then((rules) => {
     if (win.isDestroyed()) return;
-    watchPopout(win, {
+    popoutWatches.set(win, watchPopout(win, {
       platform,
       username,
       openedOn,
@@ -3918,7 +3930,7 @@ function keepPopoutPlaying(win, key, { platform, username, openedOn }) {
       isOnline: () => net.isOnline(),
       report: (state) => playbackCredit.report([{ key, state }], Date.now(), (k) => activeWindows.has(k), 'popout'),
       log: addLog,
-    });
+    }));
   }).catch(err => addLog(`[Pop-out] ${username} is not being watched for a dead player: ${err.message}`));
 }
 
@@ -4079,6 +4091,12 @@ ipcMain.handle('get-recent-logs', () => {
 
 ipcMain.handle('get-active-containers', () => {
   return Array.from(activeWindows.keys());
+});
+
+// Which of them have a pop-out window. The windows outlive a dashboard that
+// crashed, and the page that replaces it knows nothing of them.
+ipcMain.handle('get-popped-out-streams', () => {
+  return Array.from(popoutWindows.keys());
 });
 
 // The last scan's statuses, pulled by the dashboard at init. A push on load

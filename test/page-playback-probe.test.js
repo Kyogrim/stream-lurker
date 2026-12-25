@@ -22,6 +22,7 @@ function page(host, { hidden = false } = {}) {
   const p = makePage({ host, pathname: '/someone' });
   p.ctx.performance = { timeOrigin: 42 };
   p.doc.visibilityState = hidden ? 'hidden' : 'visible';
+  p.doc.hasFocus = () => false;
   // A JSON round trip, as executeJavaScript's answer makes one.
   p.probe = () => JSON.parse(JSON.stringify(p.run(inject.playbackProbeScript)));
   return p;
