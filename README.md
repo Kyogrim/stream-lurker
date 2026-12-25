@@ -211,19 +211,20 @@ First launch walks you through it, and you can reopen the guide any time from
   `%APPDATA%/stream-lurker/live-status.json` with who's live, for other programs on this PC to
   read. It never leaves the PC and opens no port. Version 1 holds `app` (`"stream-lurker"`),
   `version` (1), `scannedAt`, `scanIntervalSeconds` and `live`: your monitored channels that
-  are live, in your list's order, each with `platform`, `username`, `title`, `category`,
-  `viewers`, `liveSince` (UTC), `videoId` (the YouTube video, `""` elsewhere), `unconfirmed`
-  and `confirmedAt`. `unchecked` lists the channels this scan couldn't check and had nothing
-  to carry for, and the channels of a platform you switched off: they may or may not be live
-  (right after the PC wakes, before the network is back, every check can fail; that isn't
-  "nobody live").
+  are live, in your list's order, each with `platform`, `username`, `url` (the channel's page),
+  `title`, `category`, `viewers`, `liveSince` (UTC), `videoId` (the YouTube video, `""`
+  elsewhere), `unconfirmed` and `confirmedAt`. `unchecked` lists the channels this scan couldn't
+  check and had nothing to carry for, channels added while it ran, and the channels of a platform
+  you switched off: they may or may not be live (right after the PC wakes, before the network is
+  back, every check can fail; that isn't "nobody live").
   - `unconfirmed: true` means this scan couldn't check that channel (a network error, the
     platform refusing), so the entry is the last confirmed one; `confirmedAt` says when that
     was. As in the app, a failed check doesn't end a stream, but after twice the interval plus
     a minute without a confirmation the channel is left out.
-  - Usernames pass the same checks as when you add a channel, so links can be built from them.
-    For YouTube, strip a leading `@` (not every name has one), then use `youtube.com/@<name>`.
-    Titles and categories are the platform's own text: escape them before showing them as HTML.
+  - For a link, use `url`, not the name: a Kick channel's address can differ from its name.
+    Usernames pass the same checks as when you add a channel; a YouTube one may or may not start
+    with `@`. Titles and categories are the platform's own text: escape them before showing them
+    as HTML.
   - Treat a list older than twice `scanIntervalSeconds` plus five minutes as stale: the app is
     closed, the PC slept, or scanning stopped. A long list scans slower, so allow more if yours
     is long. The file stays when the app quits, and isn't written while your settings file

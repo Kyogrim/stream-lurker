@@ -120,7 +120,8 @@ test('a scan writes who is live for other programs: the list as it is now, and n
   const file = path.join(PROFILE, 'live-status.json');
   const read = () => {
     const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { live: s.live.map((e) => [e.platform, e.username, e.liveSince]), unchecked: s.unchecked.map((c) => c.username) };
+    assert.deepEqual([s.scannedAt, s.scanIntervalSeconds], [new Date(Date.UTC(2026, 11, 25) + lab.clock.now).toISOString(), 180]);
+    return { live: s.live.map((e) => [e.platform, e.username, e.liveSince]), unchecked: s.unchecked.map((c) => c.username), entries: s.live };
   };
   const youtube = deferred();
   const answers = {
@@ -128,7 +129,26 @@ test('a scan writes who is live for other programs: the list as it is now, and n
   };
   const lab = scanLab({ config: { ...ONE_EACH, streamers: [...ONE_EACH.streamers, { platform: 'kick', username: 'left' }] }, answers });
   await lab.scan();
-  assert.deepEqual(read(), { live: [['kick', 'kk', '2026-12-24T22:00:00.000Z'], ['youtube', '@chan', ''], ['kick', 'left', '2026-12-24T22:00:00.000Z']], unchecked: [] });
+  const first = read();
+  assert.deepEqual(first.live, [['kick', 'kk', '2026-12-24T22:00:00.000Z'], ['youtube', '@chan', ''], ['kick', 'left', '2026-12-24T22:00:00.000Z']]);
+  assert.deepEqual(first.unchecked, []);
+  // A check that fails carries the last answer.
+  answers[`${KICK}kk`] = 500;
+  await lab.clock.advance(3 * MIN);
+  await lab.scan();
+  assert.deepEqual(read().entries.map((e) => [e.username, e.unconfirmed]), [['kk', true], ['@chan', false], ['left', false]]);
+  assert.equal(read().entries[0].confirmedAt, first.entries[0].confirmedAt);
+  // At another address than its name, and a channel added while the scan ran.
+  answers[`${KICK}kk`] = 404;
+  answers[`${KICK}under_score`] = 404;
+  answers[`${KICK}under-score`] = kickAnswer('Under_Score', 'under-score');
+  lab.main.config = { ...lab.main.config, streamers: [{ platform: 'kick', username: 'Under_Score' }] };
+  const running = lab.main.doScan();
+  lab.main.config = { ...lab.main.config, streamers: [...lab.main.config.streamers, { platform: 'twitch', username: 'added' }] };
+  await lab.settle(running);
+  assert.deepEqual(read().entries.map((e) => [e.username, e.url]), [['Under_Score', 'https://kick.com/under-score']]);
+  assert.deepEqual(read().unchecked, ['added']);
+  answers[`${KICK}kk`] = kickAnswer('kk', 'kk');
   // Still open in the grid, so still scanned, but not on the list any more.
   lab.open('kick:left');
   lab.main.config = { ...lab.main.config, streamers: ONE_EACH.streamers };

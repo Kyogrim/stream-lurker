@@ -119,7 +119,7 @@ test('text is capped without splitting an emoji; numbers are whole', () => {
   assert.doesNotMatch(json, /\\ud83d/i, 'no lone surrogate reaches the file');
 
   const odd = toLiveEntry(live('twitch', 'a', { title: { html: 1 }, category: 7, viewerCount: -5, liveSince: 'soon' }));
-  assert.deepEqual(odd, { platform: 'twitch', username: 'a', title: '', category: '', viewers: 0, liveSince: '', videoId: '', unconfirmed: false });
+  assert.deepEqual(odd, { platform: 'twitch', username: 'a', url: 'https://www.twitch.tv/a', title: '', category: '', viewers: 0, liveSince: '', videoId: '', unconfirmed: false });
   assert.equal(buildLiveStatus({ results: [live('twitch', 'a')], streamers: monitored('twitch:a'), scannedAt: 5000, intervalMs: 1 }).live[0].confirmedAt,
     '1970-01-01T00:00:05.000Z', 'the file adds when it was confirmed');
   assert.equal(toLiveEntry(live('twitch', 'a', { viewerCount: Infinity })).viewers, 0);
@@ -204,7 +204,7 @@ test('failed checks with nothing to carry are listed as unchecked, so "all faile
     { platform: 'twitch', username: 'B' }, { platform: 'twitch', username: 'a' }, { platform: 'kick', username: 'c' },
   ], 'in list order; a channel no longer listed, or with a name the app refuses, is not mentioned');
   // A carried entry is not unchecked.
-  const carried = buildLiveStatus({ results: [failed('twitch', 'a')], streamers, scannedAt: 60000, intervalMs: 180000, previous });
+  const carried = buildLiveStatus({ results: [failed('twitch', 'a')], streamers: monitored('twitch:a'), scannedAt: 60000, intervalMs: 180000, previous });
   assert.deepEqual([names(carried), carried.unchecked], [['twitch:a'], []]);
 });
 
@@ -221,6 +221,31 @@ test('a platform switched off is unchecked, not offline, and its last entry is n
   });
   assert.deepEqual(names(s), ['twitch:a'], 'b was live a minute ago, but nobody is asking any more');
   assert.deepEqual(s.unchecked, [{ platform: 'kick', username: 'b' }, { platform: 'kick', username: 'c' }]);
+});
+
+test('url is the channel\'s page: Kick\'s as the scan found it, and never one off kick.com', () => {
+  const page = (platform, username, resolvedUrl) => {
+    const s = buildLiveStatus({
+      results: [{ platform, username, isLive: true, resolvedUrl }], streamers: [{ platform, username }], scannedAt: Date.now(), intervalMs: 60000,
+    });
+    return s.live[0].url;
+  };
+  assert.equal(page('kick', 'UnderGames_Kick', 'https://kick.com/undergames-kick'), 'https://kick.com/undergames-kick');
+  for (const odd of [undefined, '', 'javascript:alert(1)', 'https://evil.example/kick.com', 'https://kick.com/a/b', 'https://kick.com/a"><b']) {
+    assert.equal(page('kick', 'Some_One', odd), 'https://kick.com/some_one', String(odd));
+  }
+  assert.equal(page('twitch', 'Shroud', 'https://kick.com/other'), 'https://www.twitch.tv/shroud');
+  assert.equal(page('youtube', '@Chan.Nel'), 'https://www.youtube.com/@chan.nel');
+  assert.equal(page('youtube', 'channel'), 'https://www.youtube.com/@channel');
+});
+
+test('a channel the scan knew nothing of is unchecked, not left out as if it were offline', () => {
+  const streamers = [{ platform: 'twitch', username: 'here' }, { platform: 'kick', username: 'added' }, { platform: 'youtube', username: '@off' }];
+  const results = [{ platform: 'twitch', username: 'here', isLive: false }, { platform: 'youtube', username: 'off', isLive: false }];
+  const s = buildLiveStatus({ results, streamers, scannedAt: Date.now(), intervalMs: 60000 });
+  assert.deepEqual([s.live, s.unchecked], [[], [{ platform: 'kick', username: 'added' }]]);
+  const none = buildLiveStatus({ results: [], streamers, scannedAt: Date.now(), intervalMs: 60000 });
+  assert.deepEqual(none.unchecked.map(c => c.username), ['here', 'added', '@off']);
 });
 
 test('a platform switched off while the scan ran is unchecked too, whatever the scan found', () => {

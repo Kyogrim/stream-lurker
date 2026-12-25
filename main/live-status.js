@@ -19,8 +19,9 @@
 //     "scanIntervalSeconds": 180,
 //     "unchecked": [{ "platform": "kick", "username": "someone" }],
 //     "live": [
-//       { "platform": "twitch", "username": "shroud", "title": "...", "category": "...",
-//         "viewers": 18234, "liveSince": "2026-10-19T12:00:00.000Z", "videoId": "",
+//       { "platform": "twitch", "username": "shroud", "url": "https://www.twitch.tv/shroud",
+//         "title": "...", "category": "...", "viewers": 18234,
+//         "liveSince": "2026-10-19T12:00:00.000Z", "videoId": "",
 //         "unconfirmed": false, "confirmedAt": "2026-10-19T14:03:11.000Z" }
 //     ]
 //   }
@@ -39,17 +40,18 @@
 //   always wins over a carried entry.
 // - `unchecked`: monitored channels this scan could not check and has no
 //   carried entry for (not seen live since the app started, or confirmed
-//   too long ago), and those of a platform switched off in the settings,
-//   which are not asked at all and never carried. They may or may not be
-//   live: a list where everything failed (right after the PC wakes, before
-//   the network is back) is not "nobody is live". Each is { platform,
-//   username }, in list order.
+//   too long ago), those added while it ran, and those of a platform
+//   switched off in the settings, which are not asked at all and never
+//   carried. They may or may not be live: a list where everything failed
+//   (right after the PC wakes, before the network is back) is not "nobody is
+//   live". Each is { platform, username }, in list order.
+// - `url` is the channel's page. Use it rather than a link made from the
+//   name: a Kick channel's address can differ from its name
+//   (UnderGames_Kick is at kick.com/undergames-kick).
 // - Every username has passed the same rules the app applies when a channel
-//   is added (channelNameProblem), checked whole, so a reader can build a
-//   link from it: twitch.tv/<name>, kick.com/<name>, and for YouTube strip a
-//   leading @ (a name may or may not have one), then youtube.com/@<name>. A
-//   stored name that fails them (one saved by an old version) is left out
-//   and logged once.
+//   is added (channelNameProblem), checked whole. A YouTube name may or may
+//   not have its leading @. A stored name that fails the rules (one saved by
+//   an old version) is left out and logged once.
 // - `title` and `category` are the platform's text, capped in length and
 //   otherwise untouched: escape them before putting them in HTML.
 // - `liveSince` is ISO 8601 in UTC, or "" when the platform gave no usable
@@ -120,6 +122,20 @@ function channelKey(platform, username) {
   return `${p}:${u}`;
 }
 
+// The channel's page. Kick's comes from the scan, which has found the address
+// even where it is not the name (kick-scan.js); only ever a page on kick.com.
+const KICK_PAGE = /^https:\/\/kick\.com\/[A-Za-z0-9_-]+$/;
+function channelPage(platform, username, resolvedUrl) {
+  const name = encodeURIComponent(username.replace(/^@/, '').toLowerCase());
+  switch (platform) {
+    case 'twitch': return `https://www.twitch.tv/${name}`;
+    case 'kick': return typeof resolvedUrl === 'string' && KICK_PAGE.test(resolvedUrl) ? resolvedUrl : `https://kick.com/${name}`;
+    case 'youtube': return `https://www.youtube.com/@${name}`;
+    case 'rumble': return `https://rumble.com/c/${name}`;
+    default: return '';
+  }
+}
+
 // One scan result -> its entry in `live`, or null when it isn't live.
 // onDropped(platform, username) hears about a live channel whose name fails
 // the app's rules.
@@ -136,6 +152,7 @@ function toLiveEntry(result, onDropped = () => {}) {
   return {
     platform,
     username,
+    url: channelPage(platform, username, result.resolvedUrl),
     title: text(result.title, MAX_TITLE),
     category: text(result.category, MAX_CATEGORY),
     viewers: Number.isFinite(viewers) && viewers > 0 ? Math.floor(viewers) : 0,
@@ -171,7 +188,7 @@ function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous =
   });
   const picked = new Map();     // channelKey -> { entry, r }
   const answered = new Set();   // channels this scan checked, live or not
-  const unanswered = [];        // channels only a failed or skipped check covered
+  const unanswered = [];        // channels a failed or skipped check covered, or none
   for (const result of Array.isArray(results) ? results : []) {
     if (!result || typeof result !== 'object') continue;
     if (notAsked(result, isOff) || failedCheck(result)) { unanswered.push({ key: channelKey(result.platform, result.username), result }); continue; }
@@ -184,6 +201,13 @@ function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous =
     // shown), each once: the first answer for it.
     if (r === undefined || picked.has(key)) continue;
     picked.set(key, { entry: { ...entry, confirmedAt: atIso }, r });
+  }
+  // The list can have changed while the scan ran (a channel added, a backup
+  // imported): one the scan knew nothing of is no more offline than one it could
+  // not reach. Those it did reach are passed over below.
+  for (const s of Array.isArray(streamers) ? streamers : []) {
+    const result = { platform: streamerPlatform(s), username: streamerName(s) };
+    unanswered.push({ key: channelKey(result.platform, result.username), result });
   }
   // Then the channels no check reached: their last confirmed entry, until
   // that is too old to stand for a stream that is still on (or the clock
@@ -204,7 +228,7 @@ function buildLiveStatus({ results, streamers, scannedAt, intervalMs, previous =
     }
   }
   const live = [...picked.values()].sort((a, b) => a.r - b.r).map(x => x.entry);
-  // Names held to the same rules as `live`, so every name in the file is one a link can be built from.
+  // Names held to the same rules as `live`.
   const uncheckedList = [...unchecked.values()].sort((a, b) => a.r - b.r)
     .map(({ result }) => ({
       platform: typeof result.platform === 'string' ? result.platform.trim().toLowerCase() : '',
