@@ -1,6 +1,6 @@
 // Weekly calendar view with manual events and platform-synced schedules.
 
-import { state, appendLogMessage, platformColorVar, escapeHtml } from './state.js';
+import { state, appendLogMessage, platformColorVar, escapeHtml, monitoredStreamers, isPlatformEnabled } from './state.js';
 
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -131,7 +131,10 @@ export function renderCalendar() {
   daysColumnsContainer.innerHTML = '';
 
   const now = new Date();
-  renderedDayKey = dayKey(now);
+  // Only the first render sets the day. A later one can land in the second
+  // before the midnight timer (a sync finishing, an event added); if it moved
+  // the day on, refreshCalendarIfDayChanged would find nothing to do.
+  if (!currentDayKey) currentDayKey = dayKey(now);
   const today = now.getDay();
   const baseColStyle = `
     display: flex;
@@ -259,15 +262,23 @@ export function renderCalendar() {
 // each local midnight, and again whenever the window or the tab comes back in
 // case a throttled or suspended timer fired late.
 
-let renderedDayKey = '';
+let currentDayKey = '';
 let midnightTimer = null;
 
 export function msUntilNextLocalMidnight(now = new Date()) {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1) - now;
 }
 
+// Whichever caller notices the new day first (the timer, or the window coming
+// back after the PC slept through midnight) does all of it. Announced on
+// document, so other views that count in days need no midnight timer of their
+// own (Lurk Stats: streak, heatmap).
 export function refreshCalendarIfDayChanged() {
-  if (!renderedDayKey || renderedDayKey === dayKey(new Date())) return false;
+  const today = dayKey(new Date());
+  if (!currentDayKey || currentDayKey === today) return false;
+  currentDayKey = today;
+  document.dispatchEvent(new Event('day-changed'));
+  syncForNewDay();
   populateCalendarFormDays();
   renderCalendar();
   return true;
@@ -335,6 +346,14 @@ function setSyncStatus(text) {
   if (el) el.textContent = text;
 }
 
+// What the Sync button says after a sync that worked. Kick publishes no
+// schedule, and only the activity log said so.
+function syncedStatus() {
+  const hasKick = isPlatformEnabled('kick')
+    && monitoredStreamers().some(s => s.platform.toLowerCase() === 'kick');
+  return hasKick ? 'Kick has no schedule to sync.' : '';
+}
+
 // Resolves to { ok, learned }. ok: every streamer answered. learned: the
 // stored schedule was updated, which includes a sync where some streamers
 // failed, since main merged and saved the rest. learned is false only when
@@ -374,7 +393,7 @@ async function runScheduleSync(manual) {
     : '';
   appendLogMessage(`[Calendar] ${manual ? 'Synced' : 'Background sync complete:'} ${update.events.length} platform scheduled streams${failedNote}.`);
   if (manual) {
-    setSyncStatus(update.failed.length ? `${update.failed.length} streamer(s) could not be synced.` : '');
+    setSyncStatus(update.failed.length ? `${update.failed.length} streamer(s) could not be synced.` : syncedStatus());
   }
   return { ok: update.failed.length === 0, learned: true };
 }
@@ -400,6 +419,7 @@ export function nextScheduleSyncDelay(consecutiveFailures) {
 
 let syncFailures = 0;
 let backgroundRun = null;
+let autoRefreshStarted = false;
 
 async function backgroundSyncOnce() {
   let learned = false;
@@ -420,6 +440,16 @@ function runBackgroundSync() {
   return backgroundRun;
 }
 
+// The platforms are asked for exactly the seven days on the board, so a new day
+// brings a last column that no earlier sync covered. A sync still running
+// asked for yesterday's seven, so this follows it rather than joining it.
+function syncForNewDay() {
+  if (!autoRefreshStarted) return;
+  const running = backgroundRun || syncInFlight;
+  if (running) running.catch(() => {}).then(runBackgroundSync);
+  else runBackgroundSync();
+}
+
 function armOnlineRetry() {
   if (onlineRetryArmed) return;
   onlineRetryArmed = true;
@@ -436,6 +466,7 @@ function armOnlineRetry() {
 // then every SCHEDULE_SYNC_INTERVAL_MS, or sooner after a sync that learned
 // nothing (see nextScheduleSyncDelay). Also arms the midnight rollover.
 export function startCalendarAutoRefresh({ firstSyncDelayMs = 5000 } = {}) {
+  autoRefreshStarted = true;
   scheduleMidnightRefresh();
   syncFailures = 0;
   clearTimeout(syncTimer);

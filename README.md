@@ -28,8 +28,8 @@ background, polls the platforms on a schedule, and takes care of it for you.
   window, so watching six channels doesn't cost six browser tabs' worth of RAM.
 - **Support the streamers you follow.** Watch time is counted, and Twitch channel points are
   claimed automatically while you lurk.
-- **Stay in control of your machine.** Per-stream quality caps, a Ghost Mode that suspends
-  video decoding, and priority rules that decide who gets watched when limits are hit.
+- **Stay in control of your machine.** Per-stream quality caps, a Ghost Mode that stops
+  drawing a stream to save CPU, and priority rules that decide who gets watched when limits are hit.
 
 > **Beta.** Stream Lurker is stable in day-to-day use but still evolving —
 > expect the occasional rough edge, and please open an issue if you hit one.
@@ -41,8 +41,8 @@ background, polls the platforms on a schedule, and takes care of it for you.
 Every live channel in one window, each with its own chat, mute, quality, reload and
 Picture-in-Picture controls, and a header line showing your all-time watch time for that
 streamer alongside their current viewers and uptime. Streams run muted at low quality by
-default; the built-in Ghost Mode suspends decoding entirely for the ones you only want
-*credited*, not watched.
+default; the built-in Ghost Mode stops drawing the picture for the ones you only want
+*credited*, not watched, which saves CPU. The stream itself keeps running and downloading.
 
 ![Multi-Lurk Grid with four simultaneous streams](docs/screenshots/multi-lurk-grid.png)
 
@@ -66,7 +66,8 @@ Not every channel deserves the same treatment. Each one can be set to:
 
 ### Lurk Calendar
 
-Weekly schedules pulled straight from the platforms, plus your own manual lurk plans.
+Twitch schedules for the week and each YouTube channel's next scheduled stream, plus your own
+manual lurk plans (Kick has no schedule to sync).
 
 ![Lurk Calendar weekly schedule](docs/screenshots/calendar.png)
 
@@ -75,7 +76,7 @@ Weekly schedules pulled straight from the platforms, plus your own manual lurk p
 | | |
 |---|---|
 | **Live-now glance** | A top-bar pill showing who's live right now, one click to open any of them. |
-| **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy auto-suspends so nothing is decoded twice. |
+| **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy goes into Ghost Mode meanwhile, so it is not drawn twice. |
 | **1-click login** | A companion browser extension imports your existing sessions — no copy-pasting cookies. |
 | **Browser extensions** | Load unpacked Chromium extensions (7TV, …) into the stream containers. Ad blockers load but cannot block ads here: the app's own request handling on the stream session takes precedence. |
 | **Clips** | Browse trending clips from the Twitch streamers you monitor. |
@@ -109,10 +110,8 @@ source build can run a newer Electron than your installed copy, and the newer on
 login (cookie) database in a way the older one cannot read. The older version then deletes it
 on its next start, which signs you out everywhere. Use the recipe below instead. Once you have
 quit the app, it copies the profile folder, switches off `launchOnStartup` in the copy's
-`config.json`, and points the build at the copy. The copy keeps your **Launch on Windows
-Startup** setting, and a source build that sees it on registers `node_modules`' `electron.exe`
-as your Windows sign-in entry. That entry can replace the installed app's own, so every sign-in
-opens a bare Electron window instead of Stream Lurker until you start the installed app again.
+`config.json`, and points the build at the copy. (An `npm start` build never touches the Windows
+sign-in entry. A packaged test build does, so the copy has **Launch on Windows Startup** off.)
 On a PC that has never run Stream Lurker, a bare `npm start` is fine.
 
 The recipe is for **Git Bash** (it comes with Git for Windows) and does not work in PowerShell

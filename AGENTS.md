@@ -437,8 +437,8 @@ the background, so a release reaches only the users who click, whenever they cli
 | `index.html` | One page, served from `app://bundle` (`main/dashboard-protocol.js`), never `file://`; one `<section class="tab-content">` per tab |
 | `style.css` | CSS custom properties, dark/cyan theme |
 | `extension/` | The "Stream Lurker Connector" browser extension (MV3). `connector.js` holds its protocol, shared by `popup.js`, the `background.js` worker and the tests; the app side is `main/cookie-receiver.js` |
-| `scripts/` | Release tooling run by hand: `check-release.mjs` checks a published release the way the in-app updater reads it (see "Releasing") |
-| `test/` | `node:test` gate tests, run by `npm test`: `main-*` (the `main/` modules, plus static guards that read `main.js` as text), `cookie-migration` and `safe-unzip` (two `main/` modules named before the prefix), `renderer-*`, `page-*` (scripts injected into platform pages), `extension-*` |
+| `scripts/` | Release tooling run by hand: `check-release.mjs` checks a release, before and after publishing, the way the in-app updater reads it (see "Releasing"); its rules are in `release-verdict.mjs` |
+| `test/` | `node:test` gate tests, run by `npm test`: `main-*` (the `main/` modules, plus static guards that read `main.js` as text), `cookie-migration` and `safe-unzip` (two `main/` modules named before the prefix), `renderer-*`, `page-*` (scripts injected into platform pages), `extension-*`, `release-*` (the release check, and how releases are published), `docs` (this file, AGENTS.md and README.md) |
 
 ### Patterns to reuse
 
@@ -524,7 +524,8 @@ get back.
   opaque origin with no localStorage, the import fails on every launch, and every user's saved clips
   are lost. The dashboard is safe either way because an `app://` page cannot read `file://`
   (verified: fetch, XHR and iframe all refused). It only shows in a packaged build, so test it with
-  `npm run package` and `dist/win-unpacked/Stream Lurker.exe --user-data-dir=<copy of a profile>`.
+  `npm run package` and `dist/win-unpacked/Stream Lurker.exe --user-data-dir=<copy of a profile>`,
+  the copy made as in Verification step 3: a packaged build writes the Windows sign-in entry.
 - **The Node escape-hatch fuses are OFF** (`runAsNode`, `enableNodeOptionsEnvironmentVariable`,
   `enableNodeCliInspectArguments`): the packaged exe ignores `ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS`,
   `NODE_EXTRA_CA_CERTS` and `--inspect`. So main never spawns a child Node process, and all outbound
@@ -558,7 +559,7 @@ for f in main.js preload.js main/*.js src/twitch-preload.js extension/*.js; do
   node --input-type=commonjs --check < "$f" || { echo "SYNTAX: $f"; bad=1; }
 done
 # ES modules. Errors read from stdin say [stdin], which is why the loop names the file.
-for f in renderer.js src/*.js; do
+for f in renderer.js src/*.js scripts/*.mjs; do
   [ "$f" = src/twitch-preload.js ] && continue   # plain-script preload, checked above
   node --input-type=module --check < "$f" || { echo "SYNTAX: $f"; bad=1; }
 done
@@ -587,10 +588,10 @@ copy itself, so a failed step, the placeholder left in, or the last line run alo
 ```bash
 # Quit the app first (tray > Quit Stream Lurker): a copy taken mid-write can be torn.
 SL_PROFILE="<your scratchpad>/sl-profile"   # <- a path that does not exist yet, never under %APPDATA%
-# The copy keeps launchOnStartup, and a dev build that sees it on registers
-# node_modules' electron.exe as a Windows sign-in entry, so it is switched off.
-# The marker is written only after that, and the launch refuses a folder without
-# it; the check shares the launch's line so no split of this block runs it bare.
+# An npm start build never touches the Windows sign-in entry. A packaged test
+# build does, so launchOnStartup is switched off in the copy. The marker is
+# written only after that, and the launch refuses a folder without it; the
+# check shares the launch's line so no split of this block runs it bare.
 # (npx electron . is the same as npm start --)
 mkdir "$SL_PROFILE" && cp -r "$APPDATA/stream-lurker/." "$SL_PROFILE" &&
 node -e "const f=process.argv[1],fs=require('fs'),c=JSON.parse(fs.readFileSync(f,'utf8'));c.launchOnStartup=false;fs.writeFileSync(f,JSON.stringify(c,null,2))" "$SL_PROFILE/config.json" &&
@@ -614,28 +615,43 @@ for exploring real cases first. Do not claim something works because it parses.
 
 ```bash
 # 0. both syntax loops and npm test pass, and a dev build ran on a copy of a real profile
-# 1. bump version in package.json, then:
-npm install --package-lock-only
-git commit && git tag -a vX.Y.Z-beta && git push origin main && git push origin vX.Y.Z-beta
-# 2. stop the running app first — the build hits file locks otherwise
+# 1. bump version in package.json, run "npm install --package-lock-only", commit, and get that
+#    commit onto main on GitHub. Do not tag it. Then check it out here: HEAD is what gets tagged.
+# 2. make the draft before the build. Every shell needs its own V=, so it is repeated in step 5.
+V=$(node -p "require('./package.json').version") &&
+gh release create "v$V" --draft --target "$(git rev-parse HEAD)" --title "Stream Lurker v$V" --notes-file "<path to the release notes>"
+# 3. stop the running app first, or the build hits file locks. Uploads into the draft.
 GH_TOKEN="$(gh auth token)" npm run release
-# 3. before anything else: must print "Ready", or the updater may read the wrong release
+# 4. must print "Ready to publish"
+node scripts/check-release.mjs --draft
+# 5. this is the moment it goes live, and GitHub creates the tag
+V=$(node -p "require('./package.json').version") && gh release edit "v$V" --draft=false --latest
+# 6. must print "Ready", or installed copies may not be able to update
 node scripts/check-release.mjs
-gh release edit vX.Y.Z-beta --title "Stream Lurker vX.Y.Z-beta" --notes "..." --latest
+git fetch --tags origin
 ```
 
-`build.publish.releaseType` is `release`, so it publishes live — there is no draft step to clean up.
+Nothing is public until step 5, so a failed build or a NOT READY in step 4 costs nothing.
+`build.publish.releaseType` is `draft` for the same reason: a forgotten step ships nothing.
 
-- **Check the release before announcing it.** electron-builder uploads the installer, its blockmap
-  and `latest.yml` in parallel, and on v0.15.0-beta two uploads each created a release on the same
-  tag: one with the installer and `latest.yml`, a newer one with only the blockmap, which GitHub then
-  called "latest". `scripts/check-release.mjs` fails on that and on anything else the updater reads
-  wrong. To fix a split: upload the stray asset to the release holding `latest.yml` (`gh api --method
-  POST -H "Content-Type: application/octet-stream"
-  "https://uploads.github.com/repos/Kyogrim/stream-lurker/releases/<id>/assets?name=<asset>" --input
-  <file in dist/>`), delete the other release by id (`gh api --method DELETE
-  repos/Kyogrim/stream-lurker/releases/<id>`, which keeps the tag), and run the check again.
-
+- **The draft comes first, on the tag `v<version>`.** electron-builder uploads the installer and its
+  blockmap at the same time, and in 26.15.3 each upload looks for the release itself and creates one
+  when it finds none. On v0.15.0-beta that made two live releases on one tag, and GitHub called the
+  one without `latest.yml` "latest". Uploads that find a draft on that exact tag (the `v` counts) all
+  land in it, and running step 3 again replaces the files in place.
+- **Never push the tag yourself.** Installed betas read `releases.atom`, which lists bare tags as well
+  as releases, and take the first version in it. A tag without a finished release makes every Check
+  for Updates fail with "Cannot find latest.yml" until the release is up.
+- **If step 4 says NOT READY.** A fix committed after step 2 leaves the draft on the old commit: run
+  the `gh release edit ... --target` line the check prints, then step 3 again. Two drafts on the tag:
+  delete both by the ids it prints
+  (`gh api --method DELETE repos/Kyogrim/stream-lurker/releases/<id>`) and start again at step 2.
+- **What the check reads.** Step 6 reads what an installed copy reads, without a login: the feed
+  (given 30 seconds to catch up), `latest.yml`, and the installer link. While the repo is private
+  that fails with "the repo or its feed is not public", and no installed copy can update either. The
+  installer's hash comes from `dist/` and GitHub's digest of the upload; without `dist/` the script
+  downloads the installer (over 100 MB) and hashes that. The rules are in
+  `scripts/release-verdict.mjs`, tested in `test/release-verdict.test.js`.
 - **Electron never goes backwards** between releases (see "The profile").
 - **A release reaches only users who click Check for Updates**, whenever they get to it. There is no
   recalling a bad one from anyone who installed it, and a fix does not reach anyone who does not

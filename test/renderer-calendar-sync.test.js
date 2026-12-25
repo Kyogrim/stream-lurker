@@ -4,6 +4,8 @@
 //   F97  the board rolls over at midnight and schedules re-sync all session,
 //        without a timer sending the renderer's config snapshot to main
 //   G4.5 a failed sync never replaces the stored schedule
+//   audit 40  a new day starts a sync, for the column no earlier one covered
+//   audit 77  the Sync button says Kick has no schedule
 // Run: node --test test/renderer-calendar-sync.test.js
 
 'use strict';
@@ -556,4 +558,147 @@ test('F97: one sync at a time; a click during a background sync joins it', async
   assert.equal(env.calls.filter(c => c[0] === 'sync').length, 2);
   release();
   await flush();
+});
+
+// ── Audit 40: the new day's last column ─────────────────────────────────────
+
+// The board and a platform that knows one stream a day, seven days ahead of
+// the moment it is asked.
+function weekAhead(now) {
+  return Array.from({ length: 7 }, (_, i) => synced(`day ${i}`, at(now.getFullYear(), now.getMonth() + 1, now.getDate() + i, 18)));
+}
+const answered = events => ({ events, failed: [], ok: 1, saved: true });
+
+test('audit 40: midnight starts one sync, which fills the new seventh column', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: at(2026, 9, 30, 22) });
+  const env = setup({ api: { syncPlatformSchedules: async () => { env.calls.push(['sync']); return answered(weekAhead(new Date())); } } });
+  t.after(env.restore);
+  const cal = await loadCalendar();
+  state.currentConfig = { calendarEvents: [] };
+  state.platformSchedules = [];
+  const syncs = () => env.calls.filter(c => c[0] === 'sync').length;
+  const perColumn = () => columns(env.doc).map(c => c.events.length);
+
+  cal.renderCalendar();
+  cal.startCalendarAutoRefresh({ firstSyncDelayMs: 5000 });
+  t.mock.timers.tick(5000);
+  await flush();
+  assert.equal(syncs(), 1);
+  assert.deepEqual(perColumn(), [1, 1, 1, 1, 1, 1, 1]);
+
+  t.mock.timers.tick(2 * HOUR); // 00:00:05
+  await flush();
+  assert.equal(columns(env.doc)[0].day, '4', 'rolled over');
+  assert.equal(syncs(), 2, 'one sync for the new day');
+  assert.deepEqual(perColumn(), [1, 1, 1, 1, 1, 1, 1]);
+  // It takes the place of the one that was due at 04:00.
+  t.mock.timers.tick(5.9 * HOUR);
+  await flush();
+  assert.equal(syncs(), 2);
+  t.mock.timers.tick(0.1 * HOUR);
+  await flush();
+  assert.equal(syncs(), 3);
+});
+
+test('audit 40: a new day first noticed by the window coming back syncs too', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: at(2026, 9, 30, 22) });
+  const env = setup({ api: { syncPlatformSchedules: async () => { env.calls.push(['sync']); return answered(weekAhead(new Date())); } } });
+  t.after(env.restore);
+  const cal = await loadCalendar();
+  cal.setupCalendarHandlers();
+  state.currentConfig = { calendarEvents: [] };
+  state.platformSchedules = [];
+  const syncs = () => env.calls.filter(c => c[0] === 'sync').length;
+  cal.renderCalendar();
+  cal.startCalendarAutoRefresh({ firstSyncDelayMs: 5000 });
+  t.mock.timers.tick(5000);
+  await flush();
+  assert.equal(syncs(), 1);
+  // The PC slept: the clock is on, no timer has fired yet.
+  t.mock.timers.setTime(at(2026, 10, 1, 7).getTime());
+  env.listeners.focus.forEach(fn => fn());
+  await flush();
+  assert.equal(columns(env.doc)[6].events.length, 1);
+  assert.equal(syncs(), 2);
+});
+
+// A sync takes seconds, and answers for the week it was asked about. `answers`
+// release them by hand.
+function slowSync(t, now) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
+  const answers = [];
+  const env = setup({
+    api: {
+      syncPlatformSchedules: () => {
+        const events = weekAhead(new Date());
+        return new Promise(resolve => { answers.push(() => { resolve(answered(events)); return flush(); }); });
+      },
+    },
+  });
+  t.after(env.restore);
+  state.currentConfig = { calendarEvents: [] };
+  state.platformSchedules = [];
+  return { env, answers };
+}
+
+test('audit 40: a sync answered in the second before the midnight timer does not hide the new day from it', async (t) => {
+  const { env, answers } = slowSync(t, at(2026, 9, 30, 23, 59));
+  const cal = await loadCalendar();
+  let newDays = 0;
+  env.doc.addEventListener('day-changed', () => { newDays++; });
+  cal.populateCalendarFormDays();
+  cal.renderCalendar();
+  cal.startCalendarAutoRefresh({ firstSyncDelayMs: 50 * 1000 });
+  t.mock.timers.tick(50 * 1000);
+  t.mock.timers.tick(10.5 * 1000); // 00:00:00.5; the timer is due at 00:00:01
+  await answers[0]();
+  assert.equal(columns(env.doc)[0].day, '4', 'the answer was drawn on the new day');
+  assert.equal(columns(env.doc)[6].events.length, 0, 'whose last column it does not cover');
+  t.mock.timers.tick(1000);
+  assert.equal(newDays, 1);
+  assert.equal(env.daySelect.children[0].textContent, 'Today (Thursday)');
+  assert.equal(answers.length, 2);
+  await answers[1]();
+  assert.equal(columns(env.doc)[6].events.length, 1);
+});
+
+test('audit 40: a sync still running at midnight is followed by one for the new day, not joined', async (t) => {
+  const { env, answers } = slowSync(t, at(2026, 9, 30, 23, 59));
+  const cal = await loadCalendar();
+  cal.renderCalendar();
+  cal.startCalendarAutoRefresh({ firstSyncDelayMs: 50 * 1000 });
+  t.mock.timers.tick(50 * 1000);
+  t.mock.timers.tick(15 * 1000); // 00:00:05
+  await flush();
+  assert.equal(answers.length, 1, 'one at a time');
+  await answers[0]();
+  assert.equal(answers.length, 2);
+  await answers[1]();
+  assert.equal(columns(env.doc)[6].events.length, 1);
+  assert.equal(answers.length, 2, 'and no third');
+});
+
+// ── Audit 77 ────────────────────────────────────────────────────────────────
+
+test('audit 77: after a clean manual sync the status says Kick has no schedule, if Kick is monitored', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: WED_NOON });
+  let answer = answered([]);
+  const env = setup({ api: { syncPlatformSchedules: async () => answer } });
+  t.after(env.restore);
+  const cal = await loadCalendar();
+  cal.setupCalendarHandlers();
+  state.platformSchedules = [];
+  const statusFor = async (cfg) => {
+    state.currentConfig = { calendarEvents: [], ...cfg };
+    await env.syncBtn.dispatch('click');
+    return env.status.textContent;
+  };
+  const twitch = { platform: 'twitch', username: 'a' };
+  const kick = { platform: 'Kick', username: 'b' };
+  assert.equal(await statusFor({ streamers: [twitch, kick] }), 'Kick has no schedule to sync.');
+  assert.equal(await statusFor({ streamers: [twitch] }), '');
+  assert.equal(await statusFor({ streamers: [twitch, kick], kickEnabled: false }), '', 'Kick is turned off');
+  // A failure is the more useful thing to say.
+  answer = { events: [], failed: ['twitch:a'], ok: 1, saved: true };
+  assert.equal(await statusFor({ streamers: [twitch, kick] }), '1 streamer(s) could not be synced.');
 });

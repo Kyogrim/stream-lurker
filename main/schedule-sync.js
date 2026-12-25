@@ -32,11 +32,15 @@ function textField(value, fallback, max = MAX_FIELD) {
   return (s.trim() ? s : fallback).slice(0, max);
 }
 
-const TWITCH_SCHEDULE_QUERY = `query ChannelStartup($channelLogin: String!) {
+// `segments` without arguments answers with Twitch's own Sunday to Saturday
+// week, so on a Friday every column after Saturday stayed empty. With them
+// the answer is the seven days from the last `startingWeekday` midnight (in
+// `utcOffsetMinutes`) at or before `relativeDate`.
+const TWITCH_SCHEDULE_QUERY = `query ChannelStartup($channelLogin: String!, $startingWeekday: String!, $utcOffsetMinutes: Int!, $relativeDate: Time!) {
           user(login: $channelLogin) {
             channel {
               schedule {
-                segments {
+                segments(startingWeekday: $startingWeekday, utcOffsetMinutes: $utcOffsetMinutes, relativeDate: $relativeDate) {
                   id
                   startAt
                   endAt
@@ -47,6 +51,21 @@ const TWITCH_SCHEDULE_QUERY = `query ChannelStartup($channelLogin: String!) {
             }
           }
         }`;
+
+const WEEKDAYS = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+
+// The arguments that make Twitch's week the calendar's: today and the six
+// days after it. All three come from the same Date, because a weekday that
+// does not match the offset's local day names the wrong week. Twitch's week is
+// a fixed 168 hours, so when the clocks go back inside it the last hour of the
+// seventh day is left out until the next day's sync.
+function twitchWeekVariables(now) {
+  return {
+    startingWeekday: WEEKDAYS[now.getDay()],
+    utcOffsetMinutes: -now.getTimezoneOffset(),
+    relativeDate: now.toISOString(),
+  };
+}
 
 // "HH:MM" in local time, and the local weekday (0 = Sunday).
 function slot(start) {
@@ -189,14 +208,14 @@ function failureSummary(platform, failures, total) {
 function createScheduleSync({ fetch, userAgent, clientId, runParallel, log = () => {}, timeoutMs = SCAN_REQUEST_TIMEOUT_MS }) {
   const ua = () => (typeof userAgent === 'function' ? userAgent() : userAgent);
 
-  async function fetchTwitchSchedule(username) {
+  async function fetchTwitchSchedule(username, now = new Date()) {
     try {
       const response = await fetchTextWithDeadline(fetch, 'https://gql.twitch.tv/gql', {
         method: 'POST',
         headers: { 'Client-ID': clientId, 'Content-Type': 'application/json', 'User-Agent': ua() },
         body: JSON.stringify([{
           operationName: 'ChannelStartup',
-          variables: { channelLogin: String(username).toLowerCase() },
+          variables: { channelLogin: String(username).toLowerCase(), ...twitchWeekVariables(now) },
           query: TWITCH_SCHEDULE_QUERY,
         }]),
       }, timeoutMs);
@@ -256,8 +275,11 @@ function createScheduleSync({ fetch, userAgent, clientId, runParallel, log = () 
   // the stored list; nothing here writes it (see shouldStoreSchedule).
   async function syncSchedules({ twitch = [], youtube = [], kick = [], previous = [], now = () => new Date() } = {}) {
     log('[Calendar] Syncing platform calendars for Twitch and YouTube streams...');
+    // Read once: a sync that runs over midnight must ask every channel for the
+    // same week, and keep that week when it merges.
+    const startedAt = now();
     const results = [
-      await runPlatform('twitch', 'Twitch', twitch, fetchTwitchSchedule),
+      await runPlatform('twitch', 'Twitch', twitch, (username) => fetchTwitchSchedule(username, startedAt)),
       await runPlatform('youtube', 'YouTube', youtube, fetchYoutubeSchedule),
     ];
     // Kick has no public schedule API. One line per sync, not one per
@@ -268,7 +290,7 @@ function createScheduleSync({ fetch, userAgent, clientId, runParallel, log = () 
     const fresh = results.flatMap(r => r.events);
     const failures = results.flatMap(r => r.failures);
     const ok = results.reduce((n, r) => n + r.ok, 0);
-    const events = mergeSchedules({ fresh, failed: failures, previous, now: now() });
+    const events = mergeSchedules({ fresh, failed: failures, previous, now: startedAt });
     const result = { events, failed: failures.map(f => `${f.platform}:${f.username}`), ok };
     if (!shouldStoreSchedule(result)) {
       log(`[Calendar] Sync failed for all ${failures.length} streamer${failures.length === 1 ? '' : 's'}, kept previous schedule.`);
@@ -286,6 +308,7 @@ module.exports = {
   SCHEDULE_CONCURRENCY,
   failureSummary,
   MAX_TITLE,
+  twitchWeekVariables,
   parseTwitchSchedule,
   twitchScheduleFailure,
   parseYoutubeSchedule,

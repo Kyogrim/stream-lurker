@@ -40,7 +40,7 @@
         "provider": "github",
         "owner": "Kyogrim",
         "repo": "stream-lurker",
-        "releaseType": "release"
+        "releaseType": "draft"
       }
     ],
     "win": {

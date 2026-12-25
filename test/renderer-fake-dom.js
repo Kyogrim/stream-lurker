@@ -196,7 +196,9 @@ function createDocument() {
   doc.getElementById = id => doc.documentElement.descendants().find(el => el.id === id) || null;
   doc.querySelector = sel => doc.documentElement.querySelector(sel);
   doc.querySelectorAll = sel => doc.documentElement.querySelectorAll(sel);
-  doc.addEventListener = () => {};
+  const listeners = {};
+  doc.addEventListener = (type, fn) => { (listeners[type] ||= []).push(fn); };
+  doc.dispatchEvent = event => { (listeners[event.type] || []).forEach(fn => fn(event)); return true; };
   // Adds <tag id=...> to <body>, as index.html would provide it.
   doc.add = (tag, id, className = '') => {
     const el = doc.createElement(tag);
