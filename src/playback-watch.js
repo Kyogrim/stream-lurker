@@ -83,6 +83,7 @@ function freshState() {
     reloads: 0,
     reloadedAt: null,
     loginReloadAt: null,
+    askedDoc: null,      // the document that was loaded again because they pressed Play
   };
 }
 
@@ -262,8 +263,15 @@ export function watchPlayback(prev, obs) {
   }
 
   // They pressed Play and are waiting for it. Neither Twitch nor Kick starts a
-  // page in the tray, so it is loaded again, and not after two minutes.
-  if (s.playAsked) return dead('stalled', { action: reloadIfAllowed() });
+  // page in the tray, so it is loaded again, and not after two minutes. Outside
+  // the budget, or the third pause of an evening would last ten minutes: the new
+  // page knows nothing of that key, so each press is worth one load.
+  if (s.playAsked) {
+    if (obs.offline || st.askedDoc === s.doc) return dead('stalled', { action: reloadIfAllowed() });
+    st.askedDoc = s.doc;
+    resetCounters(st);
+    return dead('stalled', { action: 'reload' });
+  }
 
   if (st.stuckSince === null) st.stuckSince = now;
   const stuckFor = now - st.stuckSince;
