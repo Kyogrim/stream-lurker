@@ -4159,9 +4159,10 @@ nativeUpdater.on('before-quit-for-update', () => quitSave.neverAsk());
 
 let installWaiting = false;
 ipcMain.handle('install-update', async () => {
-  // A second click while the first waits for an answer: electron-updater would
-  // forget that the installer runs already, and start another one on exit.
-  if (installWaiting) return { ok: true };
+  // A second click, while the first waits for an answer or the app is closing:
+  // electron-updater would forget that the installer runs already, and start
+  // another one on exit. Its flag is false again when the installer did not start.
+  if (installWaiting || autoUpdater.quitAndInstallCalled) return { ok: true };
   installWaiting = true;
   try {
     await quitSave.beforeInstall();

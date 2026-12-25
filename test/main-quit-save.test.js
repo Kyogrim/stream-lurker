@@ -182,6 +182,17 @@ test('before an install: nothing asked when saved, one shared question when not'
   assert.equal(h.app.ended, false, 'quitting is up to the installer');
 });
 
+test('before an install: a box left open by an earlier quit does not hold it once a later save landed', TIMEOUT, async () => {
+  const h = harness({ saves: [false, true] });
+  h.app.quit();
+  await flush();
+  assert.equal(h.boxes.length, 1);
+  let ready = false;
+  h.quitSave.beforeInstall().then(() => { ready = true; });
+  await flush();
+  assert.deepEqual([ready, h.boxes.length], [true, 1], 'nothing is left to lose, so nothing is left to answer');
+});
+
 // ── main.js ────────────────────────────────────────────────────────────────
 
 const madeDirs = [];
@@ -241,10 +252,14 @@ function desktop({ locked = false, tray = true, bak = false } = {}) {
   const handlers = new Map();
   const updater = new EventEmitter();
   const nativeUpdater = new EventEmitter();
-  // BaseUpdater.quitAndInstall: the installer is started first.
+  // BaseUpdater.quitAndInstall: the installer is started first. Called again
+  // it starts nothing, forgets that one runs, and its quit handler starts another.
+  updater.quitAndInstallCalled = false;
   updater.quitAndInstall = () => {
+    if (updater.quitAndInstallCalled) { updater.quitAndInstallCalled = false; d.installs += 1; return; }
     d.installs += 1;
     if (d.noInstaller) return;
+    updater.quitAndInstallCalled = true;
     setImmediate(() => { nativeUpdater.emit('before-quit-for-update'); app.quit(); });
   };
   let menu = [];
@@ -411,6 +426,35 @@ test('main: an install that cannot start leaves an app that still hides to the t
   await flush();
   d.window().close();
   assert.deepEqual([d.app.windows.length, d.window().visible, d.app.ended], [1, false, false]);
+  d.noInstaller = false;
+  await d.install();
+  await flush();
+  assert.deepEqual([d.installs, d.app.ended], [2, true], 'and the next click tries again');
+});
+
+test('main: a double click on Restart & Install starts one installer', TIMEOUT, async () => {
+  const d = desktop();
+  d.window().show();
+  const first = d.install();
+  const second = d.install();
+  await Promise.all([first, second]);
+  assert.equal((await d.install()).ok, true);
+  await flush();
+  assert.deepEqual([d.installs, d.app.ended], [1, true]);
+});
+
+test('main: Restart & Install is not held by the box of an earlier quit once the settings are saved', TIMEOUT, async () => {
+  const d = desktop({ locked: true });
+  d.edit();
+  d.trayQuit();
+  await flush();
+  assert.equal(d.boxes.length, 1);
+  d.locked = false;
+  assert.equal(d.main.saveConfig(), true, 'the minute flush');
+  d.app.emit('second-instance', {}, ['x']);
+  d.install(); // not awaited: held by the box, it would never answer
+  await flush();
+  assert.deepEqual([d.installs, d.boxes.length, d.app.ended, d.names()], [1, 1, true, ['old', 'new']]);
 });
 
 test('main: closing the dashboard without a tray icon asks too, and can still end', TIMEOUT, async () => {

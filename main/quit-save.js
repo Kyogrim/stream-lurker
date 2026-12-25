@@ -79,9 +79,10 @@ function createQuitSave({ persist, save, ask, quit, onError = () => {}, now = Da
     },
 
     // Before quitAndInstall, which starts the installer and only then quits:
-    // the installer ends this process about a second later, open box or not.
+    // once it installs, the installer ends this process, open box or not. The
+    // save goes first: a quit's box can still be open after a later one landed.
     async beforeInstall() {
-      if (question || !save()) await settle(true);
+      if (!save()) await settle(true);
     },
 
     // Windows is ending the session, or the installer is running: the process

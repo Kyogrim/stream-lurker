@@ -587,7 +587,7 @@ change is in memory and the page must adopt main's list.
 When the last save of a quit fails, `main/quit-save.js` calls the quit off and asks: Try again, or Quit
 anyway. Until the answer the app runs on (X hides the dashboard, sessions go on), a second Quit counts
 as Try again, and an answer holds for that one quit. Restart & Install asks before `quitAndInstall`,
-because the installer ends the app itself about a second after it starts. Nothing is asked while
+because the installer ends the app itself once it starts installing. Nothing is asked while
 Windows ends the session, once the installer runs, or when the app runs on defaults because
 config.json could not be read. A new way to end the app goes through `app.quit()`; `app.exit()` skips
 the last save as well as the question.
