@@ -539,7 +539,11 @@ export function qualityAndTheaterScript(quality) {
               }
             }
 
-            runQuality('Twitch Quality', twitchQualityWalk);
+            // Not during an ad: a pick swaps the video under it, and often the
+            // player then stands still at 0, saying it plays, until the watch
+            // loads the page again minutes later.
+            const inAd = !!document.querySelector('[data-a-target="video-ad-label"], [data-a-target="video-ad-countdown"]');
+            runQuality('Twitch Quality', twitchQualityWalk, inAd);
           } catch(e){}
         }, 3000);
       } else if (window.location.host.includes('kick.com')) {
