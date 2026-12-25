@@ -364,12 +364,18 @@ test('a page that plays for a while after each reload does not earn the budget b
     const { reloads } = simulate(24, (since) => (since < good ? sample({ t: since / 1000 }, { player: 'playing' }) : deadTwitch()));
     assert.ok(reloads.length <= 50, `${good / MIN} min each: ${reloads.length} reloads in 24 h`);
   }
-  // Not even in slices that add up to more than ten minutes.
-  const { reloads } = simulate(24, (since) => {
-    const t = since % (6 * MIN);
-    return sample({ t: t < 3 * MIN ? 100 + since / 1000 : 0, rs: 2, ahead: 0 }, { player: 'playing' });
-  });
-  assert.ok(reloads.length <= 50, `${reloads.length}`);
+});
+
+test('ten minutes with stalls in them are not ten healthy minutes', () => {
+  // Three reloads spent, then 90 s of playing and 60 s of standing still, over
+  // and over for 20 minutes, then dead again.
+  const choppy = (since) => {
+    const slice = since % (150 * SEC);
+    const played = Math.floor(since / (150 * SEC)) * 90 + Math.min(slice / 1000, 90);
+    return sample({ t: 100 + played, rs: slice < 90 * SEC ? 4 : 2, ahead: 0 }, { player: 'playing' });
+  };
+  const { reloads } = simulate(2, (since, doc) => (doc === 4 && since < 20 * MIN ? choppy(since) : deadTwitch()));
+  assert.ok(reloads[3] - reloads[2] >= 30 * MIN, `the fourth came ${(reloads[3] - reloads[2]) / MIN} min after the third`);
 });
 
 test('ten healthy minutes earn a fresh budget: the next outage is met at once', () => {
