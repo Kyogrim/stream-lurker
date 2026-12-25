@@ -11,14 +11,16 @@
 // say: it is set when a quit starts, and no event reports one that was called
 // off. Electron itself can. While it is quitting it ignores app.quit(), so no
 // before-quit follows; otherwise one is emitted before app.quit() returns, and
-// it is refused here, so asking starts nothing.
+// it is refused here, so asking starts nothing. Refused ahead of the app's own
+// before-quit listener, which then sees event.defaultPrevented and does
+// nothing either: no last save, no question about one (see quit-save.js).
 function quitInProgress(app) {
   let asked = false;
   const refuse = (event) => {
     asked = true;
     event.preventDefault();
   };
-  app.on('before-quit', refuse);
+  app.prependListener('before-quit', refuse);
   try {
     app.quit();
   } finally {

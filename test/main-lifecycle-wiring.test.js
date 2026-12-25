@@ -184,8 +184,9 @@ test('F29: saveConfig refuses to write while the config is locked; loadConfig ne
   // What the save could not do is said once, not on every save.
   assert.match(save, /if \(backupError && !configBackupWarned\) \{\s*configBackupWarned = true;/);
   assert.match(save, /if \(flushSkipped && !configFlushWarned\) \{\s*configFlushWarned = true;/);
-  // A failing save is logged once per distinct error, not every minute.
-  assert.match(save, /if \(err\.message !== lastSaveError\) \{\s*lastSaveError = err\.message;/);
+  // A failing save is logged once per distinct reason, not every minute
+  // (played in main-quit-save-wiring).
+  assert.match(save, /if \(lastSaveReason !== lastSaveError\) \{\s*lastSaveError = lastSaveReason;/);
   assert.match(save, /= saveConfigFile\(configPath, json, \{ previous: lastSavedJson \}\);\s*lastSavedJson = json;\s*watchTimeDirty = false;/, '.bak from the last save');
   assert.match(save, /if \(lastSaveError\) addLog\([^;]*\);\s*lastSaveError = '';/, 'a failure that has cleared is said once, and the next one is logged again');
   assert.match(save, /if \(configWriteLocked\) \{[\s\S]*?return false;\s*\}/);
@@ -235,21 +236,24 @@ test('r4-1: a Retry that reads the file scans the real list at once, not an inte
   assert.match(mainJs, /ipcMain\.handle\('get-active-containers', \(\) => \{\s*return Array\.from\(activeWindows\.keys\(\)\);/);
 });
 
-test('F30/F76: every exit path finalizes sessions, saves, then flushes cookies', () => {
+test('F30/F76: every exit path records the open sessions, saves, then flushes cookies', () => {
   const exit = block('function persistOnExit(');
-  assert.ok(before(exit, 'finalizeAllSessions();', 'saveWithRetry(saveConfig);'), 'finalize before save or the numbers never reach disk');
-  assert.ok(before(exit, 'saveWithRetry(saveConfig);', 'flushCookies();'), 'save first: the process may be killed any moment');
+  assert.ok(before(exit, 'saveUnsaved();', 'flushCookies();'), 'save first: the process may be killed any moment');
+  const save = block('function saveUnsaved(');
+  assert.ok(before(save, 'recordOpenSessions();', 'saveWithRetry(saveConfig);'), 'record before save or the numbers never reach disk');
   // Never while running on defaults: each try would only wait.
-  assert.match(exit, /if \(watchTimeDirty && !configWriteLocked\) saveWithRetry\(saveConfig\);/);
-  assert.doesNotMatch(exit, /await|showMessageBox/);
-  assert.match(mainJs, /app\.on\('before-quit', \(\) => persistOnExit\(\)\);/);
-  assert.match(block('function createMainWindow('), /mainWindow\.on\('session-end', \(\) => \{[\s\S]*?persistOnExit\(\);/);
+  assert.match(save, /return !watchTimeDirty \|\| configWriteLocked \|\| saveWithRetry\(saveConfig\);/);
+  // Not ended: the quit can be called off, and the streams play on.
+  assert.doesNotMatch(exit + save, /await|showMessageBox|finalize|\.clear\(/);
+  assert.match(mainJs, /app\.on\('before-quit', \(event\) => quitSave\.beforeQuit\(event\)\);/);
+  assert.match(mainJs, /const quitSave = createQuitSave\(\{\s*persist: persistOnExit,/);
+  assert.match(block('function createMainWindow('), /mainWindow\.on\('session-end', \(\) => \{[^}]*quitSave\.neverAsk\(\);\s*persistOnExit\(\);/);
+  assert.match(block('function recordOpenSessions('), /for \(const \[key, start\] of sessionStarts\)/, 'not activeWindows: the closed handler empties it first');
   const all = block('function finalizeAllSessions(');
-  assert.match(all, /for \(const \[key, start\] of sessionStarts\)/, 'not activeWindows: the closed handler empties it first');
-  assert.match(all, /sessionStarts\.clear\(\);/);
+  assert.ok(before(all, 'recordOpenSessions();', 'sessionStarts.clear();'));
   // One-minute dirty flush instead of five.
   const runtime = block('function startRuntime(');
-  assert.match(runtime, /if \(configWriteLocked\) return;[\s\S]*?if \(saveAlarm\(!watchTimeDirty \|\| saveConfig\(\)\)\) warnSavesFailing\(\);\s*\}, 60000\);/);
+  assert.match(runtime, /if \(configWriteLocked\) return;[\s\S]*?if \(saveAlarm\(!watchTimeDirty \|\| saveConfig\(\)\) && !quitSave\.asking\) warnSavesFailing\(\);\s*\}, 60000\);/);
   assert.match(block('function warnSavesFailing('), /dialog\.showMessageBox\(/);
 });
 
@@ -440,7 +444,7 @@ test('F76: the session length counter follows the credited minutes', () => {
   assert.ok(before(ticker, 'if (!verdict.credit) continue;', 'sessionMinutes.set(key, sessionMinutes.get(key) + 1)'));
   assert.match(block('function spawnStreamContainer('), /sessionMinutes\.set\(key, 0\);/);
   assert.match(block("ipcMain.handle('update-active-tabs'"), /sessionMinutes\.set\(t, 0\);/);
-  assert.match(block('function finalizeSession('), /sessionLengthMs\(\{ startMs, endMs, creditedMinutes: sessionMinutes\.get\(key\) \}\)/);
+  assert.match(block('function recordSession('), /sessionLengthMs\(\{ startMs, endMs, creditedMinutes: sessionMinutes\.get\(key\) \}\)/);
   assert.match(block('function loadConfig('), /capLongestSessions\(config\.watchTime\)/);
 });
 

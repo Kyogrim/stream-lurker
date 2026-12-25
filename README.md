@@ -76,7 +76,7 @@ manual lurk plans (Kick has no schedule to sync).
 | | |
 |---|---|
 | **Live-now glance** | A top-bar pill showing who's live right now, one click to open any of them. |
-| **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy goes into Ghost Mode meanwhile, so it is not drawn twice. |
+| **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy goes into Ghost Mode meanwhile, so it is not drawn twice. If the stream drops out, the window brings it back by itself. |
 | **1-click login** | A companion browser extension imports your existing sessions — no copy-pasting cookies. |
 | **Browser extensions** | Load unpacked Chromium extensions (7TV, …) into the stream containers. Ad blockers load but cannot block ads here: the app's own request handling on the stream session takes precedence. |
 | **Clips** | Browse trending clips from the Twitch streamers you monitor. |
@@ -156,7 +156,8 @@ First launch walks you through it, and you can reopen the guide any time from
 2. **Add streamers** under **Manage Streamers**. Their order is the watch priority, used when
    per-platform stream limits are reached, and the button beside each one sets how it alerts you.
 3. **Turn on Auto-Open** on the dashboard and leave it running. Set your default quality,
-   per-platform limits and startup behaviour under **System Settings**.
+   per-platform limits and startup behaviour under **System Settings**. A new default quality also
+   reaches streams that are already open, except those whose auto quality you switched off.
 
 ## Notes
 
@@ -165,6 +166,8 @@ First launch walks you through it, and you can reopen the guide any time from
   of this repository.
 - Your config — including all watch history — is written atomically and kept alongside a
   rolling backup, so an unexpected shutdown can't leave it corrupt.
+  When a save fails (another program is holding the file, or the disk is full), the app keeps
+  trying, and it asks before it quits with changes that are not saved.
 - The connector extension reads a platform's cookies in your browser when you click
   **Connect** for it. After that it re-reads and re-sends them by itself about every 30
   minutes, for the platforms you connected and only while its pairing code is filled in,
@@ -189,13 +192,16 @@ First launch walks you through it, and you can reopen the guide any time from
 - **When a session ends.** Stream Lurker asks Twitch, YouTube and Kick whether your sessions
   still work, shortly after launch and every 45 minutes. After two clear "signed out" answers it
   shows the platform as disconnected and notifies you once. If your browser is signed in, the next
-  automatic re-sync connects it again.
+  automatic re-sync connects it again. If a sign-in is already gone when the app starts, it tells you
+  then, at most once a week per platform.
 - **When Connect is refused.** If YouTube or Kick does not accept the session from your browser,
   Connect says so and puts your previous session back. "Not confirmed yet" means the cookies were
-  saved but the app could not see the platform accept them.
+  saved but the app could not see the platform accept them. Only one Connect per platform is checked at
+  a time; a second click asks you to wait. If you sign out while one is being checked, you stay signed
+  out.
 - **When a player dies.** A stream whose player stops is loaded again by itself, and its watch time
-  pauses until it plays. A stream waiting on an age or content prompt shows "Needs a click"; the
-  app never answers it for you.
+  pauses until it plays. A stream waiting on an age or content prompt gets an amber frame and
+  "Needs a click" (a "!" in a small cell); the app never answers it for you.
 - Rumble support is scaffolded but disabled — it's not usable yet.
 - Not affiliated with Twitch, Kick, YouTube, or Rumble. Use it in line with each platform's
   terms of service.

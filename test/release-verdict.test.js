@@ -5,6 +5,8 @@
 //                "hashes match"
 //   audit 65     the releases feed, which is what installed copies read, was
 //                never looked at
+//   rebuilt      a build made after publishing left another installer in
+//                dist/, and a good live release was called NOT READY
 // Run: node --test test/release-verdict.test.js
 
 'use strict';
@@ -72,21 +74,46 @@ test('audit 53/64: without a hash comparison the release is never Ready', () => 
   onlyProblem(published({ releases: noDigest }), /hash was not verified/, 'dist/ alone does not say what was uploaded');
   assert.equal(mod.needsDownload(null, { digest: 'sha256:x' }), true);
   assert.equal(mod.needsDownload(LOCAL, { digest: null }), true);
-  assert.equal(mod.needsDownload(LOCAL, { digest: 'sha256:x' }), false);
+  assert.equal(mod.needsDownload(LOCAL, { digest: 'sha256:x' }), false, 'a draft: any difference is a problem already');
+  const digest = `sha256:${SHA256}`;
+  assert.equal(mod.needsDownload(LOCAL, { digest }, { draft: false, sha512: SHA512 }), false);
+  assert.equal(mod.needsDownload(LOCAL, { digest }, { draft: false, sha512: 'x' }), true);
+  assert.equal(mod.needsDownload(LOCAL, { digest: 'sha256:x' }, { draft: false, sha512: SHA512 }), true);
 });
 
 test('audit 53/64: a wrong hash or size is caught, whichever field carries it', () => {
   const yml = fields => ({ yml: { status: 200, text: latestYml(fields) } });
   const remote = { status: 200, sha512: SHA512 };
   // files[0].sha512 is the one the updater checks.
-  assert.ok(problems(published(yml({ fileSha: 'WRONG' }))).some(p => /two different sha512/.test(p)));
-  assert.ok(problems(published(yml({ fileSha: 'WRONG' }))).some(p => /does not match the installer in dist/.test(p)));
+  assert.ok(problems(drafted(yml({ fileSha: 'WRONG' }))).some(p => /two different sha512/.test(p)));
+  assert.ok(problems(drafted(yml({ fileSha: 'WRONG' }))).some(p => /does not match the installer in dist/.test(p)));
+  assert.ok(problems(published({ ...yml({ fileSha: 'WRONG' }), remote })).some(p => /does not match the uploaded installer/.test(p)));
   onlyProblem(published(yml({ sha: 'WRONG' })), /two different sha512/, 'top-level sha512');
   onlyProblem(published({ ...yml({ sha: 'WRONG', fileSha: 'WRONG' }), local: null, remote }), /does not match the uploaded installer/, 'both, by download');
-  onlyProblem(published({ ...yml({ sha: 'WRONG', fileSha: 'WRONG' }) }), /does not match the installer in dist/, 'both, by dist/');
+  onlyProblem(drafted(yml({ sha: 'WRONG', fileSha: 'WRONG' })), /does not match the installer in dist/, 'both, by dist/');
+  onlyProblem(published({ ...yml({ sha: 'WRONG', fileSha: 'WRONG' }), remote }), /does not match the uploaded installer/, 'both, live');
   onlyProblem(published(yml({ size: 4999 })), /says 4999 bytes, the uploaded installer has 5000/, 'size');
-  onlyProblem(published({ local: { sha512: SHA512, sha256: 'other' } }), /uploaded installer is not the one in dist/, 'a short upload');
+  onlyProblem(drafted({ local: { sha512: SHA512, sha256: 'other' } }), /uploaded installer is not the one in dist/, 'a short upload');
+  onlyProblem(published({ local: { sha512: SHA512, sha256: 'other' }, remote: { status: 200, sha512: 'SHORT' } }), /does not match the uploaded installer/, 'a short upload, live');
   onlyProblem(published({ local: null, remote: { status: 404 } }), /download answered 404/, 'no installer behind the link');
+});
+
+test('rebuilt: another build in dist/ is held against a draft, not against a live release whose own hash holds', () => {
+  const REBUILT = { sha512: 'REBUILT', sha256: 'rebuilt' };
+  const live = mod.releaseVerdict(published({ local: REBUILT, remote: { status: 200, sha512: SHA512 } }));
+  assert.deepEqual([live.ready, live.problems], [true, []]);
+  assert.match(live.how, /the uploaded installer, downloaded/, 'never a claim about dist/');
+  assert.match(live.note, /^dist\/ holds another build than the published one\..*bump the version/);
+  assert.equal('note' in mod.releaseVerdict(published()), false);
+  // latest.yml wrong and dist/ the very file that was uploaded: no other build.
+  const badYml = mod.releaseVerdict(published({ yml: { status: 200, text: latestYml({ sha: 'WRONG', fileSha: 'WRONG' }) }, remote: { status: 200, sha512: SHA512 } }));
+  assert.deepEqual([badYml.ready, badYml.note], [false, undefined]);
+  // GitHub's digest alone is not a comparison with latest.yml.
+  onlyProblem(published({ local: REBUILT }), /hash was not verified/, 'not downloaded');
+  onlyProblem(published({ local: REBUILT, remote: { status: 404 } }), /download answered 404/, 'not reachable');
+  // Before publishing, dist/ is what was meant to be uploaded.
+  assert.deepEqual(problems(drafted({ local: REBUILT })), ['latest.yml sha512 does not match the installer in dist/', 'the uploaded installer is not the one in dist/']);
+  assert.equal(mod.releaseVerdict(drafted({ local: REBUILT })).note, undefined);
 });
 
 test('latest.yml for another version or file, or missing, is caught', () => {
@@ -188,6 +215,12 @@ test('a published release: hashed from dist/ when it is there, from the download
   const verdict = await mod.checkRelease(away.io, { version: VERSION });
   assert.deepEqual([verdict.ready, verdict.problems], [true, []]);
   assert.ok(away.calls.includes(`GET ${EXE}`));
+  // Built again since: the published file decides, and is hashed in full.
+  const rebuilt = stubIo({ local: { sha512: 'REBUILT', sha256: 'rebuilt' } });
+  const other = await mod.checkRelease(rebuilt.io, { version: VERSION });
+  assert.deepEqual([other.ready, other.problems], [true, []]);
+  assert.ok(rebuilt.calls.includes(`GET ${EXE}`));
+  assert.match(other.note, /dist\/ holds another build/);
   // What the old script called Ready: dist/ gone, and a wrong hash.
   const wrong = await mod.checkRelease(stubIo({ yml: latestYml({ sha: 'WRONG', fileSha: 'WRONG' }) }).io, { version: VERSION });
   assert.deepEqual(wrong.problems, ['latest.yml sha512 does not match the uploaded installer']);

@@ -48,13 +48,14 @@ const io = {
 };
 
 try {
-  const { tag, ready, problems, how } = await checkRelease(io, { version, draft });
+  const { tag, ready, problems, how, note } = await checkRelease(io, { version, draft });
   if (ready) {
     console.log(`${tag}: one ${draft ? 'draft' : 'release, latest'}, installer + blockmap + latest.yml, hashes match (${how}). Ready${draft ? ' to publish' : ''}.`);
   } else {
     console.error(`${tag}: NOT READY\n- ${problems.join('\n- ')}`);
     process.exitCode = 1;
   }
+  if (note) console.log(note);
 } catch (err) {
   console.error(`v${version}: NOT CHECKED, ${err.message}`);
   process.exitCode = 1;

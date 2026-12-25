@@ -54,9 +54,14 @@ function pickRelease(releases) {
 const uploaded = (release, name) => release?.assets.find(a => a.name === name && (a.state || 'uploaded') === 'uploaded');
 
 // GitHub's own sha256 of the upload stands in for downloading it, but only
-// next to the file that was uploaded.
-export function needsDownload(local, asset) {
-  return !(local && asset?.digest);
+// next to the file that was uploaded. On a draft, dist/ is that file, and any
+// difference is an upload gone wrong. A live release takes no uploads any
+// more, so there dist/ may just have been built again: when it is not what
+// latest.yml (sha512) and GitHub describe, only the published file can say
+// what installed copies get.
+export function needsDownload(local, asset, { draft = true, sha512 } = {}) {
+  if (!local || !asset?.digest) return true;
+  return !draft && (local.sha512 !== sha512 || asset.digest !== `sha256:${local.sha256}`);
 }
 
 // The decision, from what was read:
@@ -71,12 +76,14 @@ export function needsDownload(local, asset) {
 //             was not downloaded
 //   blockmap  HTTP status of the public blockmap
 // Resolves { tag, ready, problems, how }; how says what the hash was compared
-// with, and is set only when a comparison ran and held.
+// with, and is set only when a comparison ran and held. note, when there is
+// one, is something to know that is wrong with dist/, not with the release.
 export function releaseVerdict({ version, draft = false, head, feed, releases = [], latest, yml, local = null, remote = null, blockmap }) {
   const tag = `v${version}`;
   const installer = installerName(version);
   const problems = [];
-  const done = (how = null) => ({ tag, ready: problems.length === 0, problems, how });
+  let note = null;
+  const done = (how = null) => ({ tag, ready: problems.length === 0, problems, how, ...(note && { note }) });
 
   if (!draft) {
     if (feed.status !== 200) {
@@ -126,12 +133,15 @@ export function releaseVerdict({ version, draft = false, head, feed, releases = 
 
   // The updater refuses a download whose sha512 is not files[0].sha512.
   let how = null;
-  if (local && local.sha512 !== info.file.sha512) problems.push('latest.yml sha512 does not match the installer in dist/');
-  if (local && asset.digest && asset.digest !== `sha256:${local.sha256}`) problems.push('the uploaded installer is not the one in dist/');
+  if (draft && local && local.sha512 !== info.file.sha512) problems.push('latest.yml sha512 does not match the installer in dist/');
+  if (draft && local && asset.digest && asset.digest !== `sha256:${local.sha256}`) problems.push('the uploaded installer is not the one in dist/');
+  if (!draft && local && remote?.status === 200 && remote.sha512 !== local.sha512) {
+    note = 'dist/ holds another build than the published one. Installed copies get the published one; to ship the one in dist/, bump the version.';
+  }
   if (remote && remote.status !== 200) problems.push(`${installer} download answered ${remote.status}`);
   else if (remote && remote.sha512 !== info.file.sha512) problems.push('latest.yml sha512 does not match the uploaded installer');
   else if (remote) how = 'the uploaded installer, downloaded, against latest.yml';
-  else if (!needsDownload(local, asset)) how = "dist/ against latest.yml, and against GitHub's digest of the upload";
+  else if (!needsDownload(local, asset, { draft, sha512: info.file.sha512 })) how = "dist/ against latest.yml, and against GitHub's digest of the upload";
   else problems.push('the installer hash was not verified');
   return done(problems.length ? null : how);
 }
@@ -193,7 +203,8 @@ export async function checkRelease(io, { version, draft = false }) {
   const asset = uploaded(release, installer);
   if (asset && facts.yml?.status === 200) {
     facts.local = await io.local(version);
-    if (needsDownload(facts.local, asset)) {
+    const { sha512 } = parseLatestYml(facts.yml.text).file;
+    if (needsDownload(facts.local, asset, { draft, sha512 })) {
       const res = await open(installer);
       facts.remote = { status: res.status, sha512: res.status === 200 ? await hashOf(res.body) : null };
     } else if (!draft) {

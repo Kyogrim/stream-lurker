@@ -47,11 +47,11 @@ const IMPORT_KEYS = [
 ];
 
 // Left out of an exported backup. The pairing code is what lets a local
-// process write cookies into the app; the other two are markers about this
+// process write cookies into the app; the others are markers about this
 // machine's cookie jar. twitchClientSecret stays in on purpose: it is the
 // user's own Twitch developer credential, restoring a setup elsewhere needs
 // it, and the file goes where the user chose to save it.
-const EXPORT_OMIT_KEYS = ['extensionPairingCode', 'youtubeExpiredFingerprint', 'signedOutPlatforms'];
+const EXPORT_OMIT_KEYS = ['extensionPairingCode', 'youtubeExpiredFingerprint', 'signedOutPlatforms', 'launchExpiryToldAt'];
 
 const WATCH_MAPS = ['streamers', 'platforms', 'streamerSessions', 'daily', 'streamerLongestMs', 'streamerLastSeen'];
 const WATCH_TOTALS = ['sessions', 'longestSessionMs'];

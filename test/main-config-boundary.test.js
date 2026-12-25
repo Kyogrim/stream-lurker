@@ -26,6 +26,7 @@ function mainConfig() {
     extensionPairingCode: 'ABCDEF12',
     youtubeExpiredFingerprint: 'f'.repeat(32),
     signedOutPlatforms: { kick: 1 },
+    launchExpiryToldAt: { twitch: 1 },
     dashboardStorageMigrated: true,
     watchTime: { streamers: { 'twitch:a': 500 }, platforms: { twitch: 500, kick: 0, youtube: 0, rumble: 0 }, sessions: 9, streamerSessions: {}, daily: { '2026-09-27': 30 }, longestSessionMs: 1, streamerLongestMs: {}, streamerLastSeen: {} },
   };
@@ -68,13 +69,14 @@ test('F18 regression: a compromised dashboard cannot set main-owned keys', () =>
     rumbleEnabled: true,
     youtubeExpiredFingerprint: null,
     signedOutPlatforms: {},
+    launchExpiryToldAt: {},
     seventvLastUpdated: 'x',
     dashboardStorageMigrated: false,
     __proto__: { polluted: true },
     somethingNew: 1,
   };
   const { next, patch } = merge(current, evil);
-  for (const key of ['extensionPairingCode', 'accounts', 'watchTime', 'rumbleEnabled', 'youtubeExpiredFingerprint', 'signedOutPlatforms', 'seventvLastUpdated', 'dashboardStorageMigrated', 'somethingNew']) {
+  for (const key of ['extensionPairingCode', 'accounts', 'watchTime', 'rumbleEnabled', 'youtubeExpiredFingerprint', 'signedOutPlatforms', 'launchExpiryToldAt', 'seventvLastUpdated', 'dashboardStorageMigrated', 'somethingNew']) {
     assert.equal(Object.prototype.hasOwnProperty.call(patch, key), false, key);
     assert.deepEqual(next[key], current[key], key);
   }
@@ -380,6 +382,7 @@ test('F55: an export carries no pairing code or cookie-jar markers, and main\'s 
   assert.equal('extensionPairingCode' in out, false);
   assert.equal('youtubeExpiredFingerprint' in out, false);
   assert.equal('signedOutPlatforms' in out, false);
+  assert.equal('launchExpiryToldAt' in out, false);
   assert.equal(JSON.stringify(out).includes('ABCDEF12'), false);
   assert.equal(current.extensionPairingCode, 'ABCDEF12');
   assert.deepEqual(out.streamers, current.streamers);
@@ -648,7 +651,7 @@ test('F89 layer 2: the add-streamer error names the platform and its rule, and s
 test('F11: the import reports as ignored exactly the keys it did not read', () => {
   const current = mainConfig();
   const r = importedConfig({ ...staleCopy(current), disabledAutoQuality: { 'twitch:x': true }, somethingNew: 1 }, current);
-  assert.deepEqual(r.ignored.sort(), ['accounts', 'dashboardStorageMigrated', 'extensionPairingCode', 'extensions', 'launchOnStartup',
+  assert.deepEqual(r.ignored.sort(), ['accounts', 'dashboardStorageMigrated', 'extensionPairingCode', 'extensions', 'launchExpiryToldAt', 'launchOnStartup',
     'onboardingComplete', 'rumbleEnabled', 'seventvLastUpdated', 'signedOutPlatforms', 'somethingNew', 'youtubeExpiredFingerprint']);
   assert.deepEqual(r.config.disabledAutoQuality, { 'twitch:x': true });
   assert.deepEqual(r.refused, []);
