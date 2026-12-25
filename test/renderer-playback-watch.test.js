@@ -305,7 +305,9 @@ test('Play pressed on a media key in the tray loads the stream again at once', (
   const off = watched('kick', { hidden: true, appMuted: false });
   off.play(5 * MIN);
   const asked = sample({ t: 0, rs: 1, ahead: 0, paused: true }, { pageHidden: true, playAsked: true });
-  assert.equal(off.look(asked, { offline: true }).action, null, 'not without a network');
+  const without = off.hold(5 * MIN, asked, { offline: true });
+  assert.equal(without.at(-1).state, 'stalled');
+  assert.ok(without.every(l => l.action === null), 'not without a network');
   assert.equal(off.look(asked).action, 'reload', 'once it is back');
 });
 
