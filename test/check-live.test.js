@@ -100,3 +100,12 @@ test('the in-app half refuses any profile but the one made for the run, before m
   assert.match(runner, /'-r', path\.join\(REPO, 'scripts', 'check-live\.app\.js'\), REPO, `--user-data-dir=\$\{profile\}`/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8').replace(/\r\n/g, '\n')).scripts['check:live'], 'node scripts/check-live.mjs');
 });
+
+test('the in-app half waits for the dashboard itself, not for the first app:// page', () => {
+  // On a new profile, which every run has, migrateFileOriginStorage opens a
+  // hidden page of the same origin first. The run picked that one, and died
+  // with it.
+  const src = fs.readFileSync(path.join(REPO, 'scripts', 'check-live.app.js'), 'utf8');
+  assert.match(src, /w\.getURL\(\) === DASHBOARD_URL/);
+  assert.doesNotMatch(src, /startsWith\('app:/);
+});

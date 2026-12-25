@@ -6,6 +6,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { app, dialog, screen, webContents } = require('electron');
+const { DASHBOARD_URL } = require('../main/dashboard-protocol');
 
 // Electron falls back to the real profile when it cannot use --user-data-dir.
 // The marker is only ever in the folder check-live.mjs made for this run.
@@ -54,8 +55,10 @@ const pages = (test) => webContents.getAllWebContents().filter(w => { try { retu
 
 async function run(channels) {
   await app.whenReady();
+  // By its own address: on a new profile a short-lived hidden page of the same
+  // origin (migrateFileOriginStorage) comes up first and is gone a moment later.
   let dashboard = null;
-  while (!(dashboard = pages(w => w.getURL().startsWith('app://') && !w.isLoading())[0])) await sleep(500);
+  while (!(dashboard = pages(w => w.getURL() === DASHBOARD_URL && !w.isLoading())[0])) await sleep(500);
   // The app's own scan says who is live.
   let statuses = [];
   while (!statuses.length) {
