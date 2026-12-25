@@ -1,6 +1,6 @@
 // Monitor Panel grid of streamer cards, plus stats counters.
 
-import { state, getPlatformSVG, formatViewerCount, isPlatformEnabled, escapeHtml, monitoredStreamers } from './state.js';
+import { state, getPlatformSVG, formatViewerCount, isPlatformEnabled, escapeHtml, monitoredStreamers, streamKeyOf, visibleStatuses } from './state.js';
 
 function streamersGridEl() { return document.getElementById('streams-grid'); }
 
@@ -45,7 +45,8 @@ export function isCompactCard(stream, isContainerOpen = isContainerOpenFor(strea
   return !stream.isLive && !isContainerOpen && !stream.error;
 }
 
-// Before the first scan, compact too, so the grid does not jump from tall
+// For a channel no scan has covered yet: all of them at startup, one just added
+// or imported later. Compact too, so the grid does not jump from tall
 // placeholders to short cards when the answers arrive.
 function createStreamerCardPlaceholder(platform, username) {
   const card = document.createElement('div');
@@ -129,33 +130,20 @@ export function renderStreamsGrid() {
     return;
   }
 
-  if (state.currentStatuses.length === 0) {
-    enabledStreamers.forEach(s => grid.appendChild(createStreamerCardPlaceholder(s.platform, s.username)));
-    return;
-  }
-
+  // One card per monitored channel, with the last scan's result for it, so the
+  // grid follows the list at once when it changes between scans.
   // Live first, then offline cards that still show something (an open
   // container, an error), then the compact rest, each in the user's priority
-  // order. Compact cards start a row of their own (style.css), so they never
-  // sit beside a tall card over empty space.
-  const priorityIndex = new Map();
-  streamers.forEach((s, idx) => priorityIndex.set(`${s.platform.toLowerCase()}:${s.username.toLowerCase()}`, idx));
-  const tier = s => (s.isLive ? 0 : isCompactCard(s) ? 2 : 1);
-
-  const sortedStatuses = [...state.currentStatuses].sort((a, b) => {
-    if (tier(a) !== tier(b)) return tier(a) - tier(b);
-    const idxA = priorityIndex.get(`${a.platform.toLowerCase()}:${a.username.toLowerCase()}`) ?? 0;
-    const idxB = priorityIndex.get(`${b.platform.toLowerCase()}:${b.username.toLowerCase()}`) ?? 0;
-    return idxA - idxB;
-  });
-
-  const enabledStatuses = sortedStatuses.filter(s => isPlatformEnabled(s.platform));
-  if (enabledStatuses.length === 0) {
-    grid.innerHTML = EMPTY_NO_ENABLED;
-    return;
-  }
-
-  enabledStatuses.forEach(s => grid.appendChild(createStreamerCard(s)));
+  // order (the sort is stable). Compact cards start a row of their own
+  // (style.css), so they never sit beside a tall card over empty space.
+  const statuses = new Map(visibleStatuses().map(s => [streamKeyOf(s), s]));
+  const tier = s => (s?.isLive ? 0 : !s || isCompactCard(s) ? 2 : 1);
+  enabledStreamers
+    .map(streamer => ({ streamer, status: statuses.get(streamKeyOf(streamer)) }))
+    .sort((a, b) => tier(a.status) - tier(b.status))
+    .forEach(({ streamer, status }) => grid.appendChild(
+      status ? createStreamerCard(status) : createStreamerCardPlaceholder(streamer.platform, streamer.username)
+    ));
 }
 
 export function updateStats() {
@@ -163,7 +151,7 @@ export function updateStats() {
   if (!cfg) return;
 
   const enabledStreamers = monitoredStreamers(cfg).filter(s => isPlatformEnabled(s.platform));
-  const enabledLiveCount = state.currentStatuses.filter(s => s.isLive && isPlatformEnabled(s.platform)).length;
+  const enabledLiveCount = visibleStatuses().filter(s => s.isLive).length;
 
   document.getElementById('total-streamers-stat').textContent = enabledStreamers.length;
   document.getElementById('live-streamers-stat').textContent = enabledLiveCount;

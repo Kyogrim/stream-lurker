@@ -71,6 +71,8 @@ test('G4.8 + F77: one boot of the dashboard against a main with three open strea
   const statuses = [
     { platform: 'twitch', username: 'Alpha', isLive: true, viewerCount: 1234, title: 'hi', category: 'Just Chatting', liveSince: new Date(Date.now() - 3600e3).toISOString() },
     { platform: 'twitch', username: 'offline', isLive: false },
+    { platform: 'kick', username: 'beta', isLive: false },
+    { platform: 'youtube', username: '@Gamma', isLive: false },
   ];
 
   const registered = new Set();
@@ -118,7 +120,7 @@ test('G4.8 + F77: one boot of the dashboard against a main with three open strea
   // The monitor grid shows the scan's answer, not placeholders.
   assert.doesNotMatch(grid.textContent, /Checking\.\.\./, 'no "Checking..." cards after a reload');
   const cards = grid.querySelectorAll('.stream-card');
-  assert.equal(cards.length, 2);
+  assert.equal(cards.length, 4);
   assert.ok(cards[0].classList.contains('live-twitch'), cards[0].className);
   assert.match(cards[0].textContent, /1\.2K Lurkers/);
 

@@ -4,8 +4,10 @@
 import { PLATFORMS, state, appendLogMessage } from './state.js';
 import { renderMonitoredList } from './streamers.js';
 import { renderStreamsGrid, updateStats } from './dashboard.js';
-import { renderFollowsList, setActiveFollowsTab } from './follows.js';
+import { refreshFollowsList } from './follows.js';
 import { renderLeaderboard } from './leaderboard.js';
+import { renderLiveNow } from './live-now.js';
+import { renderCalendar } from './calendar.js';
 
 const DEFAULT_MAX_TABS = 2;
 
@@ -90,6 +92,13 @@ export function applyServiceToggles() {
       if (targetRadio) targetRadio.checked = true;
     }
   }
+  // With no platform left there is nothing to add a channel to.
+  const addForm = document.getElementById('add-streamer-form');
+  const noPlatform = !PLATFORMS.some(p => on[p]);
+  addForm?.querySelectorAll('button[type="submit"], #streamer-username').forEach(el => {
+    el.disabled = noPlatform;
+    el.style.opacity = noPlatform ? '0.5' : ''; // a disabled .btn has no look of its own
+  });
 
   // 2. Platform Logins cards.
   for (const p of PLATFORMS) {
@@ -101,25 +110,30 @@ export function applyServiceToggles() {
     document.querySelector(`.legend-${p}`)?.classList.toggle('hidden', !on[p]);
   }
 
-  // 4. Follows panel tabs (only twitch & kick).
-  const followsTwitchTabBtn = document.querySelector('.follows-tab-btn[data-platform="twitch"]');
-  const followsKickTabBtn = document.querySelector('.follows-tab-btn[data-platform="kick"]');
-  const followsPanel = document.querySelector('.follows-import-panel');
-
-  followsTwitchTabBtn?.classList.toggle('hidden', !on.twitch);
-  followsKickTabBtn?.classList.toggle('hidden', !on.kick);
-  followsPanel?.classList.toggle('hidden', !on.twitch && !on.kick);
-
-  // Fall back to the other tab if the active one was just disabled.
-  if (!on.twitch && state.activeFollowsTab === 'twitch' && on.kick) {
-    setActiveFollowsTab('kick');
-  } else if (!on.kick && state.activeFollowsTab === 'kick' && on.twitch) {
-    setActiveFollowsTab('twitch');
-  }
+  // 4. Follows panel: Twitch is the only platform whose follows can be listed.
+  document.querySelector('.follows-import-panel')?.classList.toggle('hidden', !on.twitch);
 
   renderMonitoredList();
   renderStreamsGrid();
   updateStats();
+  renderLiveNow();
+}
+
+// A Save button's result line, for a few seconds: the element's own text, or
+// why the settings are not on disk. They are in effect either way, and main
+// keeps trying to write them, so nothing on the page is rolled back.
+function showSaveResult(el, res) {
+  if (!el) return;
+  el.dataset.savedText ??= el.textContent;
+  const failed = res?.saved === false;
+  el.textContent = failed
+    ? `Not saved to disk: ${res.error}. The change is lost if Stream Lurker closes before it can be written.`
+    : el.dataset.savedText;
+  el.style.color = failed ? 'var(--danger-color)' : '';
+  el.classList.remove('hidden');
+  // Or the timer of an earlier click hides this one early.
+  clearTimeout(el.hideTimer);
+  el.hideTimer = setTimeout(() => el.classList.add('hidden'), failed ? 10000 : 3000);
 }
 
 export function setupSettingsHandlers() {
@@ -158,13 +172,10 @@ export function setupSettingsHandlers() {
     const qualitySelect = document.getElementById('quality-select');
     if (qualitySelect) c.defaultQuality = qualitySelect.value;
 
-    await window.api.saveConfig(c);
+    const res = await window.api.saveConfig(c);
     applyServiceToggles();
-
-    if (generalSettingsSuccess) {
-      generalSettingsSuccess.classList.remove('hidden');
-      setTimeout(() => generalSettingsSuccess.classList.add('hidden'), 3000);
-    }
+    renderLeaderboard(); // Lurk Stats leaves out platforms that are off
+    showSaveResult(generalSettingsSuccess, res);
   });
 
   // Save Twitch credentials.
@@ -173,11 +184,7 @@ export function setupSettingsHandlers() {
   saveTwitchSettingsBtn?.addEventListener('click', async () => {
     cfg().twitchClientId = document.getElementById('twitch-client-id').value.trim();
     cfg().twitchClientSecret = document.getElementById('twitch-client-secret').value.trim();
-    await window.api.saveConfig(cfg());
-    if (twitchSettingsSuccess) {
-      twitchSettingsSuccess.classList.remove('hidden');
-      setTimeout(() => twitchSettingsSuccess.classList.add('hidden'), 3000);
-    }
+    showSaveResult(twitchSettingsSuccess, await window.api.saveConfig(cfg()));
   });
 
   // Channel Points toggle.
@@ -240,10 +247,18 @@ export function setupSettingsHandlers() {
       // Re-hydrate every panel from the imported config rather than making the
       // user restart to see it.
       state.currentConfig = res.config;
+      // Main's list of synced events is the backup's now; the next sync starts
+      // from this one, and would keep the old channels' events.
+      const synced = res.config.syncedCalendarEvents;
+      state.platformSchedules = Array.isArray(synced) ? synced : [];
       hydrateSettingsUI();
       applyServiceToggles();
+      renderCalendar();
       renderLeaderboard(); // imported watch history
-      showTransferMsg(`Imported ${res.streamers} streamer${res.streamers === 1 ? '' : 's'}.`);
+      refreshFollowsList();
+      const count = `${res.streamers} streamer${res.streamers === 1 ? '' : 's'}`;
+      if (res.saveError) showTransferMsg(`Imported ${count}, but not saved to disk yet: ${res.saveError}.`, true);
+      else showTransferMsg(`Imported ${count}.`);
       appendLogMessage('[Config] Settings imported. Your previous setup was backed up first.');
     } else {
       showTransferMsg(res?.error || 'Import failed.', true);
