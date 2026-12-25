@@ -20,6 +20,8 @@ function page(host, { store = new Map(), hidden = false } = {}) {
   const navigate = [];
   p.ctx.performance = { timeOrigin: 42 };
   p.ctx.navigator = { userActivation: { isActive: false } };
+  const session = {};
+  p.ctx.navigator.mediaSession = { setActionHandler(type, fn) { assert.equal(this, p.ctx.navigator.mediaSession); session[type] = fn; } };
   p.ctx.navigation = { addEventListener: (type, fn) => { if (type === 'navigate') navigate.push(fn); } };
   p.ctx.sessionStorage = {
     getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => { store.set(k, String(v)); }, removeItem: k => { store.delete(k); },
@@ -36,7 +38,7 @@ function page(host, { store = new Map(), hidden = false } = {}) {
   });
   set({ t: 71, ahead: 2 });
   return Object.assign(p, {
-    v, store, listeners, navigate, fire,
+    v, store, listeners, navigate, fire, session,
     // A real click or key: Chromium counts it for 5 s.
     click() { p.ctx.navigator.userActivation.isActive = true; fire('pointerdown', v); },
     later() { p.ctx.navigator.userActivation.isActive = false; },
@@ -145,6 +147,90 @@ test('a media key pauses a page in the tray as well, and that is the user', asyn
   assert.equal(early.byHand(), false);
 });
 
+test('Play on a media key in the tray ends the pause, although neither site starts there', async () => {
+  // Measured on Twitch: 'play', and 'pause' a millisecond later. On Kick: nothing.
+  const start = {
+    'www.twitch.tv': p => { p.click(); p.play(); p.pause({ t: 0, rs: 1 }); },
+    'kick.com': p => { p.click(); p.session.play({ action: 'play' }); },
+  };
+  for (const [host, play] of Object.entries(start)) {
+    const p = noted(host);
+    const calls = [];
+    const set = type => p.ctx.navigator.mediaSession.setActionHandler(type, function (d) { calls.push([type, this === p.v, d?.action]); });
+    ['play', 'pause'].forEach(set);
+    const paused = async () => {
+      p.play();
+      p.hide();
+      await p.clock.advance(20_000);
+      p.click();
+      p.pause({ t: 0, rs: 1 });
+      p.later();
+      await p.clock.advance(30_000);
+      assert.deepEqual([p.byHand(), p.probe().playAsked], [true, false], host);
+    };
+    await paused();
+    play(p);
+    p.later();
+    assert.deepEqual([p.byHand(), p.probe().playAsked], [false, false], `${host}: it may yet start`);
+    await p.clock.advance(4_000);
+    assert.deepEqual([p.byHand(), p.probe().playAsked], [false, true], host);
+    p.v.paused = false;
+    assert.equal(p.probe().playAsked, false, 'it did');
+    p.v.paused = true;
+    // The window is opened, and closed again: what they do there is what counts.
+    p.hide(false);
+    assert.equal(p.probe().playAsked, false);
+    p.hide();
+    await p.clock.advance(10_000);
+    assert.equal(p.probe().playAsked, false, host);
+    // Paused again later on: theirs once more.
+    p.hide(false);
+    await paused();
+    play(p);
+    await p.clock.advance(4_000);
+    p.click();
+    p.play();
+    await p.clock.advance(2_000);
+    p.pause({ t: 0, rs: 1 });
+    await p.clock.advance(4_000);
+    assert.deepEqual([p.byHand(), p.probe().playAsked], [true, false], host);
+    // The page's own handlers get what they would have got.
+    if (host === 'kick.com') assert.deepEqual(calls, [['play', false, 'play'], ['play', false, 'play']]);
+  }
+});
+
+test('a player that starts and stops by itself in the tray was not asked to play', async () => {
+  // Chromium does that to a muted one. And a click from just before it went is none.
+  const p = noted('www.twitch.tv', { hidden: true });
+  await p.clock.advance(20_000);
+  p.play();
+  p.pause({ t: 0, rs: 1 });
+  await p.clock.advance(4_000);
+  assert.deepEqual([p.byHand(), p.probe().playAsked], [false, false]);
+  p.hide(false);
+  p.click();
+  p.hide();
+  p.play();
+  p.pause({ t: 0, rs: 1 });
+  await p.clock.advance(4_000);
+  assert.equal(p.probe().playAsked, false);
+});
+
+test('only Kick has its media handler wrapped, and one taken away stays away', () => {
+  for (const host of ['www.twitch.tv', 'www.youtube.com', 'notkick.com']) {
+    const p = noted(host);
+    const fn = () => {};
+    p.ctx.navigator.mediaSession.setActionHandler('play', fn);
+    assert.equal(p.session.play, fn, host);
+  }
+  const kick = noted('kick.com');
+  const pause = () => {};
+  kick.ctx.navigator.mediaSession.setActionHandler('play', () => {});
+  kick.ctx.navigator.mediaSession.setActionHandler('play', null);
+  kick.ctx.navigator.mediaSession.setActionHandler('pause', pause);
+  assert.deepEqual([kick.session.play, kick.session.pause], [null, pause]);
+});
+
 test('4-D1: Play clicked while the network is down ends the pause, although the player never gets to play', async () => {
   // Measured on Twitch and Kick: no 'play' event comes, and some 12 s later the
   // player drops its media.
@@ -184,6 +270,7 @@ test('a second dom-ready adds nothing, and a page without these interfaces still
   const bare = page('kick.com');
   delete bare.ctx.navigation;
   delete bare.ctx.navigator.userActivation;
+  delete bare.ctx.navigator.mediaSession;
   delete bare.ctx.sessionStorage;
   bare.run(inject.noteUserScript);
   bare.pause({ t: 0, rs: 1 });

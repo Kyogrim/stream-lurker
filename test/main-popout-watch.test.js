@@ -251,6 +251,26 @@ test('4-D1: one the user paused and started again is watched again, even if it n
   }
 });
 
+test('4-D1: Play clicked in a silent outage: Twitch tries for a minute before it drops its media, and comes back', async (t) => {
+  // Measured: Play at 13:07:08, its button saying 'playing' from then on, its
+  // media gone at 13:08:10, too late for the page to tie that to the click.
+  const trying = sample({ t: 0, rs: 1, paused: true, ahead: 0, byHand: true }, { player: 'playing' });
+  let at = null;
+  const p = popout(t, {
+    page: (since, doc) => {
+      if (doc > 1 || since < MIN) return playing(since);
+      if (!at) return PAUSED.twitch;
+      return Date.now() - at < 62 * SEC ? trying : PAUSED_THEN_DEAD.twitch;
+    },
+  });
+  await p.run(10 * MIN);
+  assert.deepEqual([p.loads, p.reports.at(-1)], [[], 'user-paused']);
+  at = Date.now();
+  await p.run(4 * MIN);
+  assert.equal(p.loads.length, 1);
+  assert.equal(p.reports.at(-1), 'playing');
+});
+
 test('4-D5: the pause ends with the page it was made on', async (t) => {
   // Paused, then a new page that never plays, or never even gets a player.
   for (const [next, state] of [[gate('paused'), 'error'], [sample(null, { player: null }), 'stalled']]) {

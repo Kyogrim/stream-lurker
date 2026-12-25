@@ -133,10 +133,11 @@ function watchPopout(win, {
     st = next;
     // Not on 'playing' alone: a paused player that dies goes back to 0, which
     // reads as movement. And one they started again may never get to play: the
-    // page then says that its pause is over (byHand is false from then on).
+    // page then says that its pause is over (byHand is false from then on), or
+    // Twitch's own button does, which says 'playing' for as long as it tries.
     if (state === 'user-paused') pausedByUser = true;
     else if (state === 'playing' && !(sample.main && sample.main.paused)) pausedByUser = false;
-    else if (sample && sample.main && sample.main.byHand === false) pausedByUser = false;
+    else if (sample && sample.main && (sample.main.byHand === false || sample.player === 'playing')) pausedByUser = false;
 
     if (state === 'playing' && reloaded) {
       reloaded = false;

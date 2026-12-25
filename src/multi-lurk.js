@@ -51,6 +51,8 @@ const RECOVERY_WATCHDOG_MS = 60 * 1000;
 
 // How long a page gets to answer a look at its player.
 const PROBE_TIMEOUT_MS = 5 * 1000;
+// The pop-out button waits only this long for the page to say whose it is.
+const POPOUT_ASK_MS = 1000;
 // Webviews whose last look has not come back (see guest-call.js).
 const probing = new WeakSet();
 
@@ -927,12 +929,20 @@ function bindCellActions(cell, platform, username) {
     appendLogMessage(`[Chat] Opened ${platform.toUpperCase()} chat for ${username} in your browser. Sign in there to send messages.`);
   });
 
-  popoutBtn?.addEventListener('click', (e) => {
+  popoutBtn?.addEventListener('click', async (e) => {
     e.stopPropagation();
+    // A YouTube video they went to in the cell stays theirs out there: no new
+    // broadcast is loaded over it. Asked now, because the last look can be 13 s
+    // old. (Only YouTube's pop-outs get one, and a raid is nobody's choice.)
+    let theirs = false;
+    if (p === 'youtube') {
+      life.usersPage(await withTimeout(probePlayer(cell, webview), POPOUT_ASK_MS).catch(() => null));
+      if (!cell.isConnected) return;
+      theirs = life.openedByUser === true;
+    }
     let url = '';
     try { url = webview.getURL() || ''; } catch (err) { /* webview not ready */ }
-    // Whether that is a page they went to in the cell: it stays theirs out there.
-    window.api.popoutStream(platform, username, url, life.openedByUser === true);
+    window.api.popoutStream(platform, username, url, theirs);
     const note = cell.dataset.ghostMode === 'true' ? '' : ' (grid copy hidden to save CPU)';
     setCellPoppedOut(platform, username, true);
     appendLogMessage(`[Pop-out] Opened ${username} (${platform.toUpperCase()}) in a floating window${note}.`);

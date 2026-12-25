@@ -990,6 +990,8 @@ export const playbackProbeScript = `
       focused: document.hasFocus(),
       idleMs: window.__userActedAt ? Date.now() - window.__userActedAt : null,
       movedByHand: window.__movedByHand === true,
+      // They pressed Play on a page in the tray, and it did not start.
+      playAsked: document.visibilityState === 'hidden' && !!main && main.paused && !!window.__playAskedAt && Date.now() - window.__playAskedAt > 3000,
       videos: videos.map(read),
       main: main ? read(main) : null,
       player: player,
@@ -1021,24 +1023,50 @@ export const noteUserScript = `
     // which works on a page in the tray as well.
     const hidden = function() { return document.visibilityState === 'hidden'; };
     let hiddenAt = hidden() ? Date.now() : 0;
-    document.addEventListener('visibilitychange', function() { hiddenAt = hidden() ? Date.now() : 0; }, true);
+    document.addEventListener('visibilitychange', function() {
+      hiddenAt = hidden() ? Date.now() : 0;
+      window.__playAskedAt = 0;
+    }, true);
     const justHidden = function() { return hidden() && (!hiddenAt || Date.now() - hiddenAt <= 5000); };
+    // Play on a media key while the page is in the tray: Twitch starts and stops
+    // itself again within a millisecond, and Kick does nothing at all until the
+    // page is seen (measured). That is no pause of theirs, and the watch loads
+    // the stream again for them (playAsked above).
+    window.__playAskedAt = 0;
+    const playAsked = function() { window.__playAskedAt = hidden() && !justHidden() ? Date.now() : 0; };
     // Media events do not bubble; on the way down the document sees them all.
     document.addEventListener('pause', function(e) {
       const v = e.target;
       // One that is going again already only changed its quality.
       if (v.tagName !== 'VIDEO' || !v.paused) return;
+      const stoppedItself = Date.now() - window.__playAskedAt < 1000;
+      if (!stoppedItself) window.__playAskedAt = 0;
       // Whatever was clicked just before: a player at the very end of what it has
       // ran dry and stopped itself (one the user stops has seconds left, or has
       // dropped everything).
       const b = v.buffered;
       const dry = b.length > 0 && v.currentTime >= 0.5 && b.end(b.length - 1) - v.currentTime < 0.5;
-      v.__pausedByHand = byHand() && !dry && !v.ended && !justHidden();
+      v.__pausedByHand = byHand() && !dry && !v.ended && !justHidden() && !stoppedItself;
       v.__pausedAt = Date.now();
     }, true);
     document.addEventListener('play', function(e) {
-      if (e.target.tagName === 'VIDEO') e.target.__pausedByHand = false;
+      if (e.target.tagName !== 'VIDEO') return;
+      e.target.__pausedByHand = false;
+      if (byHand()) playAsked();
     }, true);
+    // Kick sends no event for that key, so its handler for it says when. Only
+    // there: it takes the place of one of the browser's own functions.
+    const session = navigator.mediaSession;
+    if (/(^|\\.)kick\\.com$/.test(location.hostname) && session && session.setActionHandler) {
+      const set = session.setActionHandler;
+      session.setActionHandler = function(type, fn) {
+        return set.call(session, type, type !== 'play' || typeof fn !== 'function' ? fn : function(details) {
+          document.querySelectorAll('video').forEach(function(v) { v.__pausedByHand = false; });
+          playAsked();
+          return fn.call(this, details);
+        });
+      };
+    }
     // Play clicked while the network is down: both sites try for some 12 s and
     // drop the media again, without a 'play' event (measured). That one died; it
     // is not paused any more. The pause itself drops the media too, but its click

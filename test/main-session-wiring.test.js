@@ -1090,10 +1090,11 @@ test('the first launch after v0.14 clears a Kick account that never was one with
     ['v0.15, a sign-in whose name was never found', { accounts: { kick: 'Kick User' }, dashboardStorageMigrated: true }, ['Kick session expired']],
   ]) {
     const store = require('../main/config-store');
+    let disk = '';
     const lab = createLab({
       kick: kickPage(() => false),
       expose: ['loadConfig'],
-      modules: { './main/config-store': { ...store, loadConfigFromDisk: () => ({ status: 'loaded', data: saved }), saveConfigFile: () => ({}) } },
+      modules: { './main/config-store': { ...store, loadConfigFromDisk: () => ({ status: 'loaded', data: saved }), saveConfigFile: (file, json) => { disk = json; return {}; } } },
     });
     lab.main.loadConfig();
     lab.main.config.dashboardStorageMigrated = true;
@@ -1109,6 +1110,7 @@ test('the first launch after v0.14 clears a Kick account that never was one with
     assert.equal(/holds no Kick sign-in/.test(log), told.length === 0, label);
     assert.equal(/Session expired for KICK/.test(log), told.length > 0, label);
     assert.equal('kickFrom014' in lab.main.config, false, `${label}: asked once`);
+    assert.doesNotMatch(disk, /kickFrom014/, `${label}: and that is on the disk`);
   }
 });
 

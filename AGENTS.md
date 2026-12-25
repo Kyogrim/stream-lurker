@@ -480,9 +480,11 @@ the background, so a release reaches only the users who click, whenever they cli
   that came within 5 s of a real click or key (`navigator.userActivation`), and the probe hands it on
   as `byHand`, `movedByHand` and `idleMs`. A media key counts too, in the tray as well, but not in
   the first 5 s out of sight, when Chromium stops pages itself. The pause is over at Play, even when
-  the network is down and the player never gets to play (`emptied`). Main puts that script in every
-  cell and pop-out at `dom-ready` through `contents.mainFrame` (`noteUser` in
-  `main/popout-watch.js`), because `webContents.executeJavaScript` and `webview.executeJavaScript` wait until the page has stopped
+  the player never gets to play: without a network (`emptied`, or Twitch's own button saying
+  'playing'), or in the tray, where neither site starts and the watch loads the stream again
+  (`playAsked`). Main puts that script in every cell and pop-out at `dom-ready` through
+  `contents.mainFrame` (`noteUser` in `main/popout-watch.js`), because
+  `webContents.executeJavaScript` and `webview.executeJavaScript` wait until the page has stopped
   loading: 10 to 13 s after `dom-ready` on Kick and Twitch, which can play after 4 s.
 - **The user is at work in a cell** when its webview is the active element of a window on screen and
   the page saw a click, key or scroll in the last 10 minutes (`userThere` in `src/multi-lurk.js`).
@@ -553,7 +555,8 @@ the background, so a release reaches only the users who click, whenever they cli
   `pendingConnects`), and the worker (one-minute alarm, and before every re-sync) and the next popup
   ask the app through `/import-result` (`settleConnects`). Only the app's yes puts a platform in
   `connectedPlatforms`; marking it earlier would push a refused session over the working one every 30
-  minutes. A click the app has given up on (`createManualImports`) is `unknown`, never `running`.
+  minutes. A click the app has given up on (`createManualImports`) is `unknown`, not `running`, unless
+  another sign-in by hand for that platform is running by then.
 - **Showing the dashboard:** `showDashboard()`, never `mainWindow.show()` alone. It does nothing while
   a quit is running (a new window would keep the quit from finishing) and opens a new dashboard when
   the old one is gone. To tell the two apart it calls `app.quit()` and refuses the `before-quit` ahead

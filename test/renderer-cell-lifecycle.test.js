@@ -1650,12 +1650,62 @@ test('1-D1: the pop-out button says whether the page is one the user went to', a
     ['a video YouTube went on to', 'https://www.youtube.com/watch?v=nextUpNext1', false, false],
   ]) {
     reset();
-    api.calls.length = 0;
     const { cell, wv } = openCell('youtube', '@chan', LIVE);
     let s = 500;
     await watchFor(t, 60000, () => { wv.url = url; s += 13; wv.sample = player({ t: s }, { movedByHand }); });
+    api.calls.length = 0;
     await cell.querySelector('.popout-btn').dispatch('click');
     assert.deepEqual(callsOf('popoutStream'), [['popoutStream', 'youtube', '@chan', url, theirs]], what);
+  }
+  // Picked a moment before, so no look has seen it yet: the page is asked.
+  const picked = 'https://www.youtube.com/watch?v=USERSCHOICE';
+  const late = async () => {
+    reset();
+    const { cell, wv } = openCell('youtube', '@chan', LIVE);
+    await watchFor(t, 60000, playing(wv));
+    wv.url = picked;
+    wv.sample = player({ t: 1 }, { movedByHand: true });
+    api.calls.length = 0;
+    return { cell, wv };
+  };
+  const a = await late();
+  await a.cell.querySelector('.popout-btn').dispatch('click');
+  assert.deepEqual(callsOf('popoutStream'), [['popoutStream', 'youtube', '@chan', picked, true]]);
+  // A page that does not answer holds the window up for a second, and no longer.
+  const b = await late();
+  b.wv.executeJavaScript = () => new Promise(() => {});
+  const click = b.cell.querySelector('.popout-btn').dispatch('click');
+  await new Promise(setImmediate);
+  t.mock.timers.tick(999);
+  await new Promise(setImmediate);
+  assert.deepEqual(callsOf('popoutStream'), []);
+  t.mock.timers.tick(1);
+  await click;
+  assert.deepEqual(callsOf('popoutStream'), [['popoutStream', 'youtube', '@chan', picked, false]]);
+  // Closed meanwhile.
+  const c = await late();
+  c.wv.executeJavaScript = () => new Promise(() => {});
+  const gone = c.cell.querySelector('.popout-btn').dispatch('click');
+  await new Promise(setImmediate);
+  ml.removeStreamTab('youtube', '@chan');
+  t.mock.timers.tick(1000);
+  await gone;
+  assert.deepEqual(callsOf('popoutStream'), []);
+});
+
+test('a raid is nobody\'s choice: popped out after one, the window is watched on the page it was opened on', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  for (const [platform, home, raided] of [
+    ['twitch', 'https://www.twitch.tv/chan', 'https://www.twitch.tv/raided?referrer=raid'], ['kick', 'https://kick.com/chan', 'https://kick.com/raided'],
+  ]) {
+    reset();
+    const { cell, wv } = openCell(platform, 'chan', home);
+    await watchFor(t, 60000, playing(wv));
+    wv.url = raided;
+    await watchFor(t, 60000, playing(wv));
+    api.calls.length = 0;
+    await cell.querySelector('.popout-btn').dispatch('click');
+    assert.deepEqual(callsOf('popoutStream'), [['popoutStream', platform, 'chan', raided, false]]);
   }
 });
 

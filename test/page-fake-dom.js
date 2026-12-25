@@ -363,7 +363,7 @@ function makePage({ host, pathname = '/', width = 1280, height = 720 } = {}) {
   const windowEvents = new EventTargetish();
   const ctx = {
     document: doc,
-    location: { host, pathname, href: `https://${host}${pathname}` },
+    location: { host, hostname: host, pathname, href: `https://${host}${pathname}` },
     innerWidth: width,
     innerHeight: height,
     console: {

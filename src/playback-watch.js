@@ -261,6 +261,10 @@ export function watchPlayback(prev, obs) {
     return answer('user-paused');
   }
 
+  // They pressed Play and are waiting for it. Neither Twitch nor Kick starts a
+  // page in the tray, so it is loaded again, and not after two minutes.
+  if (s.playAsked) return dead('stalled', { action: reloadIfAllowed() });
+
   if (st.stuckSince === null) st.stuckSince = now;
   const stuckFor = now - st.stuckSince;
 

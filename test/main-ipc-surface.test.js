@@ -260,6 +260,11 @@ test('G1.4: a pop-out is a stream surface, keeps its label, and loads only a pla
   assert.equal((pop.match(/\.loadURL\(/g) || []).length, 1, 'no other load in the handler');
 });
 
+test('the pop-out button\'s whole message reaches main', () => {
+  assert.match(read('preload.js'), /popoutStream: \(platform, username, url, theirs\) => ipcRenderer\.invoke\('popout-stream', \{ platform, username, url, theirs \}\)/);
+  assert.match(mainJs, /ipcMain\.handle\('popout-stream', \(event, \{ platform, username, url, theirs \}\) =>/);
+});
+
 test('r2-20: every window main.js creates carries its web-content role before it loads anything', () => {
   // The whole web-content policy keys on these tags: an untagged window is
   // 'other' and unrestricted, and without 'dashboard' every <webview> attach

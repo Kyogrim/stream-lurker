@@ -280,6 +280,34 @@ test('4-D4: paused just before the window went to the tray, with the page muted:
   }
 });
 
+test('Play pressed on a media key in the tray loads the stream again at once, within the budget', () => {
+  // As the pages stood after it (measured): neither site had started. The one in
+  // an ad had media ready, which without the key waits until the page is seen.
+  for (const [what, state] of [
+    ['twitch', { t: 0, rs: 1, ahead: 0 }], ['twitch, in an ad', { t: 46.31, rs: 4, ahead: 3.92 }], ['kick', { t: 0, rs: 1, ahead: 0 }],
+  ]) {
+    for (const obs of [{ hidden: true, appMuted: false }, { hidden: true, appMuted: true }]) {
+      for (const muted of [false, true]) {
+        const w = watched(platformOf(what), obs);
+        const player = platformOf(what) === 'twitch' ? 'paused' : null;
+        w.play(5 * MIN, { muted });
+        w.hold(10 * MIN, STANDING.byHand[what]);
+        assert.equal(w.looks.at(-1).state, 'user-paused');
+        const asked = sample({ ...state, muted, paused: true }, { player, pageHidden: true, playAsked: true });
+        const r = w.look(asked);
+        assert.deepEqual([r.state, r.report, r.action], ['stalled', 'stalled', 'reload'], what);
+        // The new page does not start either, and they press it again: not a
+        // page load at every look.
+        const loads = w.hold(HOUR, { ...asked, doc: 2 }).filter(l => l.action === 'reload').length;
+        assert.ok(loads <= 3, `${what}: ${loads} in an hour`);
+      }
+    }
+  }
+  const off = watched('kick', { hidden: true, appMuted: false, offline: true });
+  off.play(5 * MIN);
+  assert.equal(off.look(sample({ t: 0, rs: 1, ahead: 0, paused: true }, { pageHidden: true, playAsked: true })).action, null, 'not without a network');
+});
+
 test('8-D5: and what is not a pause is still brought back', () => {
   const reloaded = (c, ms, s, obs) => c.hold(ms, s, obs).filter(l => l.action === 'reload').map(l => l.state);
   // Never started, whatever its player calls that.
