@@ -453,6 +453,23 @@ test('F78: closing a stream by hand, auto-close, preemption or shutdown closes i
   assert.ok(before(close, 'popoutWindows.delete(key);', 'win.close()'));
 });
 
+test('8-D1: a new dashboard is shown or hidden by presentNewWindow, never just left', () => {
+  const create = block('function createMainWindow(');
+  assert.match(create, /mainWindow\.once\('ready-to-show', \(\) => \{[^}]*presentNewWindow\(mainWindow, \{ startHidden: shouldStartHidden\(\) \}\)/);
+  assert.doesNotMatch(create, /mainWindow\.show\(\)/);
+});
+
+test('5-D1: every pop-out is watched for a dead player, and counts for its stream only while open', () => {
+  const pop = block("ipcMain.handle('popout-stream'");
+  assert.ok(before(pop, 'popoutWindows.set(key, win);', 'keepPopoutPlaying(win, key, {'));
+  assert.match(pop, /openedOn: isPlatformUrl\(url\) \? url : streamWatchUrl\(platform, username\)/, 'the address it was loaded on');
+  const closed = pop.slice(pop.indexOf("win.on('closed'"));
+  assert.match(closed, /playbackCredit\.forget\(key, 'popout'\);/);
+  const keep = block('function keepPopoutPlaying(');
+  assert.ok(before(keep, 'if (win.isDestroyed()) return;', 'watchPopout(win, {'), 'closed while the rules were loading');
+  assert.match(keep, /playbackCredit\.report\(\[\{ key, state \}\], Date\.now\(\), \(k\) => activeWindows\.has\(k\), 'popout'\)/);
+});
+
 test('F98: both Open dialogs pass a starting folder', () => {
   assert.match(block("ipcMain.handle('select-extension-folder'"), /defaultPath: extensionPickerDir\(/);
   assert.match(block("ipcMain.handle('import-config'"), /defaultPath: existingDir\(lastConfigDir\) \|\| app\.getPath\('documents'\)/);

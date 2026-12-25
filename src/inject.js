@@ -929,7 +929,7 @@ export const playbackProbeScript = `
       return 0;
     };
     const read = function(v) {
-      return { t: v.currentTime, rs: v.readyState, paused: v.paused, ended: v.ended, muted: v.muted, ahead: ahead(v) };
+      return { t: v.currentTime, rs: v.readyState, paused: v.paused, ended: v.ended, muted: v.muted, kept: v.__keptPlaying === true, ahead: ahead(v) };
     };
     const videos = Array.from(document.querySelectorAll('video'));
     // Kick keeps three more <video> elements around for ads.
@@ -955,6 +955,39 @@ export const playbackProbeScript = `
       prompt: shown('[data-testid="mature"]') || shown('[data-a-target="content-classification-gate-overlay"]'),
       ytError: shown('.ytp-error'),
     };
+  })();
+`;
+
+// Keeps a stream whose player is muted on its own page playing in the tray.
+// Chromium stops a video that has been muted from its start as soon as its page
+// goes out of sight, and Kick's and Twitch's players then drop the stream and
+// cannot be started from out there: such a cell stood still until the watch
+// loaded it again, minutes later. One that has had sound, for however short a
+// moment, plays on (measured on both).
+//
+// So every muted video gets that moment as it starts to play: before the window
+// can go anywhere, and again for the ones an ad break or a new player brings.
+// The mute is back before the page hears of it (volumechange is sent later), so
+// the user's own mute stays as it was. At a volume nobody can hear, because the
+// speaker button may be on; not at 0, which Chromium does not count.
+export const keepMutedPlayingScript = `
+  (function() {
+    if (window.__mutedKeeper) return;
+    window.__mutedKeeper = true;
+    const keep = function(v) {
+      if (v.tagName !== 'VIDEO' || !v.muted || v.paused || v.__keptPlaying) return;
+      const volume = v.volume;
+      v.volume = 0.0001;
+      v.muted = false;
+      v.muted = true;
+      v.volume = volume;
+      v.__keptPlaying = true;
+      // Where a page needs a click before it may have sound, that stops it.
+      if (v.paused) { const going = v.play(); if (going) going.catch(function() {}); }
+    };
+    // Media events do not bubble; on the way down the document sees them all.
+    document.addEventListener('playing', function(e) { keep(e.target); }, true);
+    document.querySelectorAll('video').forEach(keep);
   })();
 `;
 

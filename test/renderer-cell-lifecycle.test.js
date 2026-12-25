@@ -94,8 +94,9 @@ function stubWebview(wv, url) {
 }
 const count = (wv, kind) => wv.log.filter(e => e[0] === kind).length;
 
-let ml, tabs, inject, recovery, state;
+let ml, tabs, inject, recovery, state, PLAYBACK_POLL_MS;
 test.before(async () => {
+  ({ PLAYBACK_POLL_MS } = await load('src/playback-watch.js'));
   ({ state } = await load('src/state.js'));
   ml = await load('src/multi-lurk.js');
   tabs = await load('src/tabs.js');
@@ -1035,15 +1036,15 @@ function player(video = {}, extra = {}) {
 }
 const GATE = () => player({ rs: 0, paused: true, ahead: 0 }, { gate: true });
 
-// `ms` of the app's 15 s polls. `each` runs before every one.
+// `ms` of the app's own polls. `each` runs before every one.
 async function watchFor(t, ms, each = () => {}) {
-  for (let at = 0; at < ms; at += 15000) {
-    t.mock.timers.tick(15000);
+  for (let at = 0; at < ms; at += PLAYBACK_POLL_MS) {
+    t.mock.timers.tick(PLAYBACK_POLL_MS);
     each();
     await ml.pollPlayback();
   }
 }
-const playing = wv => { let s = 100; return () => { s += 15; wv.sample = player({ t: s }); }; };
+const playing = wv => { let s = 100; return () => { s += 13; wv.sample = player({ t: s }); }; };
 
 test('finding 1: a dead player gets one reload and says when it plays again; a healthy cell gets nothing', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
@@ -1082,8 +1083,8 @@ test('finding 1: a player that stays dead for hours costs few reloads and never 
   reset();
   const { wv } = openCell('twitch', 'hopeless');
   let seen = 0;
-  for (let i = 0; i < 8 * 60 * 4; i++) {
-    t.mock.timers.tick(15000);
+  for (let at = 0; at < 8 * 60 * 60000; at += PLAYBACK_POLL_MS) {
+    t.mock.timers.tick(PLAYBACK_POLL_MS);
     wv.sample = GATE();
     await ml.pollPlayback();
     if (count(wv, 'reload') > seen) {
@@ -1253,22 +1254,101 @@ test('finding 16: a content prompt marks the cell and its sidebar tab, says so o
   await cell.querySelector('.ghost-mode-btn').dispatch('click');
   assert.doesNotMatch(badge.title, /Ghost Mode/);
 
-  await watchFor(t, 30000, playing(wv));
+  await watchFor(t, 2 * PLAYBACK_POLL_MS, playing(wv));
   assert.deepEqual([cell.dataset.needsClick, tab.dataset.needsClick], [undefined, undefined]);
   assert.equal(tab.title, 'Watch mature on KICK');
 });
 
-test('finding 1: a popped-out, hung or loading cell is not judged', async (t) => {
+test('finding 1: a hung or loading cell is not judged', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { wv: busy } = openCell('twitch', 'busy');
+  busy.isLoadingMainFrame = () => true;
+  const { wv: hung } = openCell('twitch', 'hung');
+  hung.executeJavaScript = () => new Promise(() => {});
+  // The first look waits for its answer; after that there is nothing to ask.
+  const first = ml.pollPlayback();
+  t.mock.timers.tick(5000);
+  await first;
+  await watchFor(t, 60 * 60000, () => { busy.sample = GATE(); });
+  assert.deepEqual([count(busy, 'reload'), count(hung, 'reload')], [0, 0]);
+  assert.equal(callsOf('reportPlayback').length, 0);
+});
+
+test('5-D1: the grid copy of a popped-out stream is looked after like any other cell', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
   reset();
   const { cell, wv } = openCell('twitch', 'floating');
-  await cell.querySelector('.popout-btn').dispatch('click');
-  await watchFor(t, 60 * 60000, () => { wv.sample = GATE(); });
-  const { wv: busy } = openCell('twitch', 'busy');
-  busy.isLoadingMainFrame = () => true;
-  await watchFor(t, 60 * 60000, () => { busy.sample = GATE(); });
-  assert.deepEqual([count(wv, 'reload'), count(busy, 'reload')], [0, 0]);
-  assert.equal(callsOf('reportPlayback').length, 0);
+  const { cell: fineCell, wv: fine } = openCell('kick', 'fine');
+  for (const c of [cell, fineCell]) await c.querySelector('.popout-btn').dispatch('click');
+  const runA = playing(wv);
+  const runB = playing(fine);
+  await watchFor(t, 60000, () => { runA(); runB(); });
+  assert.equal(reportsFor('twitch:floating').at(-1), 'playing');
+
+  await watchFor(t, 60000, () => { wv.sample = GATE(); runB(); });
+  assert.equal(count(wv, 'reload'), 1, 'a network drop kills this copy as well');
+  assert.equal(reportsFor('twitch:floating').at(-1), 'error');
+  assert.match(logs().at(-1), /floating \(TWITCH, the copy in the grid\): the player stopped with an error\. Loading the stream again\./);
+  await wv.dispatch('did-start-loading');
+  await wv.dispatch('dom-ready');
+  await wv.dispatch('did-finish-load');
+  assert.equal(wv.muted, true, 'and it comes back as silent as it was');
+  docId += 1;
+  await watchFor(t, 60 * 60000, () => { runA(); runB(); });
+  assert.equal(reportsFor('twitch:floating').at(-1), 'playing');
+  assert.deepEqual([count(wv, 'reload'), count(fine, 'reload'), loadsOf(fine)], [1, 0, []]);
+  assert.deepEqual([cell.dataset.poppedOut, cell.dataset.ghostMode], ['true', 'true']);
+  assert.equal(callsOf('closeStreamContainer').length, 0);
+});
+
+test('8-D7: a page the user opened in a cell is theirs while they are in it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  tabs.switchTab('multi-lurk');
+  const { wv } = openCell('twitch', 'browsing');
+  await watchFor(t, 60000, playing(wv));
+  // Twitch's settings open in the same document, with no player in it.
+  wv.url = 'https://www.twitch.tv/settings/profile';
+  const settings = () => { wv.sample = { ...player(), videos: [], main: null, player: null }; };
+  doc.activeElement = wv;
+  await watchFor(t, 60 * 60000, settings);
+  assert.deepEqual([loadsOf(wv), count(wv, 'reload')], [[], 0], 'typing there for an hour');
+  // Off to a password manager: ten minutes from when they were last here.
+  doc.focused = false;
+  await watchFor(t, 9 * 60000, settings);
+  assert.deepEqual(loadsOf(wv), []);
+  await watchFor(t, 4 * 60000, settings);
+  assert.deepEqual(loadsOf(wv), ['https://www.twitch.tv/browsing'], 'a cell left there goes back to its stream');
+
+  // Clicked somewhere else in the app: two minutes, as before.
+  reset();
+  const { wv: left } = openCell('twitch', 'left');
+  await watchFor(t, 60000, playing(left));
+  left.url = 'https://www.twitch.tv/directory';
+  doc.activeElement = left;
+  await watchFor(t, 5 * 60000, () => { left.sample = { ...player(), videos: [], main: null, player: null }; });
+  assert.deepEqual(loadsOf(left), []);
+  doc.activeElement = doc.body;
+  await watchFor(t, 3 * 60000);
+  assert.deepEqual(loadsOf(left), ['https://www.twitch.tv/left']);
+});
+
+test('8-D2: every platform page is kept playing when it is muted, from the moment it has a document', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  reset();
+  const { wv } = openCell('kick', 'quiet');
+  const steps = () => wv.log.filter(e => e[0] === 'setAudioMuted' || e[1] === inject.keepMutedPlayingScript);
+  wv.log.length = 0;
+  await wv.dispatch('dom-ready');
+  assert.deepEqual(steps(), [['setAudioMuted', true], ['exec', inject.keepMutedPlayingScript]],
+    'the app silences the page first');
+  for (const url of ['https://evil.tld/?next=kick.com', 'https://accounts.google.com/x', '']) {
+    wv.url = url;
+    wv.log.length = 0;
+    await wv.dispatch('dom-ready');
+    assert.equal(steps().filter(e => e[0] === 'exec').length, 0, url);
+  }
 });
 
 test('finding 15: a page that answers nonsense does not cost the other cells their report', async (t) => {
@@ -1292,7 +1372,7 @@ test('cells#2: a muted player that cannot start out of sight is started while th
   await cell.querySelector('.ghost-mode-btn').dispatch('click');
   const started = () => wv.log.filter(e => e[0] === 'exec' && e[1] === inject.startPlaybackScript).length;
   const blocked = () => { wv.sample = player({ paused: true, muted: true, ahead: 0 }, { player: null }); };
-  await watchFor(t, 30000, blocked);
+  await watchFor(t, 2 * PLAYBACK_POLL_MS, blocked);
   assert.equal(started(), 1);
   // On screen and silenced by nobody but the page: its mute is the user's.
   await cell.querySelector('.ghost-mode-btn').dispatch('click');
@@ -1309,16 +1389,19 @@ test('ui#4: going to the tray hides a ghosted Kick cell once more, and no other'
   const { wv: plain } = openCell('kick', 'plain');
   // Hidden once more, a player that is muted on its own page stops for good.
   const { cell: mutedCell, wv: muted } = openCell('kick', 'muted');
+  // Unless it has been given its moment of sound (keepMutedPlayingScript).
+  const { cell: keptCell, wv: kept } = openCell('kick', 'kept');
   const { cell: twitchCell, wv: twitch } = openCell('twitch', 'ghost');
-  for (const c of [cell, mutedCell, twitchCell]) await c.querySelector('.ghost-mode-btn').dispatch('click');
+  for (const c of [cell, mutedCell, keptCell, twitchCell]) await c.querySelector('.ghost-mode-btn').dispatch('click');
   for (const el of [wv, plain, twitch]) el.sample = player({ t: 100 });
-  muted.sample = player({ t: 100, muted: true });
+  muted.sample = player({ t: 100, muted: true, kept: false });
+  kept.sample = player({ t: 100, muted: true, kept: true });
   await ml.pollPlayback();
   // Not asked yet, so not known: left alone too.
   const { cell: newCell, wv: unasked } = openCell('kick', 'unasked');
   await newCell.querySelector('.ghost-mode-btn').dispatch('click');
   const steps = [];
-  for (const [name, el] of [['ghost', wv], ['plain', plain], ['muted', muted], ['twitch', twitch], ['unasked', unasked]]) {
+  for (const [name, el] of [['ghost', wv], ['plain', plain], ['muted', muted], ['kept', kept], ['twitch', twitch], ['unasked', unasked]]) {
     el.style.setProperty = (...args) => steps.push([name, 'set', ...args]);
     el.style.removeProperty = (...args) => steps.push([name, 'remove', ...args]);
   }
@@ -1337,10 +1420,15 @@ test('ui#4: going to the tray hides a ghosted Kick cell once more, and no other'
   assert.deepEqual(steps, [
     ['ghost', 'set', 'visibility', 'visible', 'important'], 'layout',
     ['ghost', 'remove', 'visibility'], 'layout',
+    ['kept', 'set', 'visibility', 'visible', 'important'], 'layout',
+    ['kept', 'remove', 'visibility'], 'layout',
   ]);
 
-  // The same call started the 15 s poll.
+  // The same call started the poll.
+  const probes = () => wv.log.filter(e => e[0] === 'exec' && e[1] === inject.playbackProbeScript).length;
   wv.log.length = 0;
-  t.mock.timers.tick(15000);
-  assert.equal(wv.log.filter(e => e[0] === 'exec' && e[1] === inject.playbackProbeScript).length, 1);
+  t.mock.timers.tick(PLAYBACK_POLL_MS - 1);
+  assert.equal(probes(), 0);
+  t.mock.timers.tick(1);
+  assert.equal(probes(), 1);
 });

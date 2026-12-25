@@ -7,8 +7,9 @@
 // the rest of the broadcast while main kept crediting its minutes.
 //
 // multi-lurk.js probes every cell on a timer (playbackProbeScript in
-// inject.js) and feeds each answer through watchPlayback. Pure: it keeps no
-// state of its own and returns the next one, so every rule here runs under
+// inject.js) and feeds each answer through watchPlayback;
+// main/popout-watch.js does the same for every pop-out window. Pure: it keeps
+// no state of its own and returns the next one, so every rule here runs under
 // plain Node in test/renderer-playback-watch.test.js.
 //
 // Whatever cannot be told apart from normal playback is left alone. A reload
@@ -19,6 +20,19 @@
 // (it cannot import this one) and a test holds the two together. 'starting' is
 // "not decided yet"; 'unknown' is never reported.
 export const PLAYBACK_STATES = ['starting', 'login', 'playing', 'prompt', 'error', 'blocked', 'user-paused', 'held', 'stalled', 'ended'];
+
+// How often every player is looked at. Never the length of an ad: at 15 s, ten
+// 15 s ads in a row were each looked at in the same place, so currentTime
+// seemed to stand still and a healthy stream was loaded again in its break.
+export const PLAYBACK_POLL_MS = 13 * 1000;
+
+// For the log line that goes with a reload.
+export const RELOAD_REASON = {
+  error: 'the player stopped with an error',
+  stalled: 'the player has stopped moving',
+  ended: 'the player says the stream is over',
+  login: 'Twitch is showing its login page',
+};
 
 // Playing means currentTime moved, never that frames were decoded: a ghosted
 // or background cell decodes none (videoHeight goes stale too) while its
@@ -56,6 +70,7 @@ function freshState() {
     times: null,         // currentTime of every <video> at the last answer
     seenPlaying: false,  // this document has played
     pausedInView: false, // and was then seen paused while the user could see it
+    stoppedUnseen: false, // seen paused out of sight before it was seen playing
     cutOff: false,       // and Chromium stopped it once it was out of sight
     errorSince: null,
     stuckSince: null,
@@ -87,10 +102,10 @@ function mayReload(st, now) {
 // `obs` is one look at a cell:
 //   now       Date.now()
 //   down      its page crashed or failed to load; cell-recovery.js is on it
-//   unknown   the page could not be asked (loading, no answer in time), or the
-//             stream plays in its pop-out window and this copy is suspended
+//   unknown   the page could not be asked (loading, no answer in time)
 //   login     on Twitch's login page: { since, userThere }, else null
 //   platform, onChannel (the page is the one this cell was opened for)
+//   userThere the user is at work in this page: it has the keyboard focus
 //   hidden    the user cannot see this cell right now
 //   appMuted  the app itself silences the cell
 //   offline   the PC knows it has no network
@@ -154,6 +169,7 @@ export function watchPlayback(prev, obs) {
     st.times = null;
     st.seenPlaying = false;
     st.pausedInView = false;
+    st.stoppedUnseen = false;
     st.cutOff = false;
     resetCounters(st);
   }
@@ -189,6 +205,15 @@ export function watchPlayback(prev, obs) {
     st.errorSince = null;
     st.stuckSince = null;
     return st.promptSamples >= PROMPT_SAMPLES ? dead('prompt') : undecided('starting');
+  }
+
+  // The user opened another page in this cell (their settings, another channel)
+  // and is still in it. Loading the channel now would take it away from them,
+  // with whatever they had typed.
+  if (!obs.onChannel && obs.userThere) {
+    st.errorSince = null;
+    st.stuckSince = null;
+    return answer('unknown', { report: null });
   }
 
   const v = s.main;
@@ -229,11 +254,23 @@ export function watchPlayback(prev, obs) {
       return undecided('blocked', { action: obs.appMuted && before ? 'play' : null });
     }
 
+    // Kick's player says nothing about its state, but only a pause from its
+    // controls leaves it paused with its media still attached: one that died
+    // drops to readyState 0.
+    const pausedByUser = s.player === 'paused' || (obs.platform === 'kick' && v.paused && v.rs >= 1);
+    // Paused in plain view before two looks saw it move. One that Chromium
+    // refused to start is still at 0, so this one did play.
+    if (v.paused && !st.seenPlaying) {
+      if (obs.hidden) st.stoppedUnseen = true;
+      else if (pausedByUser && !st.stoppedUnseen && v.t >= MOVED_S) st.seenPlaying = true;
+    }
+
     // Chromium also stops a muted video that was already playing, when its page
-    // goes out of sight (measured on Kick), and its player then looks as if the
-    // user had paused it. Nobody pauses a player they cannot see, so a pause
-    // first seen out there is not the user's. Remembered, because starting it
-    // takes the mute off, and the mute is what gives this away.
+    // goes out of sight (keepMutedPlayingScript in inject.js is there to
+    // prevent it), and its player then looks as if the user had paused it.
+    // Nobody pauses a player they cannot see, so a pause first seen out there is
+    // not the user's. Remembered, because starting it takes the mute off, and
+    // the mute is what gives this away.
     if (v.paused && st.seenPlaying) {
       if (!obs.hidden && !st.cutOff) st.pausedInView = true;
       else if (obs.hidden && v.muted && !st.pausedInView) st.cutOff = true;
@@ -247,10 +284,6 @@ export function watchPlayback(prev, obs) {
       return dead('stalled', { action: reloadIfAllowed() });
     }
 
-    // Kick's player says nothing about its state, but only a pause from its
-    // controls leaves it paused with its media still attached: one that died
-    // drops to readyState 0.
-    const pausedByUser = s.player === 'paused' || (obs.platform === 'kick' && v.paused && v.rs >= 1);
     if (pausedByUser && st.seenPlaying) {
       st.stuckSince = null;
       st.dead = null;
