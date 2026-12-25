@@ -2474,7 +2474,10 @@ async function readYouTubeAuthCookies(ses = session.fromPartition('persist:defau
 }
 
 // What tells one session in the jar from another: the token Twitch and Kick sign
-// in with, the fingerprint of Google's cookies. '' or null for none.
+// in with, the fingerprint of Google's cookies. '' or null for none. Kick sets
+// its other cookies anew on every request; session_token is itself the bearer
+// (kick-user.js). Should Kick ever change that too, a session looks new, and the
+// sign-in window turns re-sync off for one that was there before.
 async function readSessionId(platform) {
   if (platform === 'youtube') return youtubeAuthFingerprint(await readYouTubeAuthCookies());
   if (platform === 'twitch') return readTwitchToken();
@@ -4885,7 +4888,8 @@ async function importKickSession(cookieList, opts = {}) {
   // a real connect, when we still don't have a proper name, when the session
   // was gone at the last look, and now and then on a re-sync, which can swap
   // in another account's session unnoticed.
-  // (Comparing cookie values cannot tell: Kick rotates them on every request.)
+  // (Comparing the cookies cannot tell: Kick sets most of them anew on every
+  // request, and one account can have several tokens.)
   // A re-sync waits for the lookup only AUTO_IMPORT_PROBE_BUDGET_MS, then
   // answers under the name it has; a later answer is applied by
   // applyLateKickName.
