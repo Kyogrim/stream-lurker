@@ -68,13 +68,17 @@ function createJar(now) {
 // youtube(lab), kick(lab): what the probe script finds on that page, or null
 // for a page that did not load. twitch(token, lab): { status, login }.
 // loadMs: how long a page takes to load (the app then settles for 6 s).
+// electron(defaults): more of the fake Electron, laid over what is there.
+// modules: stand-ins for what main.js and main/ require, by the name they
+// require it under. expose: names in main.js to reach as lab.main.<name>.
 function createLab({
   accounts = {}, config: extra = {}, youtube = () => null, kick = () => null, twitch = () => ({ status: 200, login: 'alice' }), loadMs = 2000,
+  electron: more = () => ({}), modules = {}, expose = [],
 } = {}) {
   const clock = createClock();
   const now = () => EPOCH + clock.now;
   const jar = createJar(now);
-  const lab = { clock, jar, log: [], events: [], notes: [], pages: 0, twitchAsked: 0, loadMs, lastSync: null };
+  const lab = { clock, jar, log: [], events: [], notes: [], intervals: [], pages: 0, twitchAsked: 0, loadMs, lastSync: null };
 
   class FakeDate extends Date {
     constructor(...args) { super(...(args.length ? args : [now()])); }
@@ -125,10 +129,13 @@ function createLab({
       },
     },
   });
+  Object.assign(electron, more(electron));
 
   const context = vm.createContext({
     console: { log() {}, warn() {}, error() {} },
-    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: () => 0, clearInterval() {},
+    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, clearInterval() {},
+    setInterval: (fn, ms) => lab.intervals.push({ fn, ms }),
+    Atomics: { wait: () => 'timed-out' }, // sleepSync: no real waiting
     Date: FakeDate, Buffer, URL, URLSearchParams, AbortController, AbortSignal, TextDecoder, TextEncoder, Response,
     process: { on() {}, platform: 'win32', env: {}, argv: [], versions: { chrome: '152.0.0.0' }, exit: (c) => { throw new Error(`exit ${c}`); } },
   });
@@ -138,6 +145,7 @@ function createLab({
     const module = { exports: {} };
     loaded.set(file, module);
     const requireFrom = (id) => {
+      if (Object.hasOwn(modules, id)) return modules[id];
       if (id === 'electron') return electron;
       if (id === 'electron-updater') return { autoUpdater: stub() };
       if (id.endsWith('/cookie-migration')) return { migrateProfileCookies: () => [] };
@@ -156,6 +164,7 @@ function createLab({
     set mainWindow(w) { mainWindow = w; }, set cookieReceiverPort(p) { cookieReceiverPort = p; },
     handleReceiverRequest, checkYouTubeSessionHealth, validateSavedSessions, get autoSync() { return extensionAutoSync; },
     ${optional('checkTwitchSessionHealth')}, ${optional('checkKickSessionHealth')},
+    ${expose.map((name) => `${name},`).join(' ')}
   };`);
 
   const contents = { send: (channel, data) => { if (channel !== 'log-message') lab.events.push({ at: clock.now, channel, ...data }); else lab.log.push(data); } };

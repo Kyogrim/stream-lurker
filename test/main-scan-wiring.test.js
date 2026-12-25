@@ -104,7 +104,7 @@ test('G4.6: watch time is credited only when liveness allows, and sessions end a
   const gate = ticker.indexOf('streamLiveness.credit(key');
   assert.ok(gate > 0 && gate < ticker.indexOf('creditMinute(config.watchTime'));
   assert.ok(ticker.indexOf('if (!verdict.credit) continue;') < ticker.indexOf('updated = true'));
-  assert.match(block('function finalizeSession('), /streamLiveness\.sessionEnd\(key/);
+  assert.match(block('function recordSession('), /streamLiveness\.sessionEnd\(key/);
   assert.match(block('function spawnStreamContainer('), /streamLiveness\.start\(key/);
   const tabs = block("ipcMain.handle('update-active-tabs'");
   assert.match(tabs, /streamLiveness\.forget\(key\)/);

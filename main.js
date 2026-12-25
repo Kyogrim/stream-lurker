@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, Menu, nativeImage, shell, protocol, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, session, dialog, net, Notification, Tray, Menu, nativeImage, shell, protocol, screen, autoUpdater: nativeUpdater } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -68,6 +68,7 @@ const { clipDownloadUrl, clipPageUrl, clipFileName } = require('./main/clip-down
 const { createScheduleSync, shouldStoreSchedule } = require('./main/schedule-sync');
 const { HANG_GRACE_MS, watchForHang } = require('./main/hang-watch');
 const { dashboardRequest } = require('./main/dashboard-window');
+const { createQuitSave } = require('./main/quit-save');
 const { describeUpdateError, updateErrorLogLine } = require('./main/update-error');
 const { fitWindow } = require('./main/window-size');
 
@@ -518,9 +519,11 @@ function saveConfig(newConfig) {
   } catch (err) {
     watchTimeDirty = true;
     lastSaveReason = saveErrorReason(err);
-    // Once per distinct failure, not on every save of the minute timer.
-    if (err.message !== lastSaveError) {
-      lastSaveError = err.message;
+    // Once per distinct failure, not on every save of the minute timer. Told
+    // apart by the reason: while a locked config.json waits to be set aside
+    // (keepUnreadConfig), every message names a new time-stamped file.
+    if (lastSaveReason !== lastSaveError) {
+      lastSaveError = lastSaveReason;
       addLog(`Error saving config: ${err.message}`);
     }
     return false;
@@ -1153,6 +1156,7 @@ function createMainWindow() {
   // the process as soon as the handler returns.
   mainWindow.on('session-end', () => {
     addLog('[System] Windows is ending the session. Saving watch time.');
+    quitSave.neverAsk();
     persistOnExit();
   });
 
@@ -1411,46 +1415,100 @@ function todayKey() {
 // longer than the minutes the ticker credited it, so sleep does not count
 // (see session-stats.js).
 function finalizeSession(key, startMs) {
+  recordSession(key, startMs);
+  sessionMinutes.delete(key);
+}
+
+// The recording half: the session's length so far, without ending it. Does
+// nothing when the records already hold it, so it can run again and again.
+function recordSession(key, startMs) {
   const endMs = streamLiveness.sessionEnd(key, Date.now(), scanIntervalMs(config));
   const ms = sessionLengthMs({ startMs, endMs, creditedMinutes: sessionMinutes.get(key) });
-  sessionMinutes.delete(key);
   if (!config.watchTime || ms < 1000) return;
   if (!config.watchTime.streamerLongestMs) config.watchTime.streamerLongestMs = {};
-  config.watchTime.longestSessionMs = Math.max(config.watchTime.longestSessionMs || 0, ms);
-  config.watchTime.streamerLongestMs[key] = Math.max(config.watchTime.streamerLongestMs[key] || 0, ms);
+  const { longestSessionMs = 0, streamerLongestMs } = config.watchTime;
+  if (longestSessionMs >= ms && streamerLongestMs[key] >= ms) return;
+  config.watchTime.longestSessionMs = Math.max(longestSessionMs || 0, ms);
+  streamerLongestMs[key] = Math.max(streamerLongestMs[key] || 0, ms);
   watchTimeDirty = true;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('watch-time-update', config.watchTime);
   }
 }
 
-// Ends every open session at its real length. Iterates sessionStarts, not
-// activeWindows: the dashboard's 'closed' handler empties activeWindows before
-// before-quit runs. Clearing makes a second call a no-op.
-function finalizeAllSessions() {
+// Every open session's length so far, into the records. Iterates
+// sessionStarts, not activeWindows: the dashboard's 'closed' handler empties
+// activeWindows before before-quit runs.
+function recordOpenSessions() {
   for (const [key, start] of sessionStarts) {
     try {
-      finalizeSession(key, start);
+      recordSession(key, start);
     } catch (err) {
-      reportFatal('finalizeSession', err);
+      reportFatal('recordSession', err);
     }
   }
+}
+
+// Ends every open session at its real length.
+function finalizeAllSessions() {
+  recordOpenSessions();
   sessionStarts.clear();
   sessionMinutes.clear();
+}
+
+// Writes what is not on disk yet, the open sessions included. They are not
+// ended: a quit can still be called off, and the streams play on. True when
+// nothing is left to lose. Running on defaults (configWriteLocked) counts as
+// that: nothing is ever written then, and the user was told so.
+function saveUnsaved() {
+  recordOpenSessions();
+  return !watchTimeDirty || configWriteLocked || saveWithRetry(saveConfig);
 }
 
 // Every way the app ends: quit, update install (electron-updater calls
 // app.quit, so before-quit), and Windows shutdown/sign-out (session-end,
 // where before-quit never fires). Synchronous, save first: the process may be
-// killed right after. Idempotent: the sessions are cleared and a save that
-// lands resets the dirty flag, so a second call only flushes cookies again (or
-// tries a failed save once more).
+// killed right after. Idempotent: a save that lands resets the dirty flag, so
+// a second call only flushes cookies again (or tries a failed save once more).
+// Returns saveUnsaved's answer.
 function persistOnExit() {
   app.isQuitting = true;
-  finalizeAllSessions();
-  if (watchTimeDirty && !configWriteLocked) saveWithRetry(saveConfig);
+  const saved = saveUnsaved();
   flushCookies();
+  return saved;
 }
+
+// The last save before the app closes did not land (see quit-save.js).
+// Asynchronous, like the prompts above. True for Try again, which Esc, the
+// close button and `signal` mean too: they must never cost anything.
+async function askAboutUnsaved({ signal, installing }) {
+  // No quit is running until this is answered: X hides the dashboard, and one
+  // that crashes comes back.
+  app.isQuitting = false;
+  const options = {
+    type: 'warning',
+    title: 'Stream Lurker',
+    message: 'Stream Lurker could not save your settings and watch history.',
+    detail: `Reason: ${lastSaveReason}.\n\n${getConfigPath()}\n\n`
+      + `If you ${installing ? 'install the update' : 'quit'} now, everything that changed since the last save is lost.`,
+    buttons: [installing ? 'Install anyway' : 'Quit anyway', 'Try again'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    signal,
+  };
+  const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : null;
+  const { response } = await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
+  return response === 1;
+}
+
+const quitSave = createQuitSave({
+  persist: persistOnExit,
+  save: saveUnsaved,
+  ask: askAboutUnsaved,
+  quit: () => app.quit(),
+  onError: (err) => reportFatal('quit question', err),
+});
 
 // Build the watch URL for a stream (fallback for pop-out windows when the
 // renderer can't supply the webview's current URL).
@@ -2080,8 +2138,9 @@ function startRuntime() {
   setInterval(() => {
     // Nothing is ever written then, and the user was asked about it at startup.
     if (configWriteLocked) return;
-    // With nothing waiting, the last save landed.
-    if (saveAlarm(!watchTimeDirty || saveConfig())) warnSavesFailing();
+    // With nothing waiting, the last save landed. A quit that waits for an
+    // answer about this very failure needs no second box.
+    if (saveAlarm(!watchTimeDirty || saveConfig()) && !quitSave.asking) warnSavesFailing();
   }, 60000);
 
   // Periodically flush the cookie store to disk. Google rotates its session
@@ -2096,8 +2155,9 @@ function startRuntime() {
   });
 }
 
-// Final save of open sessions and pending watch time (see persistOnExit).
-app.on('before-quit', () => persistOnExit());
+// Final save of open sessions and pending watch time (see persistOnExit), and
+// the question when it does not land (see quit-save.js).
+app.on('before-quit', (event) => quitSave.beforeQuit(event));
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
@@ -4009,9 +4069,23 @@ ipcMain.handle('download-update', async () => {
   }
 });
 
-ipcMain.handle('install-update', () => {
-  // Quit and install. isSilent=false shows the installer UI; isForceRunAfter=true relaunches the app.
-  autoUpdater.quitAndInstall(false, true);
+// electron-updater says this once the installer is running, right before it
+// calls app.quit().
+nativeUpdater.on('before-quit-for-update', () => quitSave.neverAsk());
+
+let installWaiting = false;
+ipcMain.handle('install-update', async () => {
+  // A second click while the first waits for an answer: electron-updater would
+  // forget that the installer runs already, and start another one on exit.
+  if (installWaiting) return { ok: true };
+  installWaiting = true;
+  try {
+    await quitSave.beforeInstall();
+    // Quit and install. isSilent=false shows the installer UI; isForceRunAfter=true relaunches the app.
+    autoUpdater.quitAndInstall(false, true);
+  } finally {
+    installWaiting = false;
+  }
   return { ok: true };
 });
 
