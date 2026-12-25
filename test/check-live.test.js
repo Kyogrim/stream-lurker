@@ -105,7 +105,7 @@ test('the in-app half waits for the dashboard itself, not for the first app:// p
   // On a new profile, which every run has, migrateFileOriginStorage opens a
   // hidden page of the same origin first. The run picked that one, and died
   // with it.
-  const src = fs.readFileSync(path.join(REPO, 'scripts', 'check-live.app.js'), 'utf8');
+  const src = fs.readFileSync(path.join(REPO, 'scripts', 'check-live.app.js'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(src, /w\.getURL\(\) === DASHBOARD_URL/);
   assert.doesNotMatch(src, /startsWith\('app:/);
 });
