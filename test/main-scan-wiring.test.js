@@ -101,13 +101,36 @@ test('r4-3: dropped streamer entries reach the activity log through the capped h
 test('G4.6: watch time is credited only when liveness allows, and sessions end at the last confirmation', () => {
   const ticker = block('function startWatchTimeTracking(');
   const gate = ticker.indexOf('streamLiveness.credit(key');
-  assert.ok(gate > 0 && gate < ticker.indexOf('config.watchTime.streamers[streamerKey] ='));
+  assert.ok(gate > 0 && gate < ticker.indexOf('creditMinute(config.watchTime'));
   assert.ok(ticker.indexOf('if (!verdict.credit) continue;') < ticker.indexOf('updated = true'));
   assert.match(block('function finalizeSession('), /streamLiveness\.sessionEnd\(key/);
   assert.match(block('function spawnStreamContainer('), /streamLiveness\.start\(key/);
   const tabs = block("ipcMain.handle('update-active-tabs'");
   assert.match(tabs, /streamLiveness\.forget\(key\)/);
   assert.match(tabs, /if \(!activeWindows\.has\(t\)\) streamLiveness\.start\(t/);
+});
+
+test('findings 15 and 42: a live stream still has to be playing, and one call books the minute', () => {
+  const ticker = block('function startWatchTimeTracking(');
+  const order = [
+    'if (!verdict.credit) continue;',
+    'playbackCredit.credit(key, now)',
+    'if (!player.credit) continue;',
+    'creditMinute(config.watchTime, `${platform}:${username}`, now)',
+    'sessionMinutes.set(key, sessionMinutes.get(key) + 1)',
+    'updated = true',
+  ].map(s => ticker.indexOf(s));
+  assert.ok(order.every(i => i > 0), order.join());
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'the session and daily minutes follow the same skip');
+  // Lurk Stats' "Last Lurked" comes from creditMinute with the total.
+  assert.doesNotMatch(ticker, /watchTime\.(streamers|platforms|streamerLastSeen)\[/);
+  // A key starts and ends with a clean slate.
+  assert.match(block('function spawnStreamContainer('), /playbackCredit\.forget\(key\)/);
+  assert.match(block("ipcMain.handle('update-active-tabs'"), /playbackCredit\.forget\(key\)/);
+  // The dashboard's word counts only for a cell main knows to be open.
+  const report = block("ipcMain.handle('report-playback'");
+  assert.match(report, /playbackCredit\.report\(reports, Date\.now\(\), \(key\) => activeWindows\.has\(key\)\)/);
+  assert.match(report, /r\.state === 'login'\)\) onTwitchLoginPage\(\)/);
 });
 
 test('issue-2: a scan that throws counts as a finished scan that confirmed nothing', () => {

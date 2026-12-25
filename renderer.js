@@ -14,6 +14,7 @@ import {
   setCellPoppedOut,
   refreshGridCellMeta,
   syncActiveTabs,
+  startPlaybackWatch,
 } from './src/multi-lurk.js';
 import { setupLiveNow, renderLiveNow } from './src/live-now.js';
 import { setupOnboarding, maybeShowOnboarding } from './src/onboarding.js';
@@ -402,6 +403,7 @@ async function init() {
   initStep('Restoring open streams', restoreOpenStreamTabs);
   initStep('Live Now count', renderLiveNow);
   initStep('Points poller', startPointsPoller);
+  initStep('Playback watch', startPlaybackWatch);
   initStep('Clips', initClipsManager);
   console.log('Dashboard initialization completed fully!');
 

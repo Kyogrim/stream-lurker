@@ -1,10 +1,12 @@
 // Stream-cell lifecycle in the Multi-Lurk grid, run against the real renderer
 // modules on the fake DOM from renderer-fake-dom.js:
-//   F15  a crashed or failed-to-load cell is reloaded with capped backoff and
-//        closed through the close button's path when that fails (contract C6);
-//        never a popped-out stream's pop-out window (r2-9), and a page that
-//        is back before the 'online' event (r2-10) or its pending reload
-//        (r4-1) is left alone
+//   F15  a crashed or failed-to-load cell is reloaded with capped backoff
+//        (contract C6). A crash loop closes it through the close button's path;
+//        never a popped-out stream's pop-out window (r2-9), and never for a
+//        page that will not load (cells#1). A page that is back before the
+//        'online' event (r2-10) or its pending reload (r4-1) is left alone
+//   Playback watch: a page that is fine with a player that is dead (findings
+//        1, 15, 16 and 22, cells#2, ui#4)
 //   F90  mute and ghost state survive a reload
 //   F42  "Need Alt+T" never steals focus and is acted on once per page
 //   F88  main closing a stream doesn't move a user off a static tab
@@ -56,7 +58,7 @@ doc.hasFocus = () => doc.focused;
 globalThis.document = doc;
 
 const api = { calls: [] };
-for (const name of ['updateActiveTabs', 'closeStreamContainer', 'saveConfig', 'openExternal', 'popoutStream']) {
+for (const name of ['updateActiveTabs', 'closeStreamContainer', 'saveConfig', 'openExternal', 'popoutStream', 'reportPlayback']) {
   api[name] = (...args) => { api.calls.push([name, ...args]); return Promise.resolve(true); };
 }
 const windowListeners = {};
@@ -79,7 +81,10 @@ function stubWebview(wv, url) {
   wv.getURL = () => wv.url;
   wv.setAudioMuted = m => { wv.muted = m; wv.log.push(['setAudioMuted', m]); };
   wv.isAudioMuted = () => wv.muted;
-  wv.executeJavaScript = code => { wv.log.push(['exec', code]); return Promise.resolve(); };
+  // `sample` is what the page answers the playback probe with.
+  wv.executeJavaScript = code => { wv.log.push(['exec', code]); return Promise.resolve(code === inject.playbackProbeScript ? wv.sample : undefined); };
+  wv.isCrashed = () => false;
+  wv.isLoadingMainFrame = () => false;
   wv.reload = () => wv.log.push(['reload']);
   wv.loadURL = u => { wv.log.push(['loadURL', u]); return Promise.resolve(); };
   wv.sendInputEvent = ev => wv.log.push(['input', ev.type]);
@@ -108,6 +113,7 @@ function reset() {
   api.calls.length = 0;
   consoleEl.children = [];
   online = true;
+  doc.visibilityState = 'visible';
   doc.activeElement = doc.body;
   doc.focused = true;
   state.currentConfig = { streamers: [], disabledAutoQuality: {}, watchTime: { streamers: {} }, defaultQuality: '160p' };
@@ -191,21 +197,68 @@ test('F15: a crashed cell reloads after 5 s and clears once a platform page load
   assert.equal(callsOf('closeStreamContainer').length, 0);
 });
 
-test('F15: a recovery reload that never finishes still counts, and the cell is eventually closed', async (t) => {
+test('cells#1 policy: a page that will not load is retried for good, only a crash loop gives up', () => {
+  const plan = recovery.planCellRecovery;
+  const three = [T0, T0 + 1, T0 + 2];
+  const load = plan(three, T0 + 10, { kind: 'load', crashReloads: [] });
+  assert.deepEqual([load.action, load.delayMs], ['reload', 120000]);
+  assert.equal(plan(three, T0 + 10, { kind: 'load' }).action, 'reload', 'whatever came before it');
+  assert.equal(plan(three, T0 + 10, { kind: 'crash', crashReloads: three }).action, 'give-up');
+  // A crash after an outage: the retries the outage used are not crashes.
+  const after = plan(three, T0 + 10, { kind: 'crash', crashReloads: [T0 + 2] });
+  assert.deepEqual([after.action, after.attempt, after.delayMs], ['reload', 2, 120000]);
+});
+
+test('F15: a recovery reload that never finishes still counts, and is tried again for as long as it takes', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
   reset();
   const { cell, wv } = openCell('twitch', 'stalls');
   await wv.dispatch('render-process-gone', { details: { reason: 'crashed' } });
   // Each recovery load starts and then goes silent: no failure, no dom-ready,
   // no did-finish-load (a cancelled navigation, a stalled request).
-  for (const delay of [5000, 30000, 120000]) {
+  for (const delay of [5000, 30000, 120000, 120000, 120000]) {
     t.mock.timers.tick(delay);
     await wv.dispatch('did-start-loading');
     t.mock.timers.tick(60 * 1000);
   }
-  assert.equal(count(wv, 'reload'), 3, 'every silent attempt led to the next one');
-  assert.deepEqual(callsOf('closeStreamContainer'), [['closeStreamContainer', 'twitch', 'stalls']]);
+  assert.equal(count(wv, 'reload'), 5, 'every silent attempt led to the next one');
+  assert.equal(callsOf('closeStreamContainer').length, 0);
   assert.equal(cell.dataset.crashed, 'true');
+});
+
+test('cells#1: an outage of hours never closes the cell, and does not fill the log', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('twitch', 'router');
+  const refused = async () => {
+    await wv.dispatch('did-start-loading');
+    await wv.dispatch('did-fail-load', { isMainFrame: true, errorCode: -324, errorDescription: 'ERR_EMPTY_RESPONSE', validatedURL: wv.url });
+  };
+  await refused();
+  for (let s = 0, seen = 0; s < 3 * 60 * 60; s += 5) {
+    t.mock.timers.tick(5000);
+    if (count(wv, 'reload') > seen) { seen = count(wv, 'reload'); await refused(); }
+  }
+  assert.equal(callsOf('closeStreamContainer').length, 0);
+  assert.equal(cell.dataset.crashed, 'true');
+  const tries = count(wv, 'reload');
+  assert.ok(tries >= 85 && tries <= 95, `${tries} tries in 3 h`);
+  const lines = logs().filter(l => /router/.test(l) && /ERR_EMPTY_RESPONSE/.test(l));
+  assert.match(lines[0], /Reloading in 5s \(attempt 1\)/);
+  assert.match(lines[2], /Reloading in 120s \(attempt 3\)/);
+  assert.match(lines[3], /Still down after \d+ attempts; trying again every 120s until it loads/);
+  assert.ok(lines.length <= 3 + 18, `${lines.length} lines in 3 h`);
+
+  // The network is back: the next try brings it up.
+  t.mock.timers.tick(120000);
+  await wv.dispatch('did-start-loading');
+  await wv.dispatch('did-finish-load');
+  assert.equal(cell.dataset.crashed, undefined);
+  assert.match(logs().at(-1), /router \(TWITCH\) recovered/);
+  // A crash after all that is the first crash, not the fourth failure.
+  await wv.dispatch('render-process-gone', { details: { reason: 'crashed' } });
+  assert.match(logs().at(-1), /attempt 1\/3/);
+  assert.equal(callsOf('closeStreamContainer').length, 0);
 });
 
 test('F15: a cell that died off the platform recovers by loading its stream, not by reloading that page', async (t) => {
@@ -266,6 +319,8 @@ test('F15: reloads older than 10 minutes stop counting', async (t) => {
   for (const delay of [5000, 30000, 120000]) {
     await wv.dispatch('render-process-gone', { details: { reason: 'oom' } });
     t.mock.timers.tick(delay);
+    await wv.dispatch('did-start-loading');
+    await wv.dispatch('did-finish-load');
   }
   t.mock.timers.tick(11 * 60 * 1000);
   await wv.dispatch('render-process-gone', { details: { reason: 'oom' } });
@@ -349,7 +404,7 @@ test('F15: a page back by another route cancels the pending recovery reload', as
   // The recovery reload fails too: the second one is 30 s out.
   await wv.dispatch('did-start-loading');
   await wv.dispatch('did-fail-load', { isMainFrame: true, errorCode: -105, errorDescription: 'ERR_NAME_NOT_RESOLVED', validatedURL: wv.url });
-  assert.match(logs().at(-1), /Reloading in 30s \(attempt 2\/3\)/);
+  assert.match(logs().at(-1), /Reloading in 30s \(attempt 2\)/);
 
   // An extension install makes main reload every cell, and this one comes up.
   ml.reloadAllStreamContainers();
@@ -415,7 +470,7 @@ test('F15: offline, recovery waits for the network instead of burning attempts',
   online = true;
   windowListeners.online.slice().forEach(fn => fn());
   assert.equal(windowListeners.online.length, 0);
-  assert.match(logs().at(-1), /attempt 1\/3/);
+  assert.match(logs().at(-1), /attempt 1\)/);
   t.mock.timers.tick(5000);
   assert.equal(count(wv, 'reload'), 1);
 });
@@ -461,7 +516,7 @@ test('r2-10: a page back before the network event is not reloaded by it', async 
   await wv.dispatch('did-fail-load', { isMainFrame: true, errorCode: -106 });
   online = true;
   windowListeners.online.slice().forEach(fn => fn());
-  assert.match(logs().at(-1), /attempt 1\/3/);
+  assert.match(logs().at(-1), /attempt 1\)/);
   t.mock.timers.tick(5000);
   assert.equal(count(wv, 'reload'), 2);
 });
@@ -530,7 +585,7 @@ test('r2-9: closing the pop-out of a healthy stream reloads nothing', async (t) 
   ml.setCellPoppedOut('kick', 'nobody', false);
 });
 
-test('F15: a reload click on a dead cell whose load goes silent still ends in recovery or a close', async (t) => {
+test('F15: a reload click on a dead cell whose load goes silent is still followed up, and never closes it', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
   reset();
   const { cell, wv } = openCell('twitch', 'clicked');
@@ -543,7 +598,7 @@ test('F15: a reload click on a dead cell whose load goes silent still ends in re
     await wv.dispatch('did-start-loading');
   }
   assert.ok(count(wv, 'reload') >= 2, 'the silent click led to automatic attempts');
-  assert.deepEqual(callsOf('closeStreamContainer'), [['closeStreamContainer', 'twitch', 'clicked']], 'and finally to the close path');
+  assert.equal(callsOf('closeStreamContainer').length, 0);
 });
 
 test('F15: a reload click on a cell that died off the platform loads its stream', async (t) => {
@@ -904,4 +959,327 @@ test('F49: a dashed username shows its own cell, not a prefix match', async () =
   tabs.switchTab('stream-kick-some');
   assert.deepEqual(maximized(), ['grid-cell-kick-some']);
   assert.equal(activeTab(), 'tab-multi-lurk');
+});
+
+// ── Playback watch (rules in renderer-playback-watch.test.js) ───────────────
+
+const loadsOf = wv => wv.log.filter(e => e[0] === 'loadURL').map(e => e[1]);
+const reportsFor = key => callsOf('reportPlayback').flatMap(c => c[1]).filter(r => r.key === key).map(r => r.state);
+
+// A probe answer for one <video>.
+let docId = 0;
+function player(video = {}, extra = {}) {
+  const v = { t: 0, rs: 4, paused: false, ended: false, muted: false, ahead: 3, ...video };
+  return { doc: docId, pageHidden: false, videos: [v], main: v, player: 'playing', gate: false, prompt: false, ytError: false, ...extra };
+}
+const GATE = () => player({ rs: 0, paused: true, ahead: 0 }, { gate: true });
+
+// `ms` of the app's 15 s polls. `each` runs before every one.
+async function watchFor(t, ms, each = () => {}) {
+  for (let at = 0; at < ms; at += 15000) {
+    t.mock.timers.tick(15000);
+    each();
+    await ml.pollPlayback();
+  }
+}
+const playing = wv => { let s = 100; return () => { s += 15; wv.sample = player({ t: s }); }; };
+
+test('finding 1: a dead player gets one reload and says when it plays again; a healthy cell gets nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('twitch', 'gated');
+  const { wv: fine } = openCell('twitch', 'fine');
+  const runA = playing(wv);
+  const runB = playing(fine);
+  await watchFor(t, 60000, () => { runA(); runB(); });
+  assert.deepEqual([...new Set(reportsFor('twitch:gated'))], ['starting', 'playing']);
+
+  // No event of any kind says that this player gave up.
+  await watchFor(t, 60000, () => { wv.sample = GATE(); runB(); });
+  assert.equal(count(wv, 'reload'), 1);
+  assert.equal(cell.dataset.crashed, 'true', 'under the "Reconnecting" overlay while it loads');
+  assert.match(logs().at(-1), /gated \(TWITCH\): the player stopped with an error\. Loading the stream again\./);
+  assert.equal(reportsFor('twitch:gated').at(-1), 'error');
+
+  await wv.dispatch('did-start-loading');
+  await wv.dispatch('dom-ready');
+  await wv.dispatch('did-finish-load');
+  assert.equal(cell.dataset.crashed, undefined);
+  assert.ok(!logs().some(l => /recovered/.test(l)), 'a page that loads is not yet a stream that plays');
+  docId += 1;
+  await watchFor(t, 60000, () => { runA(); runB(); });
+  assert.equal(logs().filter(l => /gated \(TWITCH\) is playing again/.test(l)).length, 1);
+  assert.equal(reportsFor('twitch:gated').at(-1), 'playing');
+
+  assert.equal(count(wv, 'reload'), 1);
+  assert.equal(count(fine, 'reload') + loadsOf(fine).length, 0);
+  assert.equal(callsOf('closeStreamContainer').length, 0);
+});
+
+test('finding 1: a player that stays dead for hours costs few reloads and never the cell', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { wv } = openCell('twitch', 'hopeless');
+  let seen = 0;
+  for (let i = 0; i < 8 * 60 * 4; i++) {
+    t.mock.timers.tick(15000);
+    wv.sample = GATE();
+    await ml.pollPlayback();
+    if (count(wv, 'reload') > seen) {
+      seen = count(wv, 'reload');
+      docId += 1;
+      await wv.dispatch('did-start-loading');
+      await wv.dispatch('did-finish-load');
+    }
+  }
+  assert.ok(seen >= 15 && seen <= 18, `${seen} reloads in 8 h`);
+  assert.equal(callsOf('closeStreamContainer').length, 0);
+});
+
+test('finding 1: a reload for a dead player that fails to load goes on as a load failure', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('twitch', 'outage');
+  await watchFor(t, 60000, playing(wv));
+  await watchFor(t, 60000, () => { wv.sample = GATE(); });
+  assert.equal(count(wv, 'reload'), 1);
+  for (const delay of [5000, 30000, 120000, 120000, 120000]) {
+    await wv.dispatch('did-start-loading');
+    await wv.dispatch('did-fail-load', { isMainFrame: true, errorCode: -324, errorDescription: 'ERR_EMPTY_RESPONSE', validatedURL: wv.url });
+    await ml.pollPlayback(); // the error page is never asked anything
+    t.mock.timers.tick(delay);
+  }
+  assert.equal(count(wv, 'reload'), 6);
+  assert.equal(cell.dataset.crashed, 'true');
+  assert.equal(reportsFor('twitch:outage').at(-1), 'error');
+  assert.equal(callsOf('closeStreamContainer').length, 0);
+});
+
+test('findings 1 and 22: anywhere but on its channel a cell loads its stream, by hand and by itself', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  for (const url of ['https://www.twitch.tv/login?client_id=x', 'https://id.twitch.tv/oauth2/authorize?x=1', 'https://www.twitch.tv/raided']) {
+    reset();
+    const { cell, wv } = openCell('twitch', 'astray');
+    wv.url = url;
+    await cell.querySelector('.reload-btn').dispatch('click');
+    assert.deepEqual([count(wv, 'reload'), loadsOf(wv)], [0, ['https://www.twitch.tv/astray']], `button, ${url}`);
+    await wv.dispatch('render-process-gone', { details: { reason: 'crashed' } });
+    t.mock.timers.tick(5000);
+    assert.deepEqual([count(wv, 'reload'), loadsOf(wv).length], [0, 2], `recovery, ${url}`);
+  }
+  // On its own page it reloads, whatever the case, slash or query.
+  for (const url of ['https://www.twitch.tv/astray', 'https://twitch.tv/Astray/?referrer=raid#x']) {
+    reset();
+    const { cell, wv } = openCell('twitch', 'astray', url);
+    await cell.querySelector('.reload-btn').dispatch('click');
+    assert.deepEqual([count(wv, 'reload'), loadsOf(wv)], [1, []], url);
+  }
+});
+
+test('cells: a page is started afresh in the tray, where a reload would never play', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('kick', 'tray');
+  const { cell: other, wv: healthy } = openCell('twitch', 'steady');
+  const attached = [];
+  const container = wv.parentNode;
+  const append = container.appendChild;
+  container.appendChild = (el) => { attached.push([el === wv, el.getAttribute('src'), el.isConnected]); return append.call(container, el); };
+  await watchFor(t, 60000, playing(wv));
+
+  doc.visibilityState = 'hidden';
+  await watchFor(t, 60000, () => { wv.sample = player({ rs: 0, paused: true, ahead: 0 }, { player: null, pageHidden: true }); });
+  assert.deepEqual(attached, [[true, 'https://kick.com/tray', false]], 'the same element, taken out and put back');
+  assert.equal(cell.querySelector('webview'), wv);
+  assert.deepEqual([count(wv, 'reload'), loadsOf(wv)], [0, []]);
+  assert.equal(other.querySelector('webview'), healthy);
+
+  // An extension change reloads every cell, with the window away as well.
+  ml.reloadAllStreamContainers();
+  assert.equal(attached.length, 2);
+  assert.deepEqual([count(wv, 'reload'), count(healthy, 'reload')], [0, 0]);
+  assert.equal(healthy.isConnected, true);
+});
+
+test('finding 22: Twitch\'s login page is left after 10 s, once in 10 minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { wv } = openCell('twitch', 'expired');
+  const goTo = async (url) => { wv.url = url; await wv.dispatch('did-navigate', { url }); };
+
+  // A sign-in passes through in a second.
+  await goTo('https://id.twitch.tv/oauth2/authorize?x=1');
+  t.mock.timers.tick(1000);
+  await goTo('https://www.twitch.tv/expired');
+  t.mock.timers.tick(60000);
+  assert.deepEqual(loadsOf(wv), []);
+
+  // From one login page to the other is still one visit.
+  await goTo('https://id.twitch.tv/oauth2/authorize?x=1');
+  t.mock.timers.tick(4000);
+  await goTo('https://www.twitch.tv/login');
+  t.mock.timers.tick(5999);
+  assert.deepEqual(loadsOf(wv), []);
+  t.mock.timers.tick(1);
+  assert.deepEqual([count(wv, 'reload'), loadsOf(wv)], [0, ['https://www.twitch.tv/expired']]);
+  assert.match(logs().at(-1), /expired \(TWITCH\): Twitch is showing its login page\. Loading the stream again\./);
+  assert.deepEqual(reportsFor('twitch:expired'), ['login'], 'main hears of it at once');
+
+  // Sent straight back there: no second load for ten minutes.
+  await wv.dispatch('did-finish-load');
+  await goTo('https://www.twitch.tv/login');
+  await watchFor(t, 9 * 60000);
+  assert.equal(loadsOf(wv).length, 1);
+  await watchFor(t, 2 * 60000);
+  assert.equal(loadsOf(wv).length, 2);
+});
+
+test('finding 22: a user signing in inside the cell is not pulled away', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { wv } = openCell('twitch', 'typing');
+  wv.url = 'https://www.twitch.tv/login';
+  doc.activeElement = wv;
+  await wv.dispatch('did-navigate', { url: wv.url });
+  await watchFor(t, 60 * 60000);
+  assert.deepEqual(loadsOf(wv), [], 'focus in the cell, window in front');
+  // Off to a password manager: ten minutes, counted from the login page.
+  reset();
+  const { wv: away } = openCell('twitch', 'away');
+  away.url = 'https://www.twitch.tv/login';
+  doc.activeElement = away;
+  doc.focused = false;
+  await away.dispatch('did-navigate', { url: away.url });
+  await watchFor(t, 9 * 60000);
+  assert.deepEqual(loadsOf(away), []);
+  await watchFor(t, 2 * 60000);
+  assert.equal(loadsOf(away).length, 1);
+});
+
+test('finding 22: closing a cell on the login page cancels the wait', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { wv } = openCell('twitch', 'closing');
+  wv.url = 'https://www.twitch.tv/login';
+  await wv.dispatch('did-navigate', { url: wv.url });
+  ml.removeStreamTab('twitch', 'closing');
+  t.mock.timers.tick(60000);
+  assert.deepEqual(loadsOf(wv), []);
+  assert.equal(callsOf('reportPlayback').length, 0);
+});
+
+test('finding 16: a content prompt marks the cell and its sidebar tab, says so once, and is left to the user', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('kick', 'mature');
+  const tab = doc.querySelector('[data-tab="stream-kick-mature"]');
+  const badge = cell.querySelector('.stream-cell-needs-click');
+  assert.equal(badge.textContent, 'Needs a click');
+  const prompt = () => { wv.sample = player({ rs: 1, paused: true, ahead: 0 }, { player: null, prompt: true }); };
+
+  await watchFor(t, 60 * 60000, prompt);
+  assert.deepEqual([cell.dataset.needsClick, tab.dataset.needsClick], ['true', 'true']);
+  assert.match(tab.title, /mature is waiting on a content prompt/);
+  assert.equal(logs().filter(l => l === '[Lurk] mature (KICK) is waiting on a content prompt. Open the cell and answer it.').length, 1);
+  assert.deepEqual([count(wv, 'reload'), loadsOf(wv), count(wv, 'input')], [0, [], 0]);
+  assert.ok(wv.log.every(e => e[0] !== 'exec' || e[1] === inject.playbackProbeScript), 'nothing is run in the page but the probe');
+  assert.equal(reportsFor('kick:mature').at(-1), 'prompt');
+
+  // Ghosted, the page takes no clicks, and the badge says what to do.
+  assert.doesNotMatch(badge.title, /Ghost Mode/);
+  await cell.querySelector('.ghost-mode-btn').dispatch('click');
+  assert.match(badge.title, /Turn Ghost Mode off/);
+  await cell.querySelector('.ghost-mode-btn').dispatch('click');
+  assert.doesNotMatch(badge.title, /Ghost Mode/);
+
+  await watchFor(t, 30000, playing(wv));
+  assert.deepEqual([cell.dataset.needsClick, tab.dataset.needsClick], [undefined, undefined]);
+  assert.equal(tab.title, 'Watch mature on KICK');
+});
+
+test('finding 1: a popped-out, hung or loading cell is not judged', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('twitch', 'floating');
+  await cell.querySelector('.popout-btn').dispatch('click');
+  await watchFor(t, 60 * 60000, () => { wv.sample = GATE(); });
+  const { wv: busy } = openCell('twitch', 'busy');
+  busy.isLoadingMainFrame = () => true;
+  await watchFor(t, 60 * 60000, () => { busy.sample = GATE(); });
+  assert.deepEqual([count(wv, 'reload'), count(busy, 'reload')], [0, 0]);
+  assert.equal(callsOf('reportPlayback').length, 0);
+});
+
+test('finding 15: a page that answers nonsense does not cost the other cells their report', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { wv: odd } = openCell('twitch', 'odd');
+  const { wv: fine } = openCell('twitch', 'fine');
+  const error = console.error;
+  console.error = () => {};
+  try {
+    await watchFor(t, 60000, () => { odd.sample = { videos: [null] }; fine.sample = GATE(); });
+  } finally { console.error = error; }
+  assert.deepEqual([reportsFor('twitch:odd').length, reportsFor('twitch:fine').at(-1)], [0, 'error']);
+});
+
+test('cells#2: a muted player that cannot start out of sight is started while the app has the cell silent', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('kick', 'ghosted');
+  tabs.switchTab('multi-lurk');
+  await cell.querySelector('.ghost-mode-btn').dispatch('click');
+  const started = () => wv.log.filter(e => e[0] === 'exec' && e[1] === inject.startPlaybackScript).length;
+  const blocked = () => { wv.sample = player({ paused: true, muted: true, ahead: 0 }, { player: null }); };
+  await watchFor(t, 30000, blocked);
+  assert.equal(started(), 1);
+  // On screen and silenced by nobody but the page: its mute is the user's.
+  await cell.querySelector('.ghost-mode-btn').dispatch('click');
+  await cell.querySelector('.mute-btn').dispatch('click');
+  tabs.switchTab('dashboard');
+  await watchFor(t, 60000, blocked);
+  assert.equal(started(), 1);
+});
+
+test('ui#4: going to the tray hides a ghosted Kick cell once more, and no other', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: T0 });
+  reset();
+  const { cell, wv } = openCell('kick', 'ghost');
+  const { wv: plain } = openCell('kick', 'plain');
+  // Hidden once more, a player that is muted on its own page stops for good.
+  const { cell: mutedCell, wv: muted } = openCell('kick', 'muted');
+  const { cell: twitchCell, wv: twitch } = openCell('twitch', 'ghost');
+  for (const c of [cell, mutedCell, twitchCell]) await c.querySelector('.ghost-mode-btn').dispatch('click');
+  for (const el of [wv, plain, twitch]) el.sample = player({ t: 100 });
+  muted.sample = player({ t: 100, muted: true });
+  await ml.pollPlayback();
+  // Not asked yet, so not known: left alone too.
+  const { cell: newCell, wv: unasked } = openCell('kick', 'unasked');
+  await newCell.querySelector('.ghost-mode-btn').dispatch('click');
+  const steps = [];
+  for (const [name, el] of [['ghost', wv], ['plain', plain], ['muted', muted], ['twitch', twitch], ['unasked', unasked]]) {
+    el.style.setProperty = (...args) => steps.push([name, 'set', ...args]);
+    el.style.removeProperty = (...args) => steps.push([name, 'remove', ...args]);
+  }
+  globalThis.getComputedStyle = () => { steps.push('layout'); return {}; };
+  const listeners = {};
+  const original = doc.addEventListener;
+  doc.addEventListener = (type, fn) => { listeners[type] = fn; };
+  ml.startPlaybackWatch();
+  doc.addEventListener = original;
+
+  listeners.visibilitychange();
+  assert.deepEqual(steps, [], 'not while the window is on screen');
+  doc.visibilityState = 'hidden';
+  listeners.visibilitychange();
+  // Without a layout pass between them the two would cancel out.
+  assert.deepEqual(steps, [
+    ['ghost', 'set', 'visibility', 'visible', 'important'], 'layout',
+    ['ghost', 'remove', 'visibility'], 'layout',
+  ]);
+
+  // The same call started the 15 s poll.
+  wv.log.length = 0;
+  t.mock.timers.tick(15000);
+  assert.equal(wv.log.filter(e => e[0] === 'exec' && e[1] === inject.playbackProbeScript).length, 1);
 });

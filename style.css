@@ -2461,7 +2461,7 @@ webview:-webkit-full-screen {
   border-color: #00ff88 !important;
 }
 
-/* Ghost Mode (Video Decoding Suspension) styles */
+/* Ghost Mode: hides the video, the stream keeps running */
 .ghost-mode-btn {
   transition: all 0.2s ease;
 }
@@ -2492,7 +2492,7 @@ webview:-webkit-full-screen {
 }
 
 .stream-grid-cell[data-ghost-mode="true"] .stream-cell-webview-container::after {
-  content: '👻 GHOST MODE ACTIVE (Video Suspended)';
+  content: '👻 GHOST MODE (picture off, stream still running)';
   position: absolute;
   top: 0;
   left: 0;
@@ -2527,6 +2527,47 @@ webview:-webkit-full-screen {
   font-weight: 500;
   letter-spacing: 1px;
   z-index: 5;
+}
+
+/* A page waiting for an answer (age or content prompt) before it plays. The
+   mark goes in the header and on the sidebar tab, never over the page: that is
+   where the user has to click. */
+.stream-cell-needs-click {
+  display: none;
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid hsla(38, 92%, 50%, 0.45);
+  border-radius: 10px;
+  background-color: hsla(38, 92%, 50%, 0.12);
+  color: hsl(38, 92%, 60%);
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.stream-grid-cell[data-needs-click="true"] .stream-cell-needs-click {
+  display: inline-block;
+}
+
+/* The badge needs the room; whose prompt it is matters more than the totals. */
+.stream-grid-cell[data-needs-click="true"] .stream-cell-meta {
+  display: none;
+}
+
+.stream-tab-btn[data-needs-click="true"] .platform-badge {
+  position: relative;
+}
+
+.stream-tab-btn[data-needs-click="true"] .platform-badge::after {
+  content: '';
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: hsl(38, 92%, 55%);
+  box-shadow: 0 0 0 2px var(--bg-sidebar);
 }
 
 /* Specialized styling for reload and move actions in cell headers */
