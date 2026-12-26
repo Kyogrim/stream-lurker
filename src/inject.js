@@ -1082,7 +1082,11 @@ export const noteUserScript = `
 
     // The focus alone says little: it stays in a page for hours after a click on
     // its volume. Opening the page counts as the first act.
-    const act = function(e) { if (e.isTrusted) window.__userActedAt = Date.now(); };
+    const act = function(e) {
+      if (!e.isTrusted) return;
+      window.__userActedAt = Date.now();
+      if (e.type !== 'wheel') window.__userClickedAt = Date.now();
+    };
     window.__userActedAt = Date.now();
     ['pointerdown', 'keydown', 'wheel'].forEach(function(type) {
       document.addEventListener(type, act, { capture: true, passive: true });
@@ -1137,6 +1141,110 @@ export const keepMutedPlayingScript = `
     // Media events do not bubble; on the way down the document sees them all.
     document.addEventListener('playing', function(e) { keep(e.target); }, true);
     document.querySelectorAll('video').forEach(keep);
+  })();
+`;
+
+// Gives a small YouTube pop-out its picture back. The grid switches theater on,
+// YouTube keeps that choice for all its pages, and in theater the live chat
+// stands beside the video, 402 px wide in any window: at the size a pop-out
+// opens at, the video was 207x116 (measured). So where the chat beside the
+// player is wider than it, the chat's own X is pressed; that made it 427x240.
+//
+// Once per video, and never against the user: the "Live chat" card under the
+// video opens the chat again, and this window then keeps it until they close
+// it. That is remembered for when the app loads the page again, because YouTube
+// opens most pages with their chat. Main runs this in pop-outs only
+// (main/popout-watch.js).
+//
+// Gives a promise of what came of it first: 'closed', 'stuck' (it would not
+// close) or '' (there is room for both, or the user wants the chat). Until one
+// of them is so, it stays open.
+export const closeWideChatScript = `
+  (function() {
+    if (window.__wideChatWatched || !/(^|\\.)youtube\\.com$/.test(location.hostname)) return '';
+    window.__wideChatWatched = true;
+    const KEY = '__chatReopened';
+    let theirs = false;
+    try { theirs = sessionStorage.getItem(KEY) === '1'; } catch(e) {}
+    const keep = function(yes) {
+      theirs = yes;
+      try { if (yes) sessionStorage.setItem(KEY, '1'); else sessionStorage.removeItem(KEY); } catch(e) {}
+    };
+    // noteUserScript has the time of their last click or key.
+    const clickedAfter = function(at) { return navigator.userActivation.isActive && window.__userClickedAt > at; };
+
+    return new Promise(function(report) {
+      // What was on the page at the last look. YouTube shows the next video in
+      // the same document, and after its miniplayer or its home page the same
+      // video comes with a new chat.
+      let video, chat, since;
+      let was, turned, byHand;
+      let pressed, settled, tries, pressAt, roomy;
+      setInterval(function() {
+        const page = document.querySelector('ytd-watch-flexy');
+        const id = page && page.getAttribute('video-id');
+        const now = document.querySelector('ytd-live-chat-frame');
+        if (id !== video || now !== chat) {
+          video = id; chat = now; since = Date.now();
+          was = ''; turned = 0;
+          pressed = settled = false; tries = pressAt = roomy = 0;
+        }
+        if (!chat) return;
+        const is = chat.hasAttribute('collapsed') ? 'closed' : 'open';
+        if (was && is !== was) {
+          // It has to stand for a second. The chat of the next video opens or
+          // closes some 0.1 s before the page has that video's id, and coming
+          // from its home page YouTube often undoes the X within 0.6 s (measured).
+          if (!turned) {
+            turned = Date.now();
+            // Not the click that picked this video, which came before it.
+            byHand = clickedAfter(since);
+          }
+          if (Date.now() - turned < 1000) return;
+          // The app never closes one of theirs, so that was the user.
+          if (is === 'closed') keep(false);
+          else if (byHand) keep(true);
+          // By YouTube. Closed once, it is left alone.
+          else settled = pressed;
+        } else if (turned && is === 'open' && clickedAfter(turned)) {
+          // Closed for less than that, and they opened it again. That has to stand
+          // as well: their click may have been on the next video.
+          was = 'closed'; turned = Date.now(); byHand = true;
+          return;
+        }
+        was = is; turned = 0;
+        if (is === 'closed') {
+          if (pressed) report('closed');
+          return;
+        }
+        if (theirs) report('');
+        const player = document.getElementById('movie_player');
+        const c = chat.getBoundingClientRect();
+        if (theirs || settled || !c.width || !player) return;
+        // Fullscreen has room for both, and says nothing about the window itself.
+        if (document.fullscreenElement) { roomy = 0; return; }
+        const p = player.getBoundingClientRect();
+        // Without theater it stands under the player and takes nothing from it.
+        // By the sides, because the page scrolls the player away and not the chat.
+        if (c.left < p.right - 1 && p.left < c.right - 1) return;
+        if (c.width > p.width) {
+          roomy = 0;
+          // It comes some 1.5 s after the chat (measured).
+          const frame = chat.querySelector('iframe');
+          const x = frame && frame.contentDocument && frame.contentDocument.querySelector('#close-button button');
+          // Again after 2 s if that did nothing. Not sooner: it reaches the page
+          // as a message to open or close the chat, whichever it is not.
+          if (x && tries >= pressAt) { pressed = true; pressAt = tries + 4; x.click(); }
+          tries += 1;
+          if (tries === 120) { settled = true; report('stuck'); }
+        } else {
+          // A window made smaller later is the user's doing. For 2 s, because on
+          // its way into fullscreen it is large before the page is told why.
+          roomy += 1;
+          if (roomy === 4) { settled = true; report(''); }
+        }
+      }, 500);
+    });
   })();
 `;
 
