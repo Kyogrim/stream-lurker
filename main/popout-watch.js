@@ -201,6 +201,14 @@ function watchPopout(win, {
     retryTimer = null;
   });
 
+  // Through the frame, as noteUser above.
+  contents.on('dom-ready', async () => {
+    let did = '';
+    try { did = await contents.mainFrame.executeJavaScript(rules.closeWideChatScript); } catch (err) { /* page navigating or closed */ }
+    if (did === 'closed') log(`[Pop-out] ${name}: closed YouTube's live chat, which was wider than the video. "Live chat" under the video brings it back.`);
+    else if (did === 'stuck') log(`[Pop-out] ${name}: YouTube's live chat is wider than the video and did not close. Its X, or a larger window, gives the video more room.`);
+  });
+
   const timer = timers.setInterval(() => {
     look().catch(err => log(`[Pop-out] Checking ${name} failed: ${err && err.message}`));
   }, rules.PLAYBACK_POLL_MS);

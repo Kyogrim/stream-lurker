@@ -497,6 +497,14 @@ the background, so a release reaches only the users who click, whenever they cli
   (`src/multi-lurk.js`), which calls only the pages that were given another value. A cell's own switch
   goes through `autoQualityScript` (`src/inject.js`). While an ad runs, the YouTube script leaves the
   settings menu shut and picks right after it. Pop-outs have no auto quality.
+- **YouTube's live chat in a pop-out.** Theater, which the grid switches on, holds for all of YouTube's
+  pages, and there the chat is 402 px wide in any window: at a pop-out's own size the video was 207x116.
+  `closeWideChatScript` (`src/inject.js`, run by `main/popout-watch.js` at `dom-ready`) presses the
+  chat's own X where the chat is wider than the player beside it, once per video. A chat the user opens
+  again stays open in that window until they close it, across reloads too (`sessionStorage`), and one
+  that had room when its video came up stays when the window is made smaller. Never hide the chat with
+  CSS or press the theater button instead: the first leaves nothing to open it with, and the second
+  changes the grid's cells.
 - **Scan results:** `error` means the check failed and never closes an open cell. `notFound` (no
   Twitch channel with that login) and `skipped` (platform switched off) are clean offline results and
   do. `resolvedUrl` is the page a cell loads (Kick, Rumble); a cell keeps the last one a check without

@@ -76,7 +76,7 @@ manual lurk plans (Kick has no schedule to sync).
 | | |
 |---|---|
 | **Live-now glance** | A top-bar pill showing who's live right now, one click to open any of them. |
-| **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy goes into Ghost Mode meanwhile, so it is not drawn twice. If the stream drops out, the window brings it back by itself. |
+| **Pop-out / PiP** | Float any single stream in an always-on-top window; the grid copy goes into Ghost Mode meanwhile, so it is not drawn twice. If the stream drops out, the window brings it back by itself. On YouTube, the live chat is closed when a video comes up beside a chat wider than itself; the "Live chat" card under the video opens it again, and it then stays open until you close it. |
 | **1-click login** | A companion browser extension imports your existing sessions — no copy-pasting cookies. |
 | **Browser extensions** | Load unpacked Chromium extensions (7TV, …) into the stream containers. Ad blockers load but cannot block ads here: the app's own request handling on the stream session takes precedence. |
 | **Clips** | Browse trending clips from the Twitch streamers you monitor. |

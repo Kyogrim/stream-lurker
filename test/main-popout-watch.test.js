@@ -91,10 +91,13 @@ function popout(t, { platform = 'twitch', openedOn = CHANNEL[platform], theirs, 
       return s === 'hung' ? new Promise(() => {}) : Promise.resolve(s && { ...s, doc });
     },
   });
+  p.scripts = [];
+  contents.mainFrame = { executeJavaScript: (...args) => { alive(); p.scripts.push(args); return p.chat(); } };
   const win = new EventEmitter();
   Object.assign(win, { webContents: contents, isDestroyed: () => destroyed, isMinimized: () => p.minimized, isVisible: () => !p.minimized });
   Object.assign(p, {
     newDocument() { doc += 1; loadedAt = Date.now(); contents.emit('did-navigate', {}, p.url); },
+    domReady() { contents.emit('dom-ready', {}); },
     failLoad() { contents.emit('did-fail-load', {}, -106, 'ERR_INTERNET_DISCONNECTED', p.url, true); },
     crash() { crashed = true; contents.emit('render-process-gone', {}, { reason: 'crashed' }); },
     close() { destroyed = true; win.emit('closed'); },
@@ -509,4 +512,27 @@ test('nothing runs once the window is closed, a pending retry and a pending look
   q.close();
   await look;
   assert.deepEqual([q.probes, q.reports], [1, []]);
+});
+
+test('the live chat is looked at on every page of a pop-out, and the log says what became of it', async (t) => {
+  const p = popout(t, { platform: 'youtube' });
+  const said = async (answer) => {
+    p.logs.length = 0;
+    p.chat = answer;
+    const before = p.scripts.length;
+    p.newDocument();
+    assert.equal(p.scripts.length, before, 'not before the page is there');
+    p.domReady();
+    await new Promise(setImmediate);
+    return p.logs;
+  };
+  assert.match((await said(async () => 'closed')).join(), /^\[Pop-out\] Chan \(YOUTUBE\): closed YouTube's live chat, .*"Live chat" under the video brings it back\.$/);
+  assert.match((await said(async () => 'stuck')).join(), /^\[Pop-out\] Chan \(YOUTUBE\): YouTube's live chat is wider than the video and did not close\./);
+  assert.deepEqual(await said(async () => ''), []);
+  // The page went on, or the window is gone: Electron rejects, or throws at once.
+  assert.deepEqual(await said(async () => { throw new Error('navigated'); }), []);
+  assert.deepEqual(await said(() => { throw new Error('Object has been destroyed'); }), []);
+  // Nothing else: a second argument could make it look like the user's own click.
+  assert.deepEqual(p.scripts, Array(5).fill([rules.closeWideChatScript]));
+  assert.deepEqual(p.loads, [], 'and nothing is loaded again for it');
 });

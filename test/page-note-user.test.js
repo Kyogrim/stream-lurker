@@ -339,6 +339,22 @@ test('4-D3: the page says whether it has the focus, and how long ago the user di
   assert.equal(p.probe().focused, false);
 });
 
+test('the time of the last click or key is noted by itself: scrolling opens and closes nothing', async () => {
+  const p = page('www.youtube.com');
+  p.run(inject.noteUserScript);
+  assert.equal(p.ctx.__userClickedAt, undefined, 'nor does opening the page');
+  for (const type of ['pointerdown', 'keydown']) {
+    await p.clock.advance(1000);
+    p.fire(type, p.v);
+    const { now } = p.clock;
+    assert.equal(p.ctx.__userClickedAt, now, type);
+    await p.clock.advance(1000);
+    p.fire('wheel', p.v);
+    p.fire(type, p.v, { isTrusted: false });
+    assert.equal(p.ctx.__userClickedAt, now);
+  }
+});
+
 test('1-D1/D2: a page the user went to, and one YouTube went on to by itself', () => {
   const p = noted('www.youtube.com');
   assert.equal(p.probe().movedByHand, false);
